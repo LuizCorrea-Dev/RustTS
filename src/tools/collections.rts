@@ -1,4 +1,4 @@
-module engine.collections;
+module tools.collections;
 
 @view
 pub struct ArenaVecU32 {

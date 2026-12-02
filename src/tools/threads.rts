@@ -1,4 +1,4 @@
-module engine.threads;
+module tools.threads;
 
 @repr_c
 pub struct ThreadRange {

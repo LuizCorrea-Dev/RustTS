@@ -1,4 +1,4 @@
-module engine.diagnostics;
+module tools.diagnostics;
 
 pub const ERR_NONE: i32 = 0;
 pub const ERR_INIT: i32 = 1;

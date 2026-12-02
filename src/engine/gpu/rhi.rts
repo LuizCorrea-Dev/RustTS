@@ -1,4 +1,5 @@
 module engine.gpu.rhi;
+import core.mem;
 import engine.gpu.vram_arena;
 import engine.gpu.barrier;
 import engine.gpu.vulkan_defs;
@@ -6,12 +7,72 @@ import engine.gpu.dx12_defs;
 
 pub const BACKEND_VULKAN: u32 = 1;
 pub const BACKEND_DX12: u32   = 2;
+pub const BACKEND_WEBGPU: u32 = 3;
+
+pub const CLIP_DEPTH_ZERO_TO_ONE: u32      = 1;
+pub const GFX_UNIFORM_OFFSET_ALIGNMENT: u32 = 256;
+pub const GFX_STORAGE_OFFSET_ALIGNMENT: u32 = 4;
 
 pub const PIPELINE_3D: u64        = 1;
 pub const PIPELINE_UI: u64        = 2;
 pub const PIPELINE_3D_INST: u64   = 3;
 pub const PIPELINE_SPRITE_2D: u64 = 4;
 pub const PIPELINE_PBR_3D: u64    = 5;
+
+// GfxBufferUsage bitflags
+pub const BUFFER_USAGE_VERTEX: u32  = 1;
+pub const BUFFER_USAGE_INDEX: u32   = 2;
+pub const BUFFER_USAGE_UNIFORM: u32 = 4;
+pub const BUFFER_USAGE_STORAGE: u32 = 8;
+
+// GfxTextureFormat
+pub const TEX_FMT_RGBA8: u32            = 0;
+pub const TEX_FMT_RGBA16F: u32          = 1;
+pub const TEX_FMT_R8: u32               = 2;
+pub const TEX_FMT_R16F: u32             = 3;
+pub const TEX_FMT_R32F: u32             = 4;
+pub const TEX_FMT_RG16F: u32            = 5;
+pub const TEX_FMT_R11G11B10F: u32       = 6;
+pub const TEX_FMT_DEPTH24_STENCIL8: u32 = 7;
+pub const TEX_FMT_DEPTH32F: u32         = 8;
+
+// GfxBlendMode
+pub const BLEND_OPAQUE: u32        = 0;
+pub const BLEND_NORMAL: u32        = 1;
+pub const BLEND_ADDITIVE: u32      = 2;
+pub const BLEND_MULTIPLY: u32      = 3;
+pub const BLEND_PREMULTIPLIED: u32 = 4;
+
+// GfxCullFace
+pub const CULL_NONE: u32  = 0;
+pub const CULL_BACK: u32  = 1;
+pub const CULL_FRONT: u32 = 2;
+
+// GfxPrimitive
+pub const PRIM_TRIANGLES: u32      = 0;
+pub const PRIM_LINES: u32          = 1;
+pub const PRIM_POINTS: u32         = 2;
+pub const PRIM_TRIANGLE_STRIP: u32 = 3;
+
+// GfxBindingKind (Compute & Programmable stage bindings)
+pub const BINDING_NONE: u32                 = 0;
+pub const BINDING_UNIFORM_BUFFER: u32       = 1;
+pub const BINDING_STORAGE_BUFFER: u32       = 2;
+pub const BINDING_READONLY_STORAGE_BUF: u32 = 3;
+pub const BINDING_SAMPLED_TEXTURE: u32      = 4;
+pub const BINDING_STORAGE_TEXTURE: u32      = 5;
+pub const BINDING_DEPTH_TEXTURE: u32        = 6;
+
+// Built-in Compute Kernel tags
+pub const KERNEL_PARTICLES_SIM: u32 = 1;
+pub const KERNEL_BUFFER_MAD: u32    = 2;
+pub const KERNEL_TEX_FILL: u32      = 3;
+
+// GfxDeviceState (Device Loss state machine)
+pub const DEVICE_STATE_LIVE: u32       = 0;
+pub const DEVICE_STATE_LOST: u32       = 1;
+pub const DEVICE_STATE_RECOVERING: u32 = 2;
+pub const DEVICE_STATE_DEAD: u32       = 3;
 
 @repr_c
 pub struct RhiDevice {
@@ -28,6 +89,55 @@ pub struct RhiCommandList {
     pub backend_api: u32,
     pub native_cmd_h: u64,
     pub is_recording: bool,
+}
+
+@repr_c
+pub struct PipelineDesc {
+    pub shader: u32,
+    pub layout: u32,
+    pub blend_mode: u32,
+    pub cull_face: u32,
+    pub topology: u32,
+    pub color_format: u32,
+    pub depth_bias_slope: f32,
+    pub depth_bias_units: f32,
+    pub samples: u8,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub depth_equal: bool,
+    pub depth_bias: bool,
+    pub color_write: bool,
+    pub stencil_test: bool,
+    pub gbuffer: bool,
+}
+
+@repr_c
+pub struct RenderPassDesc {
+    pub target: u32,
+    pub clear_color: bool,
+    pub clear_depth: bool,
+    pub clear_stencil: bool,
+    pub clear_r: f32,
+    pub clear_g: f32,
+    pub clear_b: f32,
+    pub clear_a: f32,
+    pub clear_depth_value: f32,
+    pub clear_stencil_value: u8,
+    pub has_clear_rect: bool,
+    pub clear_x: i32,
+    pub clear_y: i32,
+    pub clear_w: i32,
+    pub clear_h: i32,
+    pub discard_multisampled: bool,
+    pub discard_depth: bool,
+}
+
+@repr_c
+pub struct GfxComputeBinding {
+    pub kind: u32,
+    pub resource_handle: u32,
+    pub offset: u32,
+    pub size: u32,
 }
 
 @sealed_sig
@@ -234,4 +344,475 @@ pub fn rhi_create_graphics_pipeline(
         fs_bytes,
         vertex_stride
     );
+}
+
+// ============================================================================
+// GfxDevice RHI Programmable Layer (Camadas 1, 2, 3 e 4)
+// ============================================================================
+
+@sealed_sig
+pub fn rhi_align_uniform_offset(offset: u32) -> u32 {
+    let rem: u32 = offset & 255;
+    if rem == 0 {
+        return offset;
+    }
+    return (offset + 255) & 0xFFFFFF00;
+}
+
+@sealed_sig
+pub fn rhi_create_buffer(dev: inout RhiDevice, size_bytes: u32, usage_flags: u32) -> u32 {
+    if !dev.is_valid { return 0; }
+    return vulkan_defs::rtsc_vk_create_buffer(dev.native_device_h, size_bytes, usage_flags);
+}
+
+@sealed_sig
+pub fn rhi_update_buffer(
+    dev: inout RhiDevice,
+    buf_h: u32,
+    offset_bytes: u32,
+    data: cap ReadSlice<u8>,
+    byte_len: u32
+) -> bool {
+    if !dev.is_valid || buf_h == 0 || (byte_len as usize) > data.len() { return false; }
+    let ptr: u64 = mem::slice_ptr(data);
+    return vulkan_defs::rtsc_vk_update_buffer(dev.native_device_h, buf_h, offset_bytes, ptr, byte_len);
+}
+
+@sealed_sig
+pub fn rhi_update_buffer_f32(
+    dev: inout RhiDevice,
+    buf_h: u32,
+    offset_bytes: u32,
+    data: cap ReadSlice<f32>,
+    float_count: u32
+) -> bool {
+    if !dev.is_valid || buf_h == 0 || (float_count as usize) > data.len() { return false; }
+    let ptr: u64 = mem::slice_ptr(data);
+    return vulkan_defs::rtsc_vk_update_buffer(dev.native_device_h, buf_h, offset_bytes, ptr, float_count * 4);
+}
+
+@sealed_sig
+pub fn rhi_destroy_buffer(dev: inout RhiDevice, buf_h: u32) {
+    if !dev.is_valid || buf_h == 0 { return; }
+    vulkan_defs::rtsc_vk_destroy_buffer(dev.native_device_h, buf_h);
+}
+
+@sealed_sig
+pub fn rhi_create_render_target(
+    dev: inout RhiDevice,
+    width: u32,
+    height: u32,
+    color_fmt: u32,
+    has_depth: bool,
+    samples: u32,
+    is_gbuffer: bool,
+    is_storage: bool
+) -> u32 {
+    if !dev.is_valid { return 0; }
+    return vulkan_defs::rtsc_vk_create_render_target(
+        dev.native_device_h,
+        width,
+        height,
+        color_fmt,
+        has_depth,
+        samples,
+        is_gbuffer,
+        is_storage
+    );
+}
+
+@sealed_sig
+pub fn rhi_framebuffer_color_texture(dev: RhiDevice, fbo_h: u32) -> u32 {
+    if !dev.is_valid || fbo_h == 0 { return 0; }
+    return vulkan_defs::rtsc_vk_framebuffer_texture(dev.native_device_h, fbo_h, 0);
+}
+
+@sealed_sig
+pub fn rhi_framebuffer_depth_texture(dev: RhiDevice, fbo_h: u32) -> u32 {
+    if !dev.is_valid || fbo_h == 0 { return 0; }
+    return vulkan_defs::rtsc_vk_framebuffer_texture(dev.native_device_h, fbo_h, 1);
+}
+
+@sealed_sig
+pub fn rhi_framebuffer_gbuffer_texture(dev: RhiDevice, fbo_h: u32, slot: u32) -> u32 {
+    if !dev.is_valid || fbo_h == 0 { return 0; }
+    return vulkan_defs::rtsc_vk_framebuffer_texture(dev.native_device_h, fbo_h, 2 + slot);
+}
+
+@sealed_sig
+pub fn rhi_destroy_framebuffer(dev: inout RhiDevice, fbo_h: u32) {
+    if !dev.is_valid || fbo_h == 0 { return; }
+    vulkan_defs::rtsc_vk_destroy_framebuffer(dev.native_device_h, fbo_h);
+}
+
+@sealed_sig
+pub fn rhi_pipeline_desc_default(shader: u32, layout: u32) -> PipelineDesc {
+    return PipelineDesc {
+        shader: shader,
+        layout: layout,
+        blend_mode: BLEND_OPAQUE,
+        cull_face: CULL_BACK,
+        topology: PRIM_TRIANGLES,
+        color_format: TEX_FMT_RGBA8,
+        depth_bias_slope: 0.0,
+        depth_bias_units: 0.0,
+        samples: 1,
+        depth_test: true,
+        depth_write: true,
+        depth_equal: false,
+        depth_bias: false,
+        color_write: true,
+        stencil_test: false,
+        gbuffer: false,
+    };
+}
+
+@sealed_sig
+pub fn rhi_render_pass_desc_default(target: u32) -> RenderPassDesc {
+    return RenderPassDesc {
+        target: target,
+        clear_color: true,
+        clear_depth: true,
+        clear_stencil: false,
+        clear_r: 0.05,
+        clear_g: 0.06,
+        clear_b: 0.08,
+        clear_a: 1.0,
+        clear_depth_value: 1.0,
+        clear_stencil_value: 0,
+        has_clear_rect: false,
+        clear_x: 0,
+        clear_y: 0,
+        clear_w: 0,
+        clear_h: 0,
+        discard_multisampled: true,
+        discard_depth: false,
+    };
+}
+
+@sealed_sig
+pub fn rhi_get_or_create_pipeline(dev: inout RhiDevice, desc: PipelineDesc) -> u32 {
+    if !dev.is_valid { return 0; }
+    let mut flags: u32 = 0;
+    if desc.depth_test { flags = flags | 1; }
+    if desc.depth_write { flags = flags | 2; }
+    if desc.depth_equal { flags = flags | 4; }
+    if desc.depth_bias { flags = flags | 8; }
+    if desc.color_write { flags = flags | 16; }
+    if desc.stencil_test { flags = flags | 32; }
+    if desc.gbuffer { flags = flags | 64; }
+    flags = flags | ((desc.color_format & 15) << 8);
+    flags = flags | (((desc.samples as u32) & 15) << 12);
+    return vulkan_defs::rtsc_vk_get_or_create_pipeline(
+        dev.native_device_h,
+        desc.shader,
+        desc.layout,
+        desc.blend_mode,
+        desc.cull_face,
+        desc.topology,
+        flags
+    );
+}
+
+@sealed_sig
+pub fn rhi_begin_render_pass(cmd: RhiCommandList, desc: RenderPassDesc) {
+    if !cmd.is_recording { return; }
+    let mut cflags: u32 = 0;
+    if desc.clear_color { cflags = cflags | 1; }
+    if desc.clear_depth { cflags = cflags | 2; }
+    if desc.clear_stencil { cflags = cflags | 4; }
+    if desc.has_clear_rect { cflags = cflags | 8; }
+    if desc.discard_multisampled { cflags = cflags | 16; }
+    if desc.discard_depth { cflags = cflags | 32; }
+    vulkan_defs::rtsc_vk_cmd_begin_render_pass(
+        cmd.native_cmd_h,
+        desc.target,
+        cflags,
+        desc.clear_r,
+        desc.clear_g,
+        desc.clear_b,
+        desc.clear_a,
+        desc.clear_depth_value,
+        desc.clear_x,
+        desc.clear_y,
+        desc.clear_w,
+        desc.clear_h
+    );
+}
+
+@sealed_sig
+pub fn rhi_end_render_pass(cmd: RhiCommandList) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_cmd_end_render_pass(cmd.native_cmd_h);
+}
+
+@sealed_sig
+pub fn rhi_set_viewport(cmd: RhiCommandList, x: i32, y: i32, w: i32, h: i32) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_cmd_set_viewport(cmd.native_cmd_h, x, y, w, h);
+}
+
+@sealed_sig
+pub fn rhi_set_scissor(cmd: RhiCommandList, enabled: bool, x: i32, y: i32, w: i32, h: i32) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_cmd_set_scissor(cmd.native_cmd_h, enabled, x, y, w, h);
+}
+
+@sealed_sig
+pub fn rhi_set_stencil_reference(cmd: RhiCommandList, reference: u8) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_cmd_set_stencil_ref(cmd.native_cmd_h, reference as u32);
+}
+
+@sealed_sig
+pub fn rhi_bind_vertex_buffer(cmd: RhiCommandList, slot: u32, buf_h: u32, offset: u32, stride: u32) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_cmd_bind_vertex_buffer_h(cmd.native_cmd_h, slot, buf_h, offset, stride);
+}
+
+@sealed_sig
+pub fn rhi_bind_index_buffer(cmd: RhiCommandList, buf_h: u32, offset: u32) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_cmd_bind_index_buffer_h(cmd.native_cmd_h, buf_h, offset);
+}
+
+@sealed_sig
+pub fn rhi_bind_uniform_range(cmd: RhiCommandList, binding: u32, buf_h: u32, offset_256: u32, size: u32) -> bool {
+    if !cmd.is_recording || (offset_256 & 255) != 0 { return false; }
+    return vulkan_defs::rtsc_vk_cmd_bind_uniform_range_h(cmd.native_cmd_h, binding, buf_h, offset_256, size);
+}
+
+@sealed_sig
+pub fn rhi_draw_indexed_indirect(cmd: RhiCommandList, indirect_buf_h: u32, indirect_offset: u32) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_cmd_draw_indexed_indirect_h(cmd.native_cmd_h, indirect_buf_h, indirect_offset);
+}
+
+@sealed_sig
+pub fn rhi_compute_binding_none() -> GfxComputeBinding {
+    return GfxComputeBinding { kind: BINDING_NONE, resource_handle: 0, offset: 0, size: 0 };
+}
+
+@sealed_sig
+pub fn rhi_compute_binding_storage(buf_h: u32, offset: u32, size: u32, read_only: bool) -> GfxComputeBinding {
+    return GfxComputeBinding {
+        kind: if read_only { BINDING_READONLY_STORAGE_BUF } else { BINDING_STORAGE_BUFFER },
+        resource_handle: buf_h,
+        offset: offset,
+        size: size,
+    };
+}
+
+@sealed_sig
+pub fn rhi_compute_binding_uniform(buf_h: u32, offset_256: u32, size: u32) -> GfxComputeBinding {
+    return GfxComputeBinding {
+        kind: BINDING_UNIFORM_BUFFER,
+        resource_handle: buf_h,
+        offset: offset_256,
+        size: size,
+    };
+}
+
+@sealed_sig
+pub fn rhi_create_compute_program(
+    dev: inout RhiDevice,
+    kernel_tag: u32,
+    workgroup_x: u32,
+    workgroup_y: u32,
+    workgroup_z: u32
+) -> u32 {
+    if !dev.is_valid { return 0; }
+    return vulkan_defs::rtsc_vk_create_compute_program(dev.native_device_h, kernel_tag, workgroup_x, workgroup_y, workgroup_z);
+}
+
+@sealed_sig
+pub fn rhi_dispatch_compute(
+    cmd: RhiCommandList,
+    comp_h: u32,
+    b0: GfxComputeBinding,
+    b1: GfxComputeBinding,
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32
+) -> bool {
+    if !cmd.is_recording || comp_h == 0 { return false; }
+    return vulkan_defs::rtsc_vk_cmd_dispatch_compute(
+        cmd.native_cmd_h,
+        comp_h,
+        b0.kind, b0.resource_handle, b0.offset, b0.size,
+        b1.kind, b1.resource_handle, b1.offset, b1.size,
+        groups_x, groups_y, groups_z
+    );
+}
+
+@sealed_sig
+pub fn rhi_dispatch_compute_indirect(
+    cmd: RhiCommandList,
+    comp_h: u32,
+    b0: GfxComputeBinding,
+    b1: GfxComputeBinding,
+    indirect_buf_h: u32,
+    indirect_offset: u32
+) -> bool {
+    if !cmd.is_recording || comp_h == 0 || indirect_buf_h == 0 { return false; }
+    return vulkan_defs::rtsc_vk_cmd_dispatch_compute_indirect(
+        cmd.native_cmd_h,
+        comp_h,
+        b0.kind, b0.resource_handle,
+        b1.kind, b1.resource_handle,
+        indirect_buf_h,
+        indirect_offset
+    );
+}
+
+@sealed_sig
+pub fn rhi_request_buffer_readback(dev: inout RhiDevice, buf_h: u32, offset: u32, size: u32) -> u32 {
+    if !dev.is_valid || buf_h == 0 || size == 0 { return 0; }
+    return vulkan_defs::rtsc_vk_request_buffer_readback(dev.native_device_h, buf_h, offset, size);
+}
+
+@sealed_sig
+pub fn rhi_request_texture_readback(dev: inout RhiDevice, fbo_h: u32, x: i32, y: i32, w: i32, h: i32) -> u32 {
+    if !dev.is_valid || w <= 0 || h <= 0 { return 0; }
+    return vulkan_defs::rtsc_vk_request_texture_readback(dev.native_device_h, fbo_h, x, y, w, h);
+}
+
+@sealed_sig
+pub fn rhi_poll_readback(dev: RhiDevice, rb_h: u32) -> bool {
+    if !dev.is_valid || rb_h == 0 { return false; }
+    return vulkan_defs::rtsc_vk_poll_readback(dev.native_device_h, rb_h);
+}
+
+@sealed_sig
+pub fn rhi_take_readback_u8(dev: inout RhiDevice, rb_h: u32, out_bytes: cap MutSlice<u8>) -> u32 {
+    if !dev.is_valid || rb_h == 0 || out_bytes.len() == 0 { return 0; }
+    let dst_ptr: u64 = mem::slice_ptr(out_bytes);
+    return vulkan_defs::rtsc_vk_take_readback(dev.native_device_h, rb_h, dst_ptr, out_bytes.len() as u32);
+}
+
+@sealed_sig
+pub fn rhi_take_readback_f32(dev: inout RhiDevice, rb_h: u32, out_floats: cap MutSlice<f32>) -> u32 {
+    if !dev.is_valid || rb_h == 0 || out_floats.len() == 0 { return 0; }
+    let dst_ptr: u64 = mem::slice_ptr(out_floats);
+    let max_b: u32 = (out_floats.len() as u32) * 4;
+    let got_b: u32 = vulkan_defs::rtsc_vk_take_readback(dev.native_device_h, rb_h, dst_ptr, max_b);
+    return got_b / 4;
+}
+
+@sealed_sig
+pub fn rhi_timer_begin_pass(cmd: RhiCommandList, pass_index: u32) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_timer_begin_pass(cmd.native_cmd_h, pass_index);
+}
+
+@sealed_sig
+pub fn rhi_timer_end_pass(cmd: RhiCommandList, pass_index: u32) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_timer_end_pass(cmd.native_cmd_h, pass_index);
+}
+
+@sealed_sig
+pub fn rhi_timer_last_pass_ms(dev: RhiDevice, pass_index: u32) -> f32 {
+    if !dev.is_valid { return 0.0; }
+    return vulkan_defs::rtsc_vk_timer_last_pass_ms(dev.native_device_h, pass_index);
+}
+
+@sealed_sig
+pub fn rhi_times_passes_by_arming(dev: RhiDevice) -> bool {
+    return dev.backend_api == BACKEND_WEBGPU;
+}
+
+@sealed_sig
+pub fn rhi_device_state(dev: RhiDevice) -> u32 {
+    if !dev.is_valid { return DEVICE_STATE_DEAD; }
+    return vulkan_defs::rtsc_vk_device_state(dev.native_device_h);
+}
+
+@sealed_sig
+pub fn rhi_is_device_usable(dev: RhiDevice) -> bool {
+    return rhi_device_state(dev) == DEVICE_STATE_LIVE;
+}
+
+@sealed_sig
+pub fn rhi_simulate_device_lost(dev: inout RhiDevice) {
+    if !dev.is_valid { return; }
+    vulkan_defs::rtsc_vk_simulate_device_lost(dev.native_device_h);
+}
+
+@sealed_sig
+pub fn rhi_begin_device_frame(dev: inout RhiDevice) -> bool {
+    if !dev.is_valid { return false; }
+    return vulkan_defs::rtsc_vk_begin_device_frame(dev.native_device_h);
+}
+
+@sealed_sig
+pub fn rhi_recover_device(dev: inout RhiDevice) -> bool {
+    if !dev.is_valid { return false; }
+    return vulkan_defs::rtsc_vk_recover_device(dev.native_device_h);
+}
+
+@sealed_sig
+pub fn rhi_device_generation(dev: RhiDevice) -> u64 {
+    if !dev.is_valid { return 0; }
+    return vulkan_defs::rtsc_vk_device_generation(dev.native_device_h);
+}
+
+@sealed_sig
+pub fn rhi_geometry_writes(dev: RhiDevice) -> u64 {
+    if !dev.is_valid { return 0; }
+    return vulkan_defs::rtsc_vk_geometry_writes(dev.native_device_h);
+}
+
+@sealed_sig
+pub fn rhi_texture_shapes(dev: RhiDevice) -> u64 {
+    if !dev.is_valid { return 0; }
+    return vulkan_defs::rtsc_vk_texture_shapes(dev.native_device_h);
+}
+
+@sealed_sig
+pub fn rhi_texture_destroy(dev: RhiDevice, tex_h: u64) {
+    if !dev.is_valid || tex_h == 0 { return; }
+    vulkan_defs::rtsc_vk_destroy_texture(dev.native_device_h, tex_h);
+}
+
+@sealed_sig
+pub fn rhi_set_clear_color(dev: RhiDevice, r: f32, g: f32, b: f32, a: f32) {
+    if !dev.is_valid { return; }
+    vulkan_defs::rtsc_vk_set_clear_color(dev.native_device_h, r, g, b, a);
+}
+
+@sealed_sig
+pub fn rhi_begin_shadow_pass(cmd: RhiCommandList, shadow_fbo: u32, light_vp_offset: u64) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_begin_shadow_pass(cmd.native_cmd_h, shadow_fbo, light_vp_offset);
+}
+
+@sealed_sig
+pub fn rhi_end_shadow_pass(cmd: RhiCommandList) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_end_shadow_pass(cmd.native_cmd_h);
+}
+
+@sealed_sig
+pub fn rhi_set_postprocess_params(dev: RhiDevice, exposure: f32, bloom_intensity: f32, vignette: f32) {
+    if !dev.is_valid { return; }
+    vulkan_defs::rtsc_vk_set_postprocess_params(dev.native_device_h, exposure, bloom_intensity, vignette);
+}
+
+@sealed_sig
+pub fn rhi_set_msaa_samples(dev: RhiDevice, samples: u32) {
+    if !dev.is_valid { return; }
+    vulkan_defs::rtsc_vk_set_msaa_samples(dev.native_device_h, samples);
+}
+
+@sealed_sig
+pub fn rhi_draw_rect_2d(cmd: RhiCommandList, x: f32, y: f32, w: f32, h: f32, color_rgba: u32) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_cmd_draw_rect_2d(cmd.native_cmd_h, x, y, w, h, color_rgba);
+}
+
+@sealed_sig
+pub fn rhi_draw_text_2d(cmd: RhiCommandList, x: f32, y: f32, scale: f32, color_rgba: u32, text: str) {
+    if !cmd.is_recording { return; }
+    vulkan_defs::rtsc_vk_cmd_draw_text_2d(cmd.native_cmd_h, x, y, scale, color_rgba, text);
 }

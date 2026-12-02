@@ -4,7 +4,7 @@
 pub fn export_rustts_gbnf() -> &'static str {
     r#"# ==============================================================================
 # RustTS (.rts) Official Formal Grammar for Constrained LLM Decoding (GBNF)
-# Compiler: rtsc 2.3.0-rts | Specification: README.md / MANUAL_TIPOS_RUSTTS.md (One Canonical Way)
+# Compiler: rtsc 2.3.1-rts | Specification: README.md / MANUAL_TIPOS_RUSTTS.md (One Canonical Way)
 # ==============================================================================
 
 root            ::= ws module-decl? (import-decl)* (item ws)*

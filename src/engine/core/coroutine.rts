@@ -1,0 +1,100 @@
+module engine.core.coroutine;
+
+pub const STEP_IDLE: u32      = 0;
+pub const STEP_RUNNING: u32   = 1;
+pub const STEP_SUSPENDED: u32 = 2;
+pub const STEP_DONE: u32      = 3;
+pub const STEP_CANCELLED: u32 = 4;
+
+// Maquina de estados passo-a-passo / corrotina cooperativa sem alocacao de heap
+@repr_c
+pub struct StepMachine {
+    pub state: u32,
+    pub status: u32,
+    pub timer: f32,
+    pub wait_target: f32,
+    pub step_count: u32,
+    pub user_i32: i32,
+    pub user_f32: f32,
+}
+
+@sealed_sig
+pub fn step_init(initial_state: u32) -> StepMachine {
+    return StepMachine {
+        state: initial_state,
+        status: STEP_IDLE,
+        timer: 0.0,
+        wait_target: 0.0,
+        step_count: 0,
+        user_i32: 0,
+        user_f32: 0.0,
+    };
+}
+
+@sealed_sig
+pub fn step_begin(m: inout StepMachine, initial_state: u32) {
+    m.state = initial_state;
+    m.status = STEP_RUNNING;
+    m.timer = 0.0;
+    m.wait_target = 0.0;
+    m.step_count = 0;
+}
+
+@sealed_sig
+pub fn step_reset(m: inout StepMachine) {
+    m.state = 0;
+    m.status = STEP_IDLE;
+    m.timer = 0.0;
+    m.wait_target = 0.0;
+    m.step_count = 0;
+    m.user_i32 = 0;
+    m.user_f32 = 0.0;
+}
+
+// Avanca o temporizador de espera; retorna true somente quando atingiu wait_sec e desbloqueou o passo atual
+@sealed_sig
+pub fn step_wait(m: inout StepMachine, dt: f32, wait_sec: f32) -> bool {
+    if m.status == STEP_DONE || m.status == STEP_CANCELLED {
+        return false;
+    }
+    m.wait_target = wait_sec;
+    m.timer += dt;
+    if m.timer >= wait_sec {
+        m.timer -= wait_sec;
+        m.status = STEP_RUNNING;
+        m.step_count += 1;
+        return true;
+    }
+    m.status = STEP_SUSPENDED;
+    return false;
+}
+
+@sealed_sig
+pub fn step_goto(m: inout StepMachine, next_state: u32) {
+    m.state = next_state;
+    m.timer = 0.0;
+    m.wait_target = 0.0;
+    m.status = STEP_RUNNING;
+    m.step_count += 1;
+}
+
+@sealed_sig
+pub fn step_finish(m: inout StepMachine) {
+    m.status = STEP_DONE;
+    m.step_count += 1;
+}
+
+@sealed_sig
+pub fn step_cancel(m: inout StepMachine) {
+    m.status = STEP_CANCELLED;
+}
+
+@sealed_sig
+pub fn step_is_done(m: StepMachine) -> bool {
+    return m.status == STEP_DONE || m.status == STEP_CANCELLED;
+}
+
+@sealed_sig
+pub fn step_is_running(m: StepMachine) -> bool {
+    return m.status == STEP_RUNNING || m.status == STEP_SUSPENDED;
+}

@@ -8,6 +8,7 @@ pub const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1000314007;
 
 pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32   = 0x00000002;
 pub const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: u32 = 0x00000010;
+pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x00000020;
 pub const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: u32   = 0x00000040;
 pub const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: u32  = 0x00000080;
 
@@ -42,7 +43,7 @@ pub struct VkImageMemoryBarrier2 {
     pub image: u64,
 }
 
-// Símbolos da biblioteca nativa vulkan-1.dll / libvulkan.so
+// Símbolos da biblioteca nativa vulkan-1.dll / libvulkan.so / GfxDevice RHI
 @sealed_sig
 pub extern "C" fn rtsc_vk_init_device(window_handle: u64, width: u32, height: u32, validation: bool) -> u64;
 
@@ -110,3 +111,180 @@ pub extern "C" fn rtsc_vk_create_pipeline_from_spirv(
     fs_bytes: u64,
     stride_bytes: u32
 ) -> u64;
+
+// --- GfxDevice RHI Programmable Extensions (Buffers, FBOs, Compute, Readback, PassTimer, DeviceLoss) ---
+@sealed_sig
+pub extern "C" fn rtsc_vk_create_buffer(device_h: u64, size_bytes: u32, usage_flags: u32) -> u32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_update_buffer(device_h: u64, buf_h: u32, offset_bytes: u32, src_ptr: u64, size_bytes: u32) -> bool;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_destroy_buffer(device_h: u64, buf_h: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_create_render_target(
+    device_h: u64,
+    width: u32,
+    height: u32,
+    color_fmt: u32,
+    has_depth: bool,
+    samples: u32,
+    is_gbuffer: bool,
+    is_storage: bool
+) -> u32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_framebuffer_texture(device_h: u64, fbo_h: u32, attachment_slot: u32) -> u32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_destroy_framebuffer(device_h: u64, fbo_h: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_get_or_create_pipeline(
+    device_h: u64,
+    shader_h: u32,
+    layout_h: u32,
+    blend_mode: u32,
+    cull_face: u32,
+    topology: u32,
+    flags_packed: u32
+) -> u32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_begin_render_pass(
+    cmd_h: u64,
+    target_fbo: u32,
+    clear_flags: u32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+    clear_depth: f32,
+    clear_x: i32,
+    clear_y: i32,
+    clear_w: i32,
+    clear_h: i32
+);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_end_render_pass(cmd_h: u64);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_set_viewport(cmd_h: u64, x: i32, y: i32, w: i32, h: i32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_set_scissor(cmd_h: u64, enabled: bool, x: i32, y: i32, w: i32, h: i32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_set_stencil_ref(cmd_h: u64, reference: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_bind_vertex_buffer_h(cmd_h: u64, slot: u32, buf_h: u32, offset: u32, stride: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_bind_index_buffer_h(cmd_h: u64, buf_h: u32, offset: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_bind_uniform_range_h(cmd_h: u64, binding: u32, buf_h: u32, offset_256: u32, size: u32) -> bool;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_draw_indexed_indirect_h(cmd_h: u64, indirect_buf_h: u32, indirect_offset: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_create_compute_program(device_h: u64, kernel_tag: u32, wg_x: u32, wg_y: u32, wg_z: u32) -> u32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_dispatch_compute(
+    cmd_h: u64,
+    comp_h: u32,
+    b0_kind: u32,
+    b0_res: u32,
+    b0_off: u32,
+    b0_sz: u32,
+    b1_kind: u32,
+    b1_res: u32,
+    b1_off: u32,
+    b1_sz: u32,
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32
+) -> bool;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_dispatch_compute_indirect(
+    cmd_h: u64,
+    comp_h: u32,
+    b0_kind: u32,
+    b0_res: u32,
+    b1_kind: u32,
+    b1_res: u32,
+    indirect_buf_h: u32,
+    indirect_offset: u32
+) -> bool;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_request_buffer_readback(device_h: u64, buf_h: u32, offset: u32, size: u32) -> u32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_request_texture_readback(device_h: u64, fbo_h: u32, x: i32, y: i32, w: i32, h: i32) -> u32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_poll_readback(device_h: u64, rb_h: u32) -> bool;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_take_readback(device_h: u64, rb_h: u32, dst_ptr: u64, max_bytes: u32) -> u32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_timer_begin_pass(cmd_h: u64, pass_index: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_timer_end_pass(cmd_h: u64, pass_index: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_timer_last_pass_ms(device_h: u64, pass_index: u32) -> f32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_device_state(device_h: u64) -> u32;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_simulate_device_lost(device_h: u64);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_begin_device_frame(device_h: u64) -> bool;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_recover_device(device_h: u64) -> bool;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_device_generation(device_h: u64) -> u64;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_destroy_texture(device_h: u64, tex_h: u64);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_set_clear_color(device_h: u64, r: f32, g: f32, b: f32, a: f32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_begin_shadow_pass(cmd_h: u64, shadow_fbo: u32, light_vp_offset: u64);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_end_shadow_pass(cmd_h: u64);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_set_postprocess_params(device_h: u64, exposure: f32, bloom_intensity: f32, vignette: f32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_set_msaa_samples(device_h: u64, samples: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_draw_rect_2d(cmd_h: u64, x: f32, y: f32, w: f32, h: f32, color_rgba: u32);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_cmd_draw_text_2d(cmd_h: u64, x: f32, y: f32, scale: f32, color_rgba: u32, text: str);
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_geometry_writes(device_h: u64) -> u64;
+
+@sealed_sig
+pub extern "C" fn rtsc_vk_texture_shapes(device_h: u64) -> u64;

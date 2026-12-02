@@ -1,6 +1,7 @@
 pub mod ast;
-pub mod bake_mesh;
-pub mod bake_textures;
+pub mod tools;
+pub use tools::bake_mesh;
+pub use tools::bake_textures;
 pub mod codegen_godot;
 pub mod codegen_gpu;
 pub mod codegen_llvm;
@@ -84,7 +85,7 @@ pub fn read_static_arena_mb_from_rts_toml(source_file: &Path) -> usize {
                         if let Some((k, v)) = line.split_once('=') {
                             if k.trim() == "static_arena_mb" {
                                 if let Ok(mb) = v.trim().parse::<usize>() {
-                                    return mb.clamp(1, 512);
+                                    return mb.clamp(1, 1024);
                                 }
                             }
                         }
@@ -103,25 +104,50 @@ fn resolve_import_path(entry_dir: &Path, current_file: &Path, imp_path: &[String
         return None;
     }
     let rel_nested = PathBuf::from(format!("{}.rts", imp_path.join("/")));
+    let alt_tools_rel = if imp_path.len() == 2 && imp_path[0] == "engine" {
+        Some(PathBuf::from(format!("tools/{}.rts", imp_path[1])))
+    } else if imp_path.len() == 2 && imp_path[0] == "tools" {
+        Some(PathBuf::from(format!("engine/{}.rts", imp_path[1])))
+    } else {
+        None
+    };
     let short_file = imp_path.last().map(|s| PathBuf::from(format!("{}.rts", s)));
     let current_dir = current_file.parent().unwrap_or(entry_dir);
 
     let mut candidates = Vec::new();
     candidates.push(current_dir.join(&rel_nested));
     candidates.push(entry_dir.join(&rel_nested));
+    if let Some(alt) = &alt_tools_rel {
+        candidates.push(current_dir.join(alt));
+        candidates.push(entry_dir.join(alt));
+    }
     if let Some(short) = &short_file {
         candidates.push(current_dir.join(short));
         candidates.push(entry_dir.join(short));
+        candidates.push(current_dir.join("tools").join(short));
+        candidates.push(entry_dir.join("tools").join(short));
     }
     if let Some(entry_parent) = entry_dir.parent() {
         candidates.push(entry_parent.join(&rel_nested));
         candidates.push(entry_parent.join("src").join(&rel_nested));
+        if let Some(alt) = &alt_tools_rel {
+            candidates.push(entry_parent.join(alt));
+            candidates.push(entry_parent.join("src").join(alt));
+        }
     }
     let mut anc = current_dir;
     for _ in 0..4 {
         if let Some(parent) = anc.parent() {
             candidates.push(parent.join(&rel_nested));
             candidates.push(parent.join("src").join(&rel_nested));
+            if let Some(alt) = &alt_tools_rel {
+                candidates.push(parent.join(alt));
+                candidates.push(parent.join("src").join(alt));
+            }
+            if let Some(short) = &short_file {
+                candidates.push(parent.join("tools").join(short));
+                candidates.push(parent.join("src").join("tools").join(short));
+            }
             anc = parent;
         } else {
             break;
@@ -1916,9 +1942,9 @@ pub fn tentar_mutar_let_imutavel(dose_inicial: f32) -> f32 {
 
     #[test]
     fn test_v200_compiler_version_and_full_diagnostic_taxonomy_homologation() {
-        assert_eq!(diagnostics::COMPILER_VERSION, "2.3.0-rts");
+        assert_eq!(diagnostics::COMPILER_VERSION, "2.3.1-rts");
         let ok_report = diagnostics::CompilerDiagnosticsReport::ok();
-        assert_eq!(ok_report.compiler_version, "2.3.0-rts");
+        assert_eq!(ok_report.compiler_version, "2.3.1-rts");
         assert_eq!(ok_report.status, "ok");
     }
 
@@ -3319,7 +3345,7 @@ pub fn main(arena: cap StaticArena) -> int {
 
     #[test]
     fn test_70_v300_version_and_docs_consistency() {
-        assert_eq!(diagnostics::COMPILER_VERSION, "2.3.0-rts");
+        assert_eq!(diagnostics::COMPILER_VERSION, "2.3.1-rts");
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let doc_files = [
             "README.md",
@@ -3334,8 +3360,8 @@ pub fn main(arena: cap StaticArena) -> int {
             let text = std::fs::read_to_string(root.join(rel))
                 .unwrap_or_else(|e| panic!("Falha ao ler {}: {}", rel, e));
             assert!(
-                text.contains("2.3.0-rts"),
-                "Documento '{}' deveria referenciar a versao unificada 2.3.0-rts",
+                text.contains("2.3.1-rts"),
+                "Documento '{}' deveria referenciar a versao unificada 2.3.1-rts",
                 rel
             );
         }
@@ -3343,8 +3369,8 @@ pub fn main(arena: cap StaticArena) -> int {
         if root.join(roadmap_rel).exists() {
             let text = std::fs::read_to_string(root.join(roadmap_rel)).unwrap();
             assert!(
-                text.contains("2.3.0-rts"),
-                "Documento '{}' deveria referenciar a versao unificada 2.3.0-rts",
+                text.contains("2.3.1-rts"),
+                "Documento '{}' deveria referenciar a versao unificada 2.3.1-rts",
                 roadmap_rel
             );
         }
@@ -3362,8 +3388,8 @@ pub fn main(arena: cap StaticArena) -> int {
         }
         let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
         assert!(
-            cargo_toml.contains("version = \"2.3.0-rts\""),
-            "Cargo.toml deveria estar na versao 2.3.0-rts"
+            cargo_toml.contains("version = \"2.3.1-rts\""),
+            "Cargo.toml deveria estar na versao 2.3.1-rts"
         );
         for rel in ["README.md", "INSTALACAO_E_USO.md"] {
             let text = std::fs::read_to_string(root.join(rel)).unwrap();
@@ -3788,7 +3814,7 @@ pub fn leak_view(v: MyView) -> MyView {
 
         std::fs::write(
             dir.join("rts.toml"),
-            "[package]\nname = \"t72\"\nversion = \"2.3.0-rts\"\n\n[memory]\nstatic_arena_mb = 24\n",
+            "[package]\nname = \"t72\"\nversion = \"2.3.1-rts\"\n\n[memory]\nstatic_arena_mb = 24\n",
         )
         .unwrap();
         let main_rts = src_dir.join("main.rts");
@@ -4030,11 +4056,11 @@ pub fn illegal_calls(arena: cap StaticArena, wrong_mic: cap AudioDevice, wrong_n
 module test_stdlib_main;
 import core.io;
 import core.mem;
-import engine.json;
-import engine.collections;
-import engine.threads;
-import engine.zpmesh;
-import engine.diagnostics;
+import tools.json;
+import tools.collections;
+import tools.threads;
+import tools.zpmesh;
+import tools.diagnostics;
 
 fn write_u32_le(buf: cap MutSlice<u8>, off: usize, v: u32) {
     buf[off + 0] = (v & 0xFF) as u8;
@@ -4152,7 +4178,8 @@ pub fn main(arena: cap StaticArena, fs: cap FileSystem) -> int {
 
     #[test]
     fn test_75_native_tools_bake_mesh_and_bake_textures() {
-        let dir = std::env::temp_dir().join("rtsc_test_75_tools");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("build").join("_rtsc_test_75_tools");
         let _ = std::fs::remove_dir_all(&dir);
         let tex_sub = dir.join("textures").join("props");
         std::fs::create_dir_all(&tex_sub).unwrap();
@@ -4174,6 +4201,94 @@ pub fn main(arena: cap StaticArena, fs: cap FileSystem) -> int {
         let m_rep = crate::bake_mesh::bake_fbx_to_zpmesh(&fbx_path, &zp_path).unwrap();
         assert_eq!(m_rep.vertices, 3);
         assert_eq!(m_rep.triangles, 1);
+
+        // 2b. Validate pure .rts FBX -> .zpmesh v2 converter (`tools.fbx_to_zpmesh`) and texture packer (`tools.pack_textures`) in C99 and --llvm
+        let rts_conv_main = dir.join("test_rts_tools.rts");
+        std::fs::write(
+            &rts_conv_main,
+            r#"
+module test.pure_rts_tools;
+import core.io;
+import tools.zpmesh;
+import tools.fbx_to_zpmesh;
+import tools.pack_textures;
+
+pub fn main(arena: cap StaticArena, fs: cap FileSystem) -> i32 {
+    let fbx_buf: cap MutSlice<u8> = arena.alloc_slice(4096);
+    let scratch: cap MutSlice<u8> = arena.alloc_slice(4096);
+    let pos_f: cap MutSlice<f32> = arena.alloc_slice(128);
+    let norm_f: cap MutSlice<f32> = arena.alloc_slice(128);
+    let uv_f: cap MutSlice<f32> = arena.alloc_slice(128);
+    let poly_i: cap MutSlice<i32> = arena.alloc_slice(128);
+    let v_px: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_py: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_pz: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_nx: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_ny: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_nz: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_u: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_v: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_tx: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_ty: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_tz: cap MutSlice<f32> = arena.alloc_slice(64);
+    let v_tw: cap MutSlice<f32> = arena.alloc_slice(64);
+    let t1x: cap MutSlice<f32> = arena.alloc_slice(64);
+    let t1y: cap MutSlice<f32> = arena.alloc_slice(64);
+    let t1z: cap MutSlice<f32> = arena.alloc_slice(64);
+    let t2x: cap MutSlice<f32> = arena.alloc_slice(64);
+    let t2y: cap MutSlice<f32> = arena.alloc_slice(64);
+    let t2z: cap MutSlice<f32> = arena.alloc_slice(64);
+    let inds: cap MutSlice<u32> = arena.alloc_slice(128);
+    let out_zp: cap MutSlice<u8> = arena.alloc_slice(4096);
+
+    let rep: fbx_to_zpmesh::FbxConvertReport = fbx_to_zpmesh::fbx_convert_file_to_zpmesh_v2(
+        fs,
+        "tri.fbx",
+        "tri_from_rts.zpmesh",
+        fbx_buf,
+        scratch,
+        pos_f,
+        norm_f,
+        uv_f,
+        poly_i,
+        v_px, v_py, v_pz,
+        v_nx, v_ny, v_nz,
+        v_u, v_v,
+        v_tx, v_ty, v_tz, v_tw,
+        t1x, t1y, t1z,
+        t2x, t2y, t2z,
+        inds,
+        out_zp
+    );
+
+    let hdr: zpmesh::ZpmeshV2Header = zpmesh::zpmesh_parse_v2_header(out_zp, rep.bytes_written as usize);
+    let v1: zpmesh::ZpmeshVertex = zpmesh::zpmesh_read_vertex_v2(out_zp, rep.bytes_written as usize, 1);
+
+    // Pure .rts texture AO baker check
+    let c_buf: cap MutSlice<u32> = arena.alloc_slice(16);
+    let ao_buf: cap MutSlice<u32> = arena.alloc_slice(16);
+    let atlas: cap MutSlice<u32> = arena.alloc_slice(16);
+    c_buf[0] = 0xFFC86432;
+    ao_buf[0] = 0xFF000000;
+    let packed_n: usize = pack_textures::pack_pbr_color_ao_layer(c_buf, ao_buf, true, 1, atlas, 0);
+
+    if rep.ok && rep.vertex_count == 3 && rep.triangle_count == 1
+       && hdr.magic == zpmesh::MAGIC_ZPM2 && hdr.vertex_count == 3
+       && v1.pos.x > 0.99 && v1.pos.x < 1.01
+       && packed_n == 1 && atlas[0] == 0xFF462312 {
+        io::println("OK_PURE_RTS_TOOLS");
+        return 0;
+    }
+    return 1;
+}
+"#,
+        )
+        .unwrap();
+        let (_c99_t, _llvm_t, outs_t) = compile_and_run_dual(&rts_conv_main, &dir, "t75_rts");
+        if let Some((c_o, ll_o)) = outs_t {
+            assert_eq!(c_o, ll_o);
+            assert!(ll_o.contains("OK_PURE_RTS_TOOLS"), "Got:\n{}", ll_o);
+        }
 
         let zp_bytes = std::fs::read(&zp_path).unwrap();
         assert!(zp_bytes.len() >= 52 + 3 * 60 + 3 * 4);
@@ -4296,5 +4411,1022 @@ pub fn triple_val(x: i32) -> i32 {
         assert!(util_ext.classes[0].header_code.contains(": public RefCounted"));
         assert!(util_ext.classes[0].header_code.contains("static int32_t triple_val(int32_t x);"));
         assert!(util_ext.classes[0].source_code.contains("ClassDB::bind_static_method(\"DemoHelpersExtension\", D_METHOD(\"triple_val\", \"x\"), &DemoHelpersExtension::triple_val);"));
+    }
+
+    #[test]
+    fn test_77_llvm_u32_return_sign_ext_math_min_max_tanh_and_undef_fn_check() {
+        // 1. Static check must reject undefined function calls with RTS-E0301 (§17.2, §19.4)
+        let bad_undef = r#"
+module test.undef_fn;
+pub fn main() -> i32 {
+    let x: i32 = funcao_inexistente(10);
+    return x;
+}
+"#;
+        let (_ast, rep) = compile_and_check(bad_undef, "undef_fn.rts");
+        assert_eq!(rep.status, "error");
+        assert!(
+            rep.diagnostics.iter().any(|d| d.error_code == "RTS-E0301"),
+            "Expected RTS-E0301 on undefined function call, got: {:?}",
+            rep.diagnostics
+        );
+
+        let bad_math = r#"
+module test.undef_math;
+pub fn main() -> i32 {
+    let y: f32 = math::funcao_inexistente(1.0);
+    return y as i32;
+}
+"#;
+        let (_ast2, rep2) = compile_and_check(bad_math, "undef_math.rts");
+        assert_eq!(rep2.status, "error");
+        assert!(
+            rep2.diagnostics.iter().any(|d| d.error_code == "RTS-E0301"),
+            "Expected RTS-E0301 on undefined math::* call, got: {:?}",
+            rep2.diagnostics
+        );
+
+        // 2. Dual C99 / --llvm execution test for u32 bit-31 sign extension (§16) and math::min/max/tanh/atan2 (§17.1, §18.3)
+        let dir = std::env::temp_dir().join("rtsc_test_77_u32_math");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let main_rts = dir.join("main.rts");
+        std::fs::write(
+            &main_rts,
+            r#"
+module test.u32_and_math;
+
+struct PixelHolder {
+    color: u32,
+}
+
+fn make_argb_high_bit() -> u32 {
+    return 0xFF204060;
+}
+
+pub fn main() -> i32 {
+    let bg: u32 = 0xFF204060;
+    let res: u32 = make_argb_high_bit();
+    let holder: PixelHolder = PixelHolder { color: make_argb_high_bit() };
+
+    let eq_fn: bool = (res == bg);
+    let eq_fld: bool = (holder.color == bg);
+    let zext_fn_ok: bool = (((res as u64) >> 32) == 0);
+    let zext_fld_ok: bool = (((holder.color as u64) >> 32) == 0);
+
+    let mn: f32 = math::min(2.5, 7.5);
+    let mx: f32 = math::max(2.5, 7.5);
+    let th: f32 = math::tanh(1.0);
+    let at2: f32 = math::atan2(1.0, 1.0);
+
+    let math_ok: bool = (mn > 2.49 && mn < 2.51)
+        && (mx > 7.49 && mx < 7.51)
+        && (th > 0.75 && th < 0.77)
+        && (at2 > 0.78 && at2 < 0.79);
+
+    if eq_fn && eq_fld && zext_fn_ok && zext_fld_ok && math_ok {
+        io::println("OK_U32_AND_MATH");
+        return 0;
+    }
+    return 1;
+}
+"#,
+        )
+        .unwrap();
+
+        let (_c99, _llvm, run_outs) = compile_and_run_dual(&main_rts, &dir, "t77");
+        if let Some((c_out, ll_out)) = run_outs {
+            assert_eq!(c_out, ll_out, "C99 and --llvm outputs differ!");
+            assert!(
+                ll_out.contains("OK_U32_AND_MATH"),
+                "Expected OK_U32_AND_MATH, got:\n{}",
+                ll_out
+            );
+        }
+    }
+
+    #[test]
+    fn test_78_audio_submit_pcm_fs_write_raw_len_and_net_partial_send_ephemeral_port() {
+        let dir = std::env::temp_dir().join("rtsc_test_78_hal_net");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let main_rts = dir.join("main.rts");
+        std::fs::write(
+            &main_rts,
+            r#"
+module test.hal_net_p0;
+
+pub fn main(
+    arena: cap StaticArena,
+    win: cap WindowHost,
+    fs: cap FileSystem,
+    audio: cap AudioDevice,
+    net: cap NetworkSocket
+) -> i32 {
+    let _opened: bool = win.open_headless(320, 240, 2);
+    let nh: u64 = win.native_handle();
+
+    // 1. AudioDevice::mixer_submit_pcm
+    let _a_ok: bool = audio.mixer_init(44100);
+    let pcm_sl: cap MutSlice<i16> = arena.alloc_slice(64);
+    let n_mixed: u64 = audio.mixer_mix_frame(pcm_sl);
+    let sub_ok: bool = audio.mixer_submit_pcm(pcm_sl, 32);
+    let sub_ov: bool = audio.mixer_submit_pcm(pcm_sl, 40);
+
+    // 2. FileSystem::write_raw_len partial slice write
+    let raw_sl: cap MutSlice<u8> = arena.alloc_slice(16);
+    raw_sl[0] = 65;
+    raw_sl[1] = 66;
+    raw_sl[2] = 67;
+    raw_sl[3] = 68;
+    raw_sl[4] = 69;
+    raw_sl[5] = 90;
+    let w_ok: bool = fs.write_raw_len("partial_5.bin", raw_sl, 5);
+    let w_ov: bool = fs.write_raw_len("partial_bad.bin", raw_sl, 32);
+    let f_sz: u64 = fs.file_size("partial_5.bin");
+
+    // 3. NetworkSocket ephemeral port (udp_bind(0)), local_port, udp_send_to_len, udp_last_peer_port
+    let s_rx: i32 = net.udp_bind(0);
+    let s_tx: i32 = net.udp_bind(0);
+    let rx_port: u16 = net.local_port(s_rx);
+    let tx_port: u16 = net.local_port(s_tx);
+
+    let pkt_sl: cap MutSlice<u8> = arena.alloc_slice(64);
+    pkt_sl[0] = 0x5A;
+    pkt_sl[1] = 0x50;
+    pkt_sl[2] = 0x07;
+    pkt_sl[3] = 0xFF;
+    let sent: i32 = net.udp_send_to_len(s_tx, "127.0.0.1", rx_port, pkt_sl, 3);
+    let sent_bad: i32 = net.udp_send_to_len(s_tx, "127.0.0.1", rx_port, pkt_sl, 100);
+
+    let rbuf_sl: cap MutSlice<u8> = arena.alloc_slice(64);
+    let sip_sl: cap MutSlice<u8> = arena.alloc_slice(32);
+    let sp_sl: cap MutSlice<u16> = arena.alloc_slice(2);
+
+    let mut got: i32 = -1;
+    let mut tries: i32 = 0;
+    while tries < 200000 && got <= 0 {
+        got = net.udp_recv_from_peer(s_rx, rbuf_sl, sip_sl, sp_sl);
+        tries = tries + 1;
+    }
+    let peer_p: u16 = net.udp_last_peer_port(s_rx);
+    net.close_socket(s_rx);
+    net.close_socket(s_tx);
+
+    if nh == 0 && n_mixed == 64 && sub_ok && !sub_ov
+       && w_ok && !w_ov && f_sz == 5
+       && rx_port > 0 && tx_port > 0
+       && sent == 3 && sent_bad == -1
+       && got == 3 && rbuf_sl[0] == 0x5A && rbuf_sl[2] == 0x07 && rbuf_sl[3] == 0
+       && peer_p == tx_port && sp_sl[0] == tx_port {
+        io::println("OK_HAL_NET_P0");
+        return 0;
+    }
+    io::print_i32("FAIL_NH: ", nh as i32);
+    io::print_i32("FAIL_NMIX: ", n_mixed as i32);
+    io::print_i32("FAIL_SUB: ", if sub_ok && !sub_ov { 1 } else { 0 });
+    io::print_i32("FAIL_FS: ", f_sz as i32);
+    io::print_i32("FAIL_RXP: ", rx_port as i32);
+    io::print_i32("FAIL_TXP: ", tx_port as i32);
+    io::print_i32("FAIL_SENT: ", sent);
+    io::print_i32("FAIL_GOT: ", got);
+    io::print_i32("FAIL_PEERP: ", peer_p as i32);
+    return 1;
+}
+"#,
+        )
+        .unwrap();
+
+        let (_c99, _llvm, run_outs) = compile_and_run_dual(&main_rts, &dir, "t78");
+        if let Some((c_out, ll_out)) = run_outs {
+            assert_eq!(c_out, ll_out, "C99 and --llvm outputs differ!");
+            assert!(
+                ll_out.contains("OK_HAL_NET_P0"),
+                "Expected OK_HAL_NET_P0, got:\n{}",
+                ll_out
+            );
+        }
+    }
+
+    #[test]
+    fn test_79_gfx_device_programmable_rhi_compute_zero_readback_and_device_loss() {
+        let dir = std::env::temp_dir().join("rtsc_test_79_gfx_rhi");
+        let _ = std::fs::remove_dir_all(&dir);
+        let gpu_dir = dir.join("engine").join("gpu");
+        std::fs::create_dir_all(&gpu_dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for f in ["vulkan_defs.rts", "dx12_defs.rts", "vram_arena.rts", "barrier.rts", "rhi.rts"] {
+            std::fs::copy(root.join("src/engine/gpu").join(f), gpu_dir.join(f)).unwrap();
+        }
+
+        // Verify WGSL lowering for ReadSlice / MutSlice storage buffers and nested @shader_shared structs
+        let gpu_shader_src = r#"
+module test.gpu_wgsl_slice;
+@shader_shared
+struct SimParticle {
+    pos: vec4,
+    vel: vec4,
+}
+@shader_shared
+struct SimBatch {
+    head: SimParticle,
+    params: vec4,
+}
+@gpu_kernel
+pub fn sim_particles_wgsl(particles: cap MutSlice<SimParticle>, batches: cap ReadSlice<SimBatch>) {
+    let n: usize = particles.len();
+    for i in 0..n {
+        particles[i].pos.x = particles[i].pos.x + batches[0].params.x;
+    }
+}
+"#;
+        let (gpu_ast, gpu_rep) = compile_and_check(gpu_shader_src, "gpu_wgsl_slice.rts");
+        assert_eq!(gpu_rep.status, "ok", "{}", gpu_rep.to_human_terminal());
+        let wgsl = crate::codegen_gpu::GpuCodegen::emit_wgsl(&gpu_ast.unwrap());
+        assert!(wgsl.contains("@group(0) @binding(0) var<storage, read_write> particles: array<SimParticle>;"));
+        assert!(wgsl.contains("@group(0) @binding(1) var<storage, read> batches: array<SimBatch>;"));
+
+        let main_rts = dir.join("main.rts");
+        std::fs::write(
+            &main_rts,
+            r#"
+module test.gfx_device_rhi;
+
+import engine.gpu.vulkan_defs;
+import engine.gpu.rhi;
+
+pub fn main(arena: cap StaticArena) -> i32 {
+    let mut dev: rhi::RhiDevice = rhi::rhi_device_init(
+        rhi::BACKEND_VULKAN,
+        0,
+        640,
+        360,
+        16 * 1024 * 1024,
+        false
+    );
+
+    // 1. 256-byte uniform alignment & PipelineDesc immutable cache
+    let al_ok: bool = (rhi::rhi_align_uniform_offset(1) == 256)
+        && (rhi::rhi_align_uniform_offset(256) == 256)
+        && (rhi::rhi_align_uniform_offset(300) == 512)
+        && (rhi::CLIP_DEPTH_ZERO_TO_ONE == 1);
+
+    let pdesc: rhi::PipelineDesc = rhi::rhi_pipeline_desc_default(1, 32);
+    let p1: u32 = rhi::rhi_get_or_create_pipeline(inout dev, pdesc);
+    let p2: u32 = rhi::rhi_get_or_create_pipeline(inout dev, pdesc);
+
+    // 2. Offscreen G-Buffer MRT FBO + explicit RenderPassDesc clear + async texture readback
+    let fbo: u32 = rhi::rhi_create_render_target(
+        inout dev,
+        4,
+        4,
+        rhi::TEX_FMT_RGBA8,
+        true,
+        1,
+        true,
+        false
+    );
+    let g_albedo: u32 = rhi::rhi_framebuffer_color_texture(dev, fbo);
+    let g_depth: u32 = rhi::rhi_framebuffer_depth_texture(dev, fbo);
+    let g_normal: u32 = rhi::rhi_framebuffer_gbuffer_texture(dev, fbo, 0);
+
+    let mut cmd: rhi::RhiCommandList = rhi::rhi_begin_frame(inout dev);
+    rhi::rhi_timer_begin_pass(cmd, 0);
+    let mut rp: rhi::RenderPassDesc = rhi::rhi_render_pass_desc_default(fbo);
+    rp.clear_r = 1.0;
+    rp.clear_g = 0.0;
+    rp.clear_b = 0.0;
+    rp.clear_a = 1.0;
+    rhi::rhi_begin_render_pass(cmd, rp);
+    rhi::rhi_set_viewport(cmd, 0, 0, 4, 4);
+    rhi::rhi_set_scissor(cmd, true, 0, 0, 4, 4);
+    rhi::rhi_end_render_pass(cmd);
+    rhi::rhi_timer_end_pass(cmd, 0);
+
+    let tex_px: cap MutSlice<u8> = arena.alloc_slice(64);
+    let rb_tex: u32 = rhi::rhi_request_texture_readback(inout dev, fbo, 0, 0, 4, 4);
+    let tex_ready: bool = rhi::rhi_poll_readback(dev, rb_tex);
+    let tex_bytes: u32 = rhi::rhi_take_readback_u8(inout dev, rb_tex, tex_px);
+
+    // 3. Storage | Vertex buffer + Compute simulation (KERNEL_PARTICLES_SIM) + Zero-Readback vertex bind
+    let part_in: cap MutSlice<f32> = arena.alloc_slice(8);
+    part_in[0] = 1.0;
+    part_in[1] = 2.0;
+    part_in[2] = 3.0;
+    part_in[3] = 1.0;
+    part_in[4] = 16.0;
+    part_in[5] = 0.0;
+    part_in[6] = 0.0;
+    part_in[7] = 0.0;
+    let pbuf: u32 = rhi::rhi_create_buffer(
+        inout dev,
+        32,
+        rhi::BUFFER_USAGE_STORAGE | rhi::BUFFER_USAGE_VERTEX
+    );
+    let up_ok: bool = rhi::rhi_update_buffer_f32(inout dev, pbuf, 0, part_in, 8);
+    let comp: u32 = rhi::rhi_create_compute_program(inout dev, rhi::KERNEL_PARTICLES_SIM, 64, 1, 1);
+    let b0: rhi::GfxComputeBinding = rhi::rhi_compute_binding_storage(pbuf, 0, 32, false);
+    let b1: rhi::GfxComputeBinding = rhi::rhi_compute_binding_none();
+    let disp_ok: bool = rhi::rhi_dispatch_compute(cmd, comp, b0, b1, 1, 1, 1);
+
+    // Bind directly as vertex buffer without CPU readback
+    rhi::rhi_bind_vertex_buffer(cmd, 0, pbuf, 0, 32);
+
+    // Optional async readback to verify particle x advanced by vx * 0.015625 = 1.25
+    let part_out: cap MutSlice<f32> = arena.alloc_slice(8);
+    let rb_buf: u32 = rhi::rhi_request_buffer_readback(inout dev, pbuf, 0, 32);
+    let buf_floats: u32 = rhi::rhi_take_readback_f32(inout dev, rb_buf, part_out);
+
+    let _pres_ok: bool = rhi::rhi_end_frame_and_present(dev, inout cmd);
+
+    // 4. Device Loss & Recovery state machine
+    let gen0: u64 = rhi::rhi_device_generation(dev);
+    rhi::rhi_simulate_device_lost(inout dev);
+    let st_lost: u32 = rhi::rhi_device_state(dev);
+    let frame_during_loss: bool = rhi::rhi_begin_device_frame(inout dev);
+    let st_rec: u32 = rhi::rhi_device_state(dev);
+    let rec_ok: bool = rhi::rhi_recover_device(inout dev);
+    let st_live: u32 = rhi::rhi_device_state(dev);
+    let gen1: u64 = rhi::rhi_device_generation(dev);
+
+    rhi::rhi_destroy_buffer(inout dev, pbuf);
+    rhi::rhi_destroy_framebuffer(inout dev, fbo);
+
+    if al_ok && p1 > 0 && p1 == p2
+       && g_albedo > 0 && g_normal > 0 && g_depth > 0
+       && tex_ready && tex_bytes == 64 && tex_px[0] == 255
+       && up_ok && disp_ok && buf_floats == 8 && part_out[0] > 1.24 && part_out[0] < 1.26
+       && st_lost == rhi::DEVICE_STATE_LOST && !frame_during_loss
+       && st_rec == rhi::DEVICE_STATE_RECOVERING && rec_ok
+       && st_live == rhi::DEVICE_STATE_LIVE && gen1 == gen0 + 1 {
+        io::println("OK_GFX_DEVICE_RHI");
+        return 0;
+    }
+    return 1;
+}
+"#,
+        )
+        .unwrap();
+
+        let (_c99, _llvm, run_outs) = compile_and_run_dual(&main_rts, &dir, "t79");
+        if let Some((c_out, ll_out)) = run_outs {
+            let c_clean: String = c_out
+                .lines()
+                .filter(|l| !l.starts_with("[VULKAN HW] "))
+                .map(|l| format!("{}\n", l))
+                .collect();
+            assert_eq!(c_clean, ll_out, "C99 and --llvm outputs differ!");
+            assert!(
+                ll_out.contains("OK_GFX_DEVICE_RHI"),
+                "Expected OK_GFX_DEVICE_RHI, got:\n{}",
+                ll_out
+            );
+        }
+    }
+
+    #[test]
+    fn test_80_shadow_atlas_transactional_and_render_graph_dead_pass_culling_pool() {
+        let dir = std::env::temp_dir().join("rtsc_test_80_rg_atlas");
+        let _ = std::fs::remove_dir_all(&dir);
+        let gpu_dir = dir.join("engine").join("gpu");
+        std::fs::create_dir_all(&gpu_dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for f in [
+            "vulkan_defs.rts",
+            "dx12_defs.rts",
+            "vram_arena.rts",
+            "barrier.rts",
+            "rhi.rts",
+            "shadow_atlas.rts",
+            "render_graph.rts",
+        ] {
+            std::fs::copy(root.join("src/engine/gpu").join(f), gpu_dir.join(f)).unwrap();
+        }
+
+        let main_rts = dir.join("main.rts");
+        std::fs::write(
+            &main_rts,
+            r#"
+module test.rg_and_shadow_atlas;
+
+import engine.gpu.rhi;
+import engine.gpu.shadow_atlas;
+import engine.gpu.render_graph;
+
+pub fn main(arena: cap StaticArena) -> i32 {
+    // 1. ShadowAtlas transactional all-or-nothing allocator
+    let occ_buf: cap MutSlice<u8> = arena.alloc_slice(16);
+    let tx_buf: cap MutSlice<u32> = arena.alloc_slice(8);
+    let ty_buf: cap MutSlice<u32> = arena.alloc_slice(8);
+    let ts_buf: cap MutSlice<u32> = arena.alloc_slice(8);
+    let tcells_buf: cap MutSlice<u32> = arena.alloc_slice(8);
+    let tcx_buf: cap MutSlice<u32> = arena.alloc_slice(8);
+    let tcy_buf: cap MutSlice<u32> = arena.alloc_slice(8);
+
+    let mut atlas: shadow_atlas::ShadowAtlas = shadow_atlas::ShadowAtlas {
+        max_size: 1024,
+        min_tile_size: 256,
+        max_tiles: 8,
+        grid_dim: 4,
+        tile_count: 0,
+        occupied: occ_buf,
+        tiles_x: tx_buf,
+        tiles_y: ty_buf,
+        tiles_size: ts_buf,
+        tiles_cells: tcells_buf,
+        tiles_cx: tcx_buf,
+        tiles_cy: tcy_buf,
+    };
+    shadow_atlas::shadow_atlas_init(inout atlas, 1024, 256, 8);
+
+    let mut ref0: u32 = 99;
+    let b0: i32 = shadow_atlas::shadow_atlas_allocate(inout atlas, 1, 2, inout ref0);
+    let mut ref1: u32 = 99;
+    let b1: i32 = shadow_atlas::shadow_atlas_allocate(inout atlas, 2, 1, inout ref1);
+    let cnt1: u32 = atlas.tile_count;
+    let occ1: u32 = shadow_atlas::shadow_atlas_occupied_size(atlas);
+    let u0: vec4 = shadow_atlas::shadow_atlas_unit_rect(atlas, 0, occ1);
+
+    // Transactional rollback when a batch fails (TooLarge: 8 cells * 256 = 2048 > 1024)
+    let mut ref_big: u32 = 99;
+    let b_big: i32 = shadow_atlas::shadow_atlas_allocate(inout atlas, 1, 8, inout ref_big);
+    let cnt_after_big: u32 = atlas.tile_count;
+
+    // Transactional rollback on NoSpace (13 of 16 cells triggers rollback of the first allocated 1x1 tiles in the batch)
+    let mut ref_nospace: u32 = 99;
+    let b_nospace: i32 = shadow_atlas::shadow_atlas_allocate(inout atlas, 4, 2, inout ref_nospace);
+    let cnt_after_nospace: u32 = atlas.tile_count;
+
+    let atlas_ok: bool = (b0 == 0 && ref0 == shadow_atlas::REFUSAL_NONE)
+        && (b1 == 1 && ref1 == shadow_atlas::REFUSAL_NONE)
+        && (cnt1 == 3)
+        && (occ1 == 1024)
+        && (u0.z > 0.49 && u0.z < 0.51)
+        && (b_big == -1 && ref_big == shadow_atlas::REFUSAL_TOO_LARGE)
+        && (cnt_after_big == 3)
+        && (b_nospace == -1 && ref_nospace == shadow_atlas::REFUSAL_NO_SPACE)
+        && (cnt_after_nospace == 3);
+
+    // 2. RenderGraph dead-pass culling + TargetPool transient FBO reuse
+    let mut dev: rhi::RhiDevice = rhi::rhi_device_init(
+        rhi::BACKEND_VULKAN,
+        0,
+        1280,
+        720,
+        8 * 1024 * 1024,
+        false
+    );
+
+    let rk_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let rw_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let rh_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let rfmt_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let rsmp_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let rflg_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let rfbo_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let rtex_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let rref_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let rfw_b: cap MutSlice<i32> = arena.alloc_slice(16);
+    let rlr_b: cap MutSlice<i32> = arena.alloc_slice(16);
+    let pr0_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let pr1_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let pr2_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let pr3_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let pd0_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let pd1_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let pw_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let pflg_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let pcul_b: cap MutSlice<u8> = arena.alloc_slice(16);
+    let pfbo_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let tfbo_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let tw_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let th_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let tfmt_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let tsmp_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let tflg_b: cap MutSlice<u32> = arena.alloc_slice(16);
+    let tuse_b: cap MutSlice<u8> = arena.alloc_slice(16);
+
+    let mut rg: render_graph::RenderGraph = render_graph::RenderGraph {
+        base_width: 1280,
+        base_height: 720,
+        res_count: 0,
+        pass_count: 0,
+        pool_count: 0,
+        pool_reuse_hits: 0,
+        res_kind: rk_b,
+        res_w: rw_b,
+        res_h: rh_b,
+        res_fmt: rfmt_b,
+        res_samples: rsmp_b,
+        res_flags: rflg_b,
+        res_phys_fbo: rfbo_b,
+        res_phys_tex: rtex_b,
+        res_ref_count: rref_b,
+        res_first_write: rfw_b,
+        res_last_read: rlr_b,
+        pass_r0: pr0_b,
+        pass_r1: pr1_b,
+        pass_r2: pr2_b,
+        pass_r3: pr3_b,
+        pass_d0: pd0_b,
+        pass_d1: pd1_b,
+        pass_write: pw_b,
+        pass_flags: pflg_b,
+        pass_culled: pcul_b,
+        pass_phys_fbo: pfbo_b,
+        pool_fbo: tfbo_b,
+        pool_w: tw_b,
+        pool_h: th_b,
+        pool_fmt: tfmt_b,
+        pool_samples: tsmp_b,
+        pool_flags: tflg_b,
+        pool_in_use: tuse_b,
+    };
+    render_graph::rg_begin(inout rg, 1280, 720);
+
+    let td_hdr: render_graph::TargetDesc =
+        render_graph::rg_target_desc_scaled(1.0, rhi::TEX_FMT_RGBA16F, true, false);
+    let res_t1: u32 = render_graph::rg_create_target(inout rg, td_hdr);
+    let res_t2: u32 = render_graph::rg_create_target(inout rg, td_hdr);
+    let res_t3: u32 = render_graph::rg_create_target(inout rg, td_hdr);
+    let res_dead: u32 = render_graph::rg_create_target(inout rg, td_hdr);
+    let res_final: u32 = render_graph::rg_create_external_target(inout rg, td_hdr);
+
+    // Pass 0: writes res_t1
+    let p0: render_graph::PassDesc = render_graph::rg_pass_desc_new(res_t1, false, false);
+    let idx0: u32 = render_graph::rg_add_pass(inout rg, p0);
+
+    // Pass 1: reads res_t1 (last_read of res_t1 = 1), writes res_t2
+    let mut p1: render_graph::PassDesc = render_graph::rg_pass_desc_new(res_t2, false, false);
+    p1.read0 = res_t1;
+    let idx1: u32 = render_graph::rg_add_pass(inout rg, p1);
+
+    // Pass 2: reads res_t2, writes res_t3 (reuses res_t1's physical FBO from pool!)
+    let mut p2: render_graph::PassDesc = render_graph::rg_pass_desc_new(res_t3, false, false);
+    p2.read0 = res_t2;
+    let idx2: u32 = render_graph::rg_add_pass(inout rg, p2);
+
+    // Pass 3: reads res_t3, writes res_final (external)
+    let mut p3: render_graph::PassDesc = render_graph::rg_pass_desc_new(res_final, false, true);
+    p3.read0 = res_t3;
+    let idx3: u32 = render_graph::rg_add_pass(inout rg, p3);
+
+    // Pass 4: dead pass (writes res_dead which nobody reads and keep == false)
+    let p4: render_graph::PassDesc = render_graph::rg_pass_desc_new(res_dead, false, false);
+    let idx4: u32 = render_graph::rg_add_pass(inout rg, p4);
+
+    let active_passes: u32 = render_graph::rg_compile(inout rg, inout dev);
+    let p0_live: bool = !render_graph::rg_is_pass_culled(rg, idx0);
+    let p1_live: bool = !render_graph::rg_is_pass_culled(rg, idx1);
+    let p2_live: bool = !render_graph::rg_is_pass_culled(rg, idx2);
+    let p3_live: bool = !render_graph::rg_is_pass_culled(rg, idx3);
+    let p4_culled: bool = render_graph::rg_is_pass_culled(rg, idx4);
+    let reuse_cnt: u32 = render_graph::rg_pool_reuse_count(rg);
+
+    if atlas_ok && active_passes == 4 && p0_live && p1_live && p2_live && p3_live && p4_culled && reuse_cnt >= 1 {
+        io::println("OK_RG_AND_ATLAS");
+        return 0;
+    }
+    return 1;
+}
+"#,
+        )
+        .unwrap();
+
+        let (_c99, _llvm, run_outs) = compile_and_run_dual(&main_rts, &dir, "t80");
+        if let Some((c_out, ll_out)) = run_outs {
+            let c_clean: String = c_out
+                .lines()
+                .filter(|l| !l.starts_with("[VULKAN HW] "))
+                .map(|l| format!("{}\n", l))
+                .collect();
+            assert_eq!(c_clean, ll_out, "C99 and --llvm outputs differ!");
+            assert!(
+                ll_out.contains("OK_RG_AND_ATLAS"),
+                "Expected OK_RG_AND_ATLAS, got:\n{}",
+                ll_out
+            );
+        }
+    }
+
+    #[test]
+    fn test_81_str_methods_and_llvm_alloca_hoisting() {
+        let dir = std::env::temp_dir().join("rtsc_test_81_str_alloca");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let toml_path = dir.join("rts.toml");
+        std::fs::write(&toml_path, "[memory]\nstatic_arena_mb = 1024\n").unwrap();
+        let main_rts = dir.join("main.rts");
+        assert_eq!(read_static_arena_mb_from_rts_toml(&main_rts), 1024);
+
+        std::fs::write(&toml_path, "[memory]\nstatic_arena_mb = 2048\n").unwrap();
+        assert_eq!(read_static_arena_mb_from_rts_toml(&main_rts), 1024);
+
+        std::fs::write(&toml_path, "[memory]\nstatic_arena_mb = 16\n").unwrap();
+        std::fs::write(
+            &main_rts,
+            r#"
+module test.str_and_hoist;
+
+fn eval_guard(s: str, idx: usize) -> u32 {
+    if idx < s.len() && (s.byte_at(idx) == 90 || s.byte_at(idx) == 80) {
+        return 1;
+    }
+    return 0;
+}
+
+pub fn main(arena: cap StaticArena) -> i32 {
+    let scratch: cap MutSlice<u32> = arena.alloc_slice(4);
+    scratch[0] = 1;
+    let tag: str = "ZP-v2.3";
+    let slen: usize = tag.len();
+    let b0: u8 = tag.byte_at(0);
+    let b1: u8 = tag.byte_at(1);
+    let boob: u8 = tag.byte_at(99);
+
+    let mut acc: u32 = 0;
+    let mut i: u32 = 0;
+    while i < 200000 {
+        let idx: usize = (i % 7) as usize;
+        let pick: u32 = if (i & 1) == 0 && idx < 4 {
+            eval_guard(tag, idx)
+        } else {
+            0
+        };
+        acc += pick;
+        i += 1;
+    }
+
+    if slen == 7 && b0 == 90 && b1 == 80 && boob == 0 && acc > 20000 && scratch[0] == 1 {
+        io::println("OK_STR_HOIST");
+        return 0;
+    }
+    return 1;
+}
+"#,
+        )
+        .unwrap();
+
+        let (c99, llvm, run_outs) = compile_and_run_dual(&main_rts, &dir, "t81");
+        assert!(c99.contains("rts_str_len") && c99.contains("rts_str_byte_at"));
+
+        // Verify zero `alloca` outside `entry:` in user functions (`define dso_local`)
+        let mut in_user_fn = false;
+        let mut in_entry = false;
+        for line in llvm.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("define dso_local ") {
+                in_user_fn = true;
+                in_entry = false;
+            } else if in_user_fn && trimmed == "}" {
+                in_user_fn = false;
+                in_entry = false;
+            } else if in_user_fn && trimmed == "entry:" {
+                in_entry = true;
+            } else if in_user_fn && trimmed.ends_with(':') && !trimmed.starts_with(';') {
+                in_entry = false;
+            } else if in_user_fn && trimmed.contains("= alloca ") {
+                assert!(
+                    in_entry,
+                    "Found non-entry-block alloca in LLVM IR user function: {}",
+                    trimmed
+                );
+            }
+        }
+
+        if let Some((c_out, ll_out)) = run_outs {
+            assert_eq!(c_out, ll_out, "C99 and --llvm outputs differ!");
+            assert!(
+                ll_out.contains("OK_STR_HOIST"),
+                "Expected OK_STR_HOIST, got:\n{}",
+                ll_out
+            );
+        }
+    }
+
+    #[test]
+    fn test_82_vulkan_rhi_v232_hud_textures_clear_shadow_custom_spirv() {
+        let dir = std::env::temp_dir().join("rtsc_test_82_vk_rhi");
+        let _ = std::fs::remove_dir_all(&dir);
+        let gpu_dir = dir.join("engine").join("gpu");
+        std::fs::create_dir_all(&gpu_dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for f in [
+            "vulkan_defs.rts",
+            "dx12_defs.rts",
+            "vram_arena.rts",
+            "barrier.rts",
+            "rhi.rts",
+        ] {
+            std::fs::copy(root.join("src/engine/gpu").join(f), gpu_dir.join(f)).unwrap();
+        }
+
+        let main_rts = dir.join("main.rts");
+        std::fs::write(
+            &main_rts,
+            r#"
+module test.rhi_v232;
+
+import engine.gpu.rhi;
+import engine.gpu.vulkan_defs;
+
+pub fn main(arena: cap StaticArena) -> i32 {
+    let mut dev: rhi::RhiDevice = rhi::rhi_device_init(
+        rhi::BACKEND_VULKAN,
+        0,
+        1280,
+        720,
+        64 * 1024 * 1024,
+        false
+    );
+    if !dev.is_valid {
+        return 1;
+    }
+
+    rhi::rhi_set_clear_color(dev, 0.02, 0.04, 0.06, 1.0);
+    rhi::rhi_set_postprocess_params(dev, 1.15, 0.35, 0.25);
+    rhi::rhi_set_msaa_samples(dev, 4);
+
+    let px: cap MutSlice<u8> = arena.alloc_slice(16);
+    px.fill(255);
+    let px_ptr: u64 = mem::slice_ptr(px);
+    let tex_h: u64 = vulkan_defs::rtsc_vk_create_texture_rgba_ptr(dev.native_device_h, 2, 2, px_ptr);
+    if tex_h == 0 {
+        return 2;
+    }
+
+    let mut cmd: rhi::RhiCommandList = rhi::rhi_begin_frame(inout dev);
+    rhi::rhi_begin_shadow_pass(cmd, 1, 0);
+    rhi::rhi_end_shadow_pass(cmd);
+    rhi::rhi_draw_rect_2d(cmd, 16.0, 16.0, 220.0, 48.0, 0xCC102030);
+    rhi::rhi_draw_text_2d(cmd, 24.0, 28.0, 2.0, 0xFFFFFFFF, "HP 100");
+    let presented: bool = rhi::rhi_end_frame_and_present(dev, inout cmd);
+
+    rhi::rhi_texture_destroy(dev, tex_h);
+    let tex_h2: u64 = vulkan_defs::rtsc_vk_create_texture_rgba_ptr(dev.native_device_h, 2, 2, px_ptr);
+
+    if presented && tex_h2 >= 1 {
+        io::println("OK_RHI_V232");
+        return 0;
+    }
+    return 3;
+}
+"#,
+        )
+        .unwrap();
+
+        let (c99, _llvm, run_outs) = compile_and_run_dual(&main_rts, &dir, "t82");
+        assert!(c99.contains("textures[256]"), "Expected 256 texture pool in C99");
+        assert!(
+            c99.contains("rtsc_vk_destroy_texture") && c99.contains("rtsc_vk_cmd_draw_text_2d"),
+            "Expected RHI destroy/HUD helpers in C99"
+        );
+        // Check custom SPIR-V pipe_h >= 100ull block binds descriptor sets (`fn_bdesc`)
+        let custom_pos = c99.find("pass.pipe_h >= 100ull").expect("custom pipe block");
+        let custom_slice = &c99[custom_pos..custom_pos + 700];
+        assert!(
+            custom_slice.contains("fn_bdesc"),
+            "Custom SPIR-V pipeline must call fn_bdesc!"
+        );
+
+        if let Some((c_out, ll_out)) = run_outs {
+            let c_clean: String = c_out
+                .lines()
+                .filter(|l| !l.starts_with("[VULKAN HW] "))
+                .map(|l| format!("{}\n", l))
+                .collect();
+            assert_eq!(c_clean, ll_out, "C99 and --llvm outputs differ!");
+            assert!(
+                ll_out.contains("OK_RHI_V232"),
+                "Expected OK_RHI_V232, got:\n{}",
+                ll_out
+            );
+        }
+    }
+
+    #[test]
+    fn test_83_raw_mouse_gamepad_triggers_and_audio_streaming() {
+        let dir = std::env::temp_dir().join("rtsc_test_83_hal_stream");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let wav_path = dir.join("stream_test.wav").to_string_lossy().replace('\\', "/");
+        let main_rts = dir.join("main.rts");
+        let src = format!(
+            r#"
+module test.hal_stream;
+
+pub fn main(
+    arena: cap StaticArena,
+    win: cap WindowHost,
+    inp: cap InputDevice,
+    aud: cap AudioDevice
+) -> i32 {{
+    let opened: bool = win.open_headless(640, 360, 2);
+    win.set_raw_mouse_input(true);
+    inp.poll();
+    let rdx: i32 = inp.raw_mouse_dx();
+    let rdy: i32 = inp.raw_mouse_dy();
+    let glt: f32 = inp.gamepad_left_trigger();
+    let grt: f32 = inp.gamepad_right_trigger();
+
+    let _init_ok: bool = aud.mixer_init(44100);
+    let wav_ok: bool = aud.write_synth_wav("{wav}", 44100, 4410, 2);
+    let sid: i32 = aud.mixer_stream_open("{wav}", true);
+    let pcm_buf: cap MutSlice<i16> = arena.alloc_slice(512);
+    let got: usize = aud.mixer_stream_update(sid, pcm_buf);
+    let mut nz: i32 = 0;
+    let mut i: usize = 0;
+    while i < got {{
+        if pcm_buf[i] != 0 {{
+            nz += 1;
+        }}
+        i += 1;
+    }}
+    aud.mixer_stream_close(sid);
+    win.close();
+
+    if opened && wav_ok && sid >= 0 && got == 512 && nz > 10 && rdx >= -100000 && rdy >= -100000 && glt >= 0.0 && grt >= 0.0 {{
+        io::println("OK_HAL_STREAM");
+        return 0;
+    }}
+    return 1;
+}}
+"#,
+            wav = wav_path
+        );
+        std::fs::write(&main_rts, src).unwrap();
+
+        let (_c99, _llvm, run_outs) = compile_and_run_dual(&main_rts, &dir, "t83");
+        if let Some((c_out, ll_out)) = run_outs {
+            assert_eq!(c_out, ll_out, "C99 and --llvm outputs differ!");
+            assert!(
+                ll_out.contains("OK_HAL_STREAM"),
+                "Expected OK_HAL_STREAM, got:\n{}",
+                ll_out
+            );
+        }
+    }
+
+    #[test]
+    fn test_84_pure_rts_bvh_navmesh3d_coroutine_imgui_toml() {
+        let dir = std::env::temp_dir().join("rtsc_test_84_pure_rts");
+        let _ = std::fs::remove_dir_all(&dir);
+        let core_dir = dir.join("engine").join("core");
+        let math_dir = dir.join("engine").join("math");
+        let phys_dir = dir.join("engine").join("physics");
+        let ai_dir = dir.join("engine").join("ai");
+        let ui_dir = dir.join("engine").join("ui");
+        let tools_dir = dir.join("tools");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::create_dir_all(&math_dir).unwrap();
+        std::fs::create_dir_all(&phys_dir).unwrap();
+        std::fs::create_dir_all(&ai_dir).unwrap();
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::copy(root.join("src/engine/core/coroutine.rts"), core_dir.join("coroutine.rts")).unwrap();
+        for f in ["vec2.rts", "vec3.rts", "vec4.rts", "quat.rts"] {
+            std::fs::copy(root.join("src/engine/math").join(f), math_dir.join(f)).unwrap();
+        }
+        std::fs::copy(root.join("src/engine/physics/bvh.rts"), phys_dir.join("bvh.rts")).unwrap();
+        std::fs::copy(root.join("src/engine/ai/navmesh_3d.rts"), ai_dir.join("navmesh_3d.rts")).unwrap();
+        std::fs::copy(root.join("src/engine/ui/imgui_rts.rts"), ui_dir.join("imgui_rts.rts")).unwrap();
+        std::fs::copy(root.join("src/tools/toml_loader.rts"), tools_dir.join("toml_loader.rts")).unwrap();
+
+        let main_rts = dir.join("main.rts");
+        std::fs::write(
+            &main_rts,
+            r#"
+module test.pure_rts_modules;
+
+import engine.core.coroutine;
+import engine.math.vec3;
+import engine.physics.bvh;
+import engine.ai.navmesh_3d;
+import engine.ui.imgui_rts;
+import tools.toml_loader;
+
+pub fn main(arena: cap StaticArena) -> i32 {
+    // 1. Coroutine StepMachine
+    let mut sm: coroutine::StepMachine = coroutine::step_init(0);
+    coroutine::step_begin(inout sm, 1);
+    let w0: bool = coroutine::step_wait(inout sm, 0.25, 0.5);
+    let w1: bool = coroutine::step_wait(inout sm, 0.30, 0.5);
+    coroutine::step_goto(inout sm, 2);
+    coroutine::step_finish(inout sm);
+    let sm_ok: bool = (!w0) && w1 && coroutine::step_is_done(sm);
+
+    // 2. BVH Raycast & Capsule Sweep
+    let tris: cap MutSlice<bvh::BvhTri> = arena.alloc_slice(4);
+    let nodes: cap MutSlice<bvh::BvhNode> = arena.alloc_slice(8);
+    tris[0] = bvh::BvhTri {
+        v0: vec3::vec3_new(-4.0, 0.0, -4.0),
+        v1: vec3::vec3_new(4.0, 0.0, -4.0),
+        v2: vec3::vec3_new(0.0, 0.0, 4.0),
+        normal: vec3::vec3_new(0.0, 1.0, 0.0),
+        user_id: 77,
+    };
+    let ncnt: u32 = bvh::bvh_build(tris, 1, nodes, 2);
+    let rhit: bvh::BvhHit = bvh::bvh_raycast(nodes, ncnt, tris, vec3::vec3_new(0.0, 3.0, 0.0), vec3::vec3_new(0.0, -1.0, 0.0), 10.0);
+    let chit: bvh::CapsuleSweepHit = bvh::bvh_capsule_sweep(nodes, ncnt, tris, vec3::vec3_new(0.0, 0.2, 0.0), vec3::vec3_new(0.0, 1.6, 0.0), 0.4);
+    let bvh_ok: bool = rhit.hit && rhit.user_id == 77 && (rhit.distance > 2.9 && rhit.distance < 3.1) && chit.hit && chit.grounded;
+
+    // 3. Multi-floor NavMesh3D with OffMeshLink ramp
+    let nav_nodes: cap MutSlice<navmesh_3d::NavNode3D> = arena.alloc_slice(8);
+    let nav_links: cap MutSlice<navmesh_3d::OffMeshLink> = arena.alloc_slice(4);
+    let ef: cap MutSlice<u32> = arena.alloc_slice(16);
+    let et: cap MutSlice<u32> = arena.alloc_slice(16);
+    let ec: cap MutSlice<f32> = arena.alloc_slice(16);
+    let mut nav: navmesh_3d::NavMesh3D = navmesh_3d::nav3d_init(8, 16, 4);
+    let n0: i32 = navmesh_3d::nav3d_add_node(inout nav, nav_nodes, vec3::vec3_new(0.0, 0.0, 0.0), 0, 1.0);
+    let n1: i32 = navmesh_3d::nav3d_add_node(inout nav, nav_nodes, vec3::vec3_new(4.0, 0.0, 0.0), 0, 1.0);
+    let n2: i32 = navmesh_3d::nav3d_add_node(inout nav, nav_nodes, vec3::vec3_new(8.0, 4.0, 0.0), 1, 1.0);
+    let n3: i32 = navmesh_3d::nav3d_add_node(inout nav, nav_nodes, vec3::vec3_new(12.0, 4.0, 0.0), 1, 1.0);
+    let _c0: bool = navmesh_3d::nav3d_connect(inout nav, ef, et, ec, n0 as u32, n1 as u32, 4.0, true);
+    let _l0: bool = navmesh_3d::nav3d_add_offmesh_link(inout nav, nav_links, ef, et, ec, n1 as u32, n2 as u32, navmesh_3d::LINK_RAMP, 5.6, true);
+    let _c1: bool = navmesh_3d::nav3d_connect(inout nav, ef, et, ec, n2 as u32, n3 as u32, 4.0, true);
+
+    let g_sc: cap MutSlice<f32> = arena.alloc_slice(8);
+    let f_sc: cap MutSlice<f32> = arena.alloc_slice(8);
+    let cf_sc: cap MutSlice<i32> = arena.alloc_slice(8);
+    let cl_sc: cap MutSlice<u8> = arena.alloc_slice(8);
+    let op_sc: cap MutSlice<u8> = arena.alloc_slice(8);
+    let path_out: cap MutSlice<u32> = arena.alloc_slice(8);
+    let plen: u32 = navmesh_3d::nav3d_find_path(nav, nav_nodes, ef, et, ec, 0, 3, g_sc, f_sc, cf_sc, cl_sc, op_sc, path_out);
+    let nav_ok: bool = (plen == 4) && (path_out[0] == 0) && (path_out[1] == 1) && (path_out[2] == 2) && (path_out[3] == 3);
+
+    // 4. ImGui TextInput + Dropdown
+    let ui_v: cap MutSlice<imgui_rts::UiVertex> = arena.alloc_slice(256);
+    let ui_i: cap MutSlice<u32> = arena.alloc_slice(512);
+    let t_chars: cap MutSlice<u8> = arena.alloc_slice(32);
+    let mut t_len: u32 = 0;
+    let mut sel: u32 = 0;
+    let mut uctx: imgui_rts::UiContext = imgui_rts::ui_init(1280.0, 720.0, true, 256, 512);
+    imgui_rts::ui_begin_frame(inout uctx, 40.0, 24.0, true);
+    let tc0: bool = imgui_rts::ui_text_input(inout uctx, ui_v, ui_i, 10, 200.0, 24.0, "NAME", t_chars, inout t_len, 65, false);
+    imgui_rts::ui_end_frame(inout uctx);
+    imgui_rts::ui_begin_frame(inout uctx, 40.0, 24.0, false);
+    imgui_rts::ui_end_frame(inout uctx);
+
+    uctx.cursor_y = 16.0;
+    imgui_rts::ui_begin_frame(inout uctx, 40.0, 24.0, true);
+    let _dd0: bool = imgui_rts::ui_dropdown(inout uctx, ui_v, ui_i, 11, 200.0, 24.0, "MODE", inout sel, 3);
+    imgui_rts::ui_end_frame(inout uctx);
+    uctx.cursor_y = 16.0;
+    imgui_rts::ui_begin_frame(inout uctx, 40.0, 24.0, false);
+    let dd1: bool = imgui_rts::ui_dropdown(inout uctx, ui_v, ui_i, 11, 200.0, 24.0, "MODE", inout sel, 3);
+    imgui_rts::ui_end_frame(inout uctx);
+    let ui_ok: bool = tc0 && t_len == 1 && t_chars[0] == 65 && dd1 && sel == 1;
+
+    // 5. TOML Declarative Config Loader
+    let toml_raw: str = "[world]\nseed = 42\ngravity = 9.81\ndebug = true\n";
+    let tbytes: cap MutSlice<u8> = arena.alloc_slice(128);
+    let tlen: usize = toml_raw.len();
+    let mut ti: usize = 0;
+    while ti < tlen {
+        tbytes[ti] = toml_raw.byte_at(ti);
+        ti += 1;
+    }
+    let sec_cnt: u32 = toml_loader::toml_count_sections(tbytes, tlen);
+    let t_seed: i32 = toml_loader::toml_parse_i32(tbytes, tlen, "seed", 0);
+    let t_grav: f32 = toml_loader::toml_parse_f32(tbytes, tlen, "gravity", 0.0);
+    let t_dbg: bool = toml_loader::toml_parse_bool(tbytes, tlen, "debug", false);
+    let toml_ok: bool = sec_cnt == 1 && t_seed == 42 && (t_grav > 9.80 && t_grav < 9.82) && t_dbg;
+
+    if sm_ok && bvh_ok && nav_ok && ui_ok && toml_ok {
+        io::println("OK_PURE_RTS_MODULES");
+        return 0;
+    }
+    return 1;
+}
+"#,
+        )
+        .unwrap();
+
+        let (_c99, _llvm, run_outs) = compile_and_run_dual(&main_rts, &dir, "t84");
+        if let Some((c_out, ll_out)) = run_outs {
+            assert_eq!(c_out, ll_out, "C99 and --llvm outputs differ!");
+            assert!(
+                ll_out.contains("OK_PURE_RTS_MODULES"),
+                "Expected OK_PURE_RTS_MODULES, got:\n{}",
+                ll_out
+            );
+        }
     }
 }

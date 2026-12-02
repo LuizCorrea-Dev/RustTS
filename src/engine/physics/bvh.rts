@@ -1,0 +1,347 @@
+module engine.physics.bvh;
+import core.math;
+import engine.math.vec3;
+
+@repr_c
+pub struct BvhTri {
+    pub v0: vec3::Vec3,
+    pub v1: vec3::Vec3,
+    pub v2: vec3::Vec3,
+    pub normal: vec3::Vec3,
+    pub user_id: u32,
+}
+
+@repr_c
+pub struct BvhNode {
+    pub box_min: vec3::Vec3,
+    pub box_max: vec3::Vec3,
+    pub left_or_first: i32,
+    pub right_or_count: i32,
+    pub is_leaf: bool,
+}
+
+@repr_c
+pub struct BvhHit {
+    pub point: vec3::Vec3,
+    pub normal: vec3::Vec3,
+    pub distance: f32,
+    pub tri_index: u32,
+    pub user_id: u32,
+    pub hit: bool,
+}
+
+@repr_c
+pub struct CapsuleSweepHit {
+    pub hit: bool,
+    pub resolved_pos: vec3::Vec3,
+    pub normal: vec3::Vec3,
+    pub depth: f32,
+    pub grounded: bool,
+    pub tri_index: u32,
+}
+
+fn tri_bounds_min(t: BvhTri) -> vec3::Vec3 {
+    return vec3::vec3_new(
+        math::min(t.v0.x, math::min(t.v1.x, t.v2.x)),
+        math::min(t.v0.y, math::min(t.v1.y, t.v2.y)),
+        math::min(t.v0.z, math::min(t.v1.z, t.v2.z))
+    );
+}
+
+fn tri_bounds_max(t: BvhTri) -> vec3::Vec3 {
+    return vec3::vec3_new(
+        math::max(t.v0.x, math::max(t.v1.x, t.v2.x)),
+        math::max(t.v0.y, math::max(t.v1.y, t.v2.y)),
+        math::max(t.v0.z, math::max(t.v1.z, t.v2.z))
+    );
+}
+
+// Constroi um BVH agrupado por baldes espaciais sobre o slice de triangulos (O(1) heap, StaticArena)
+@sealed_sig
+pub fn bvh_build(
+    tris: cap MutSlice<BvhTri>,
+    tri_count: u32,
+    nodes: cap MutSlice<BvhNode>,
+    leaf_size: u32
+) -> u32 {
+    if tri_count == 0 || nodes.len() < 1 || (tri_count as usize) > tris.len() {
+        return 0;
+    }
+    let bucket = if leaf_size > 0 { leaf_size } else { 4 };
+    let mut num_leaves = (tri_count + bucket - 1) / bucket;
+    if (num_leaves as usize) + 1 > nodes.len() {
+        num_leaves = (nodes.len() - 1) as u32;
+    }
+    if num_leaves == 0 {
+        return 0;
+    }
+
+    // No 0 = Raiz englobando todas as folhas [1 .. num_leaves]
+    let mut root_min = vec3::vec3_new(1000000000.0, 1000000000.0, 1000000000.0);
+    let mut root_max = vec3::vec3_new(-1000000000.0, -1000000000.0, -1000000000.0);
+
+    let mut l: u32 = 0;
+    while l < num_leaves {
+        let first = l * bucket;
+        let mut end = first + bucket;
+        if end > tri_count || (l + 1 == num_leaves) {
+            end = tri_count;
+        }
+        let mut bmin = vec3::vec3_new(1000000000.0, 1000000000.0, 1000000000.0);
+        let mut bmax = vec3::vec3_new(-1000000000.0, -1000000000.0, -1000000000.0);
+        let mut ti = first;
+        while ti < end {
+            let tri = tris[ti as usize];
+            let mn = tri_bounds_min(tri);
+            let mx = tri_bounds_max(tri);
+            bmin = vec3::vec3_new(math::min(bmin.x, mn.x), math::min(bmin.y, mn.y), math::min(bmin.z, mn.z));
+            bmax = vec3::vec3_new(math::max(bmax.x, mx.x), math::max(bmax.y, mx.y), math::max(bmax.z, mx.z));
+            ti += 1;
+        }
+        nodes[(1 + l) as usize] = BvhNode {
+            box_min: bmin,
+            box_max: bmax,
+            left_or_first: first as i32,
+            right_or_count: (end - first) as i32,
+            is_leaf: true,
+        };
+        root_min = vec3::vec3_new(math::min(root_min.x, bmin.x), math::min(root_min.y, bmin.y), math::min(root_min.z, bmin.z));
+        root_max = vec3::vec3_new(math::max(root_max.x, bmax.x), math::max(root_max.y, bmax.y), math::max(root_max.z, bmax.z));
+        l += 1;
+    }
+
+    nodes[0] = BvhNode {
+        box_min: root_min,
+        box_max: root_max,
+        left_or_first: 1,
+        right_or_count: num_leaves as i32,
+        is_leaf: false,
+    };
+    return 1 + num_leaves;
+}
+
+fn ray_aabb_hit(origin: vec3::Vec3, dir: vec3::Vec3, max_dist: f32, bmin: vec3::Vec3, bmax: vec3::Vec3) -> bool {
+    let mut tmin: f32 = 0.0;
+    let mut tmax: f32 = max_dist;
+
+    let ax = if math::abs(dir.x) < 0.000001 { 0.000001 } else { dir.x };
+    let tx1 = (bmin.x - origin.x) / ax;
+    let tx2 = (bmax.x - origin.x) / ax;
+    tmin = math::max(tmin, math::min(tx1, tx2));
+    tmax = math::min(tmax, math::max(tx1, tx2));
+
+    let ay = if math::abs(dir.y) < 0.000001 { 0.000001 } else { dir.y };
+    let ty1 = (bmin.y - origin.y) / ay;
+    let ty2 = (bmax.y - origin.y) / ay;
+    tmin = math::max(tmin, math::min(ty1, ty2));
+    tmax = math::min(tmax, math::max(ty1, ty2));
+
+    let az = if math::abs(dir.z) < 0.000001 { 0.000001 } else { dir.z };
+    let tz1 = (bmin.z - origin.z) / az;
+    let tz2 = (bmax.z - origin.z) / az;
+    tmin = math::max(tmin, math::min(tz1, tz2));
+    tmax = math::min(tmax, math::max(tz1, tz2));
+
+    return tmax >= tmin && tmax >= 0.0;
+}
+
+fn ray_triangle_moller(origin: vec3::Vec3, dir: vec3::Vec3, tri: BvhTri, max_dist: f32) -> f32 {
+    let e1 = vec3::vec3_sub(tri.v1, tri.v0);
+    let e2 = vec3::vec3_sub(tri.v2, tri.v0);
+    let h = vec3::vec3_cross(dir, e2);
+    let a = vec3::vec3_dot(e1, h);
+    if math::abs(a) < 0.000001 {
+        return -1.0;
+    }
+    let f = 1.0 / a;
+    let s = vec3::vec3_sub(origin, tri.v0);
+    let u = f * vec3::vec3_dot(s, h);
+    if u < 0.0 || u > 1.0 {
+        return -1.0;
+    }
+    let q = vec3::vec3_cross(s, e1);
+    let v = f * vec3::vec3_dot(dir, q);
+    if v < 0.0 || (u + v) > 1.0 {
+        return -1.0;
+    }
+    let t = f * vec3::vec3_dot(e2, q);
+    if t > 0.0001 && t <= max_dist {
+        return t;
+    }
+    return -1.0;
+}
+
+@sealed_sig
+pub fn bvh_raycast(
+    nodes: cap ReadSlice<BvhNode>,
+    node_count: u32,
+    tris: cap ReadSlice<BvhTri>,
+    origin: vec3::Vec3,
+    dir: vec3::Vec3,
+    max_dist: f32
+) -> BvhHit {
+    let mut best = BvhHit {
+        point: vec3::vec3_zero(),
+        normal: vec3::vec3_zero(),
+        distance: max_dist,
+        tri_index: 0,
+        user_id: 0,
+        hit: false,
+    };
+    if node_count == 0 || nodes.len() < 1 {
+        return best;
+    }
+    let root = nodes[0];
+    if !ray_aabb_hit(origin, dir, max_dist, root.box_min, root.box_max) {
+        return best;
+    }
+    let n_dir = vec3::vec3_normalize(dir);
+    let mut ni: u32 = if node_count > 1 { 1 } else { 0 };
+    while ni < node_count && (ni as usize) < nodes.len() {
+        let nd = nodes[ni as usize];
+        if nd.is_leaf && ray_aabb_hit(origin, n_dir, best.distance, nd.box_min, nd.box_max) {
+            let mut k: i32 = 0;
+            while k < nd.right_or_count {
+                let ti = (nd.left_or_first + k) as usize;
+                if ti < tris.len() {
+                    let tri = tris[ti];
+                    let t = ray_triangle_moller(origin, n_dir, tri, best.distance);
+                    if t > 0.0 && t < best.distance {
+                        best.distance = t;
+                        best.point = vec3::vec3_add(origin, vec3::vec3_scale(n_dir, t));
+                        best.normal = tri.normal;
+                        best.tri_index = ti as u32;
+                        best.user_id = tri.user_id;
+                        best.hit = true;
+                    }
+                }
+                k += 1;
+            }
+        }
+        ni += 1;
+    }
+    return best;
+}
+
+fn closest_point_on_seg_to_tri(p: vec3::Vec3, tri: BvhTri) -> vec3::Vec3 {
+    let ab = vec3::vec3_sub(tri.v1, tri.v0);
+    let ac = vec3::vec3_sub(tri.v2, tri.v0);
+    let ap = vec3::vec3_sub(p, tri.v0);
+    let d1 = vec3::vec3_dot(ab, ap);
+    let d2 = vec3::vec3_dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return tri.v0;
+    }
+    let bp = vec3::vec3_sub(p, tri.v1);
+    let d3 = vec3::vec3_dot(ab, bp);
+    let d4 = vec3::vec3_dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return tri.v1;
+    }
+    let cp = vec3::vec3_sub(p, tri.v2);
+    let d5 = vec3::vec3_dot(ab, cp);
+    let d6 = vec3::vec3_dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return tri.v2;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return vec3::vec3_add(tri.v0, vec3::vec3_scale(ab, v));
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return vec3::vec3_add(tri.v0, vec3::vec3_scale(ac, w));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return vec3::vec3_add(tri.v1, vec3::vec3_scale(vec3::vec3_sub(tri.v2, tri.v1), w));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    return vec3::vec3_add(tri.v0, vec3::vec3_add(vec3::vec3_scale(ab, v), vec3::vec3_scale(ac, w)));
+}
+
+// Sweep/Colisao Capsula (foot_pos + half_height up, radius) contra malha BVH (rampas, escadas e paredes)
+@sealed_sig
+pub fn bvh_capsule_sweep(
+    nodes: cap ReadSlice<BvhNode>,
+    node_count: u32,
+    tris: cap ReadSlice<BvhTri>,
+    capsule_base: vec3::Vec3,
+    capsule_top: vec3::Vec3,
+    radius: f32
+) -> CapsuleSweepHit {
+    let mut res = CapsuleSweepHit {
+        hit: false,
+        resolved_pos: capsule_base,
+        normal: vec3::vec3_up(),
+        depth: 0.0,
+        grounded: false,
+        tri_index: 0,
+    };
+    let cmin = vec3::vec3_new(
+        math::min(capsule_base.x, capsule_top.x) - radius,
+        math::min(capsule_base.y, capsule_top.y) - radius,
+        math::min(capsule_base.z, capsule_top.z) - radius
+    );
+    let cmax = vec3::vec3_new(
+        math::max(capsule_base.x, capsule_top.x) + radius,
+        math::max(capsule_base.y, capsule_top.y) + radius,
+        math::max(capsule_base.z, capsule_top.z) + radius
+    );
+    let r2 = radius * radius;
+    let seg = vec3::vec3_sub(capsule_top, capsule_base);
+    let seg_len2 = math::max(vec3::vec3_dot(seg, seg), 0.000001);
+
+    let mut ni: u32 = 0;
+    while ni < node_count && (ni as usize) < nodes.len() {
+        let nd = nodes[ni as usize];
+        let overlap = (cmin.x <= nd.box_max.x && cmax.x >= nd.box_min.x)
+                   && (cmin.y <= nd.box_max.y && cmax.y >= nd.box_min.y)
+                   && (cmin.z <= nd.box_max.z && cmax.z >= nd.box_min.z);
+        if nd.is_leaf && overlap {
+            let mut k: i32 = 0;
+            while k < nd.right_or_count {
+                let ti = (nd.left_or_first + k) as usize;
+                if ti < tris.len() {
+                    let tri = tris[ti];
+                    let tc = vec3::vec3_scale(vec3::vec3_add(tri.v0, vec3::vec3_add(tri.v1, tri.v2)), 0.3333333);
+                    let mut proj_t = vec3::vec3_dot(vec3::vec3_sub(tc, capsule_base), seg) / seg_len2;
+                    proj_t = math::clamp(proj_t, 0.0, 1.0);
+                    let seg_pt = vec3::vec3_add(capsule_base, vec3::vec3_scale(seg, proj_t));
+                    let cp_m = closest_point_on_seg_to_tri(seg_pt, tri);
+                    let cp_b = closest_point_on_seg_to_tri(capsule_base, tri);
+                    let diff_m = vec3::vec3_sub(seg_pt, cp_m);
+                    let diff_b = vec3::vec3_sub(capsule_base, cp_b);
+                    let d2_m = vec3::vec3_dot(diff_m, diff_m);
+                    let d2_b = vec3::vec3_dot(diff_b, diff_b);
+                    let use_base = d2_b < d2_m;
+                    let diff = if use_base { diff_b } else { diff_m };
+                    let d2 = if use_base { d2_b } else { d2_m };
+                    if d2 < r2 {
+                        let dist = math::sqrt(math::max(d2, 0.0000001));
+                        let pen = radius - dist;
+                        let nrm = if dist > 0.0001 { vec3::vec3_scale(diff, 1.0 / dist) } else { tri.normal };
+                        res.resolved_pos = vec3::vec3_add(res.resolved_pos, vec3::vec3_scale(nrm, pen));
+                        res.hit = true;
+                        if pen > res.depth {
+                            res.depth = pen;
+                            res.normal = nrm;
+                            res.tri_index = ti as u32;
+                        }
+                        if nrm.y >= 0.45 {
+                            res.grounded = true;
+                        }
+                    }
+                }
+                k += 1;
+            }
+        }
+        ni += 1;
+    }
+    return res;
+}

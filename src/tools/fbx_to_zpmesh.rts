@@ -1,0 +1,849 @@
+module tools.fbx_to_zpmesh;
+import core.mem;
+import core.math;
+import tools.zpmesh;
+
+pub const FBX_MAGIC_LEN: usize = 20;
+
+@repr_c
+pub struct FbxConvertReport {
+    pub ok: bool,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub triangle_count: u32,
+    pub material_count: u32,
+    pub texture_count: u32,
+    pub bone_count: u32,
+    pub anim_count: u32,
+    pub bytes_written: u32,
+}
+
+pub fn fbx_read_u16_le(buf: cap ReadSlice<u8>, off: usize) -> u16 {
+    let b0: u32 = buf[off + 0] as u32;
+    let b1: u32 = buf[off + 1] as u32;
+    return (b0 | (b1 << 8)) as u16;
+}
+
+pub fn fbx_read_u32_le(buf: cap ReadSlice<u8>, off: usize) -> u32 {
+    let b0: u32 = buf[off + 0] as u32;
+    let b1: u32 = buf[off + 1] as u32;
+    let b2: u32 = buf[off + 2] as u32;
+    let b3: u32 = buf[off + 3] as u32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+pub fn fbx_read_i32_le(buf: cap ReadSlice<u8>, off: usize) -> i32 {
+    return fbx_read_u32_le(buf, off) as i32;
+}
+
+pub fn fbx_read_u64_le(buf: cap ReadSlice<u8>, off: usize) -> u64 {
+    let lo: u64 = fbx_read_u32_le(buf, off) as u64;
+    let hi: u64 = fbx_read_u32_le(buf, off + 4) as u64;
+    return lo | (hi << 32);
+}
+
+pub fn fbx_write_u32_le(dst: cap MutSlice<u8>, off: usize, val: u32) {
+    dst[off + 0] = (val & 0xFF) as u8;
+    dst[off + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[off + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[off + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+pub fn fbx_write_i32_le(dst: cap MutSlice<u8>, off: usize, val: i32) {
+    fbx_write_u32_le(dst, off, val as u32);
+}
+
+// Converte IEEE-754 f64 (8 bytes little-endian) para f32
+pub fn fbx_read_f64_as_f32(buf: cap ReadSlice<u8>, off: usize) -> f32 {
+    let lo: u32 = fbx_read_u32_le(buf, off);
+    let hi: u32 = fbx_read_u32_le(buf, off + 4);
+    let sign: u32 = hi & 0x80000000;
+    let exp64: i32 = ((hi >> 20) & 0x7FF) as i32;
+    let mant_hi: u32 = hi & 0x000FFFFF;
+    if exp64 == 0 {
+        return 0.0;
+    }
+    if exp64 == 2047 {
+        return 0.0;
+    }
+    let exp32: i32 = exp64 - 1023 + 127;
+    if exp32 <= 0 {
+        return 0.0;
+    }
+    if exp32 >= 255 {
+        return mem::f32_from_bits(sign | 0x7F800000);
+    }
+    let mant32: u32 = (mant_hi << 3) | (lo >> 29);
+    let bits32: u32 = sign | ((exp32 as u32) << 23) | mant32;
+    return mem::f32_from_bits(bits32);
+}
+
+pub fn fbx_read_f32_le(buf: cap ReadSlice<u8>, off: usize) -> f32 {
+    return mem::f32_from_bits(fbx_read_u32_le(buf, off));
+}
+
+pub fn fbx_check_header(buf: cap ReadSlice<u8>, len: usize) -> bool {
+    if len < 27 {
+        return false;
+    }
+    // "Kaydara FBX Binary  \0"
+    return buf[0] == 75
+        && buf[1] == 97
+        && buf[2] == 121
+        && buf[3] == 100
+        && buf[4] == 97
+        && buf[5] == 114
+        && buf[6] == 97
+        && buf[8] == 70
+        && buf[9] == 66
+        && buf[10] == 88;
+}
+
+pub fn fbx_name_eq(buf: cap ReadSlice<u8>, name_off: usize, name_len: usize, target: str) -> bool {
+    let tlen: usize = mem::str_len(target);
+    if name_len != tlen {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < tlen {
+        if buf[name_off + i] != mem::str_byte(target, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Descompressao zlib stored-block (RFC 1950/1951 BTYPE=00) ou copia direta quando encoding == 0
+pub fn fbx_decode_array_payload(
+    src: cap ReadSlice<u8>,
+    payload_off: usize,
+    comp_len: usize,
+    encoding: u32,
+    dst: cap MutSlice<u8>
+) -> usize {
+    if encoding == 0 {
+        let mut i: usize = 0;
+        while i < comp_len && i < dst.len() {
+            dst[i] = src[payload_off + i];
+            i = i + 1;
+        }
+        return i;
+    }
+    if comp_len < 6 {
+        return 0;
+    }
+    let cmf: u32 = src[payload_off] as u32;
+    let flg: u32 = src[payload_off + 1] as u32;
+    if (cmf & 15) != 8 {
+        return 0;
+    }
+    let mut pos: usize = payload_off + 2;
+    if (flg & 32) != 0 {
+        pos = pos + 4;
+    }
+    let end_pos: usize = payload_off + comp_len;
+    let mut out_len: usize = 0;
+    let mut done: bool = false;
+    while pos < end_pos && !done {
+        let hdr: u8 = src[pos];
+        pos = pos + 1;
+        let bfinal: u8 = hdr & 1;
+        let btype: u8 = (hdr >> 1) & 3;
+        if btype != 0 || (pos + 4) > end_pos {
+            return out_len;
+        }
+        let blk_len: usize = fbx_read_u16_aligned_at(src, pos) as usize;
+        pos = pos + 4;
+        let mut k: usize = 0;
+        while k < blk_len && (pos + k) < end_pos && (out_len + k) < dst.len() {
+            dst[out_len + k] = src[pos + k];
+            k = k + 1;
+        }
+        out_len = out_len + k;
+        pos = pos + blk_len;
+        if bfinal != 0 {
+            done = true;
+        }
+    }
+    return out_len;
+}
+
+pub fn fbx_read_u16_aligned_at(src: cap ReadSlice<u8>, pos: usize) -> u16 {
+    return fbx_read_u16_le(src, pos);
+}
+
+pub fn fbx_skip_prop(src: cap ReadSlice<u8>, off: usize, limit: usize) -> usize {
+    if off >= limit {
+        return limit;
+    }
+    let tag: u8 = src[off];
+    let p: usize = off + 1;
+    // 'C' (1B)
+    if tag == 67 {
+        return p + 1;
+    }
+    // 'Y' (2B)
+    if tag == 89 {
+        return p + 2;
+    }
+    // 'I' (73) | 'F' (70) (4B)
+    if tag == 73 || tag == 70 {
+        return p + 4;
+    }
+    // 'D' (68) | 'L' (76) (8B)
+    if tag == 68 || tag == 76 {
+        return p + 8;
+    }
+    // 'S' (83) | 'R' (82) (4B len + bytes)
+    if tag == 83 || tag == 82 {
+        if (p + 4) > limit {
+            return limit;
+        }
+        let slen: usize = fbx_read_u32_le(src, p) as usize;
+        return p + 4 + slen;
+    }
+    // 'f'(102), 'd'(100), 'l'(108), 'i'(105), 'b'(98) -> 12B header + comp_len
+    if tag == 102 || tag == 100 || tag == 108 || tag == 105 || tag == 98 {
+        if (p + 12) > limit {
+            return limit;
+        }
+        let comp_len: usize = fbx_read_u32_le(src, p + 8) as usize;
+        return p + 12 + comp_len;
+    }
+    return limit;
+}
+
+pub fn fbx_read_node_header(
+    src: cap ReadSlice<u8>,
+    off: usize,
+    is_64: bool,
+    end_off: inout usize,
+    num_props: inout usize,
+    prop_list_len: inout usize,
+    name_off: inout usize,
+    name_len: inout usize,
+    children_off: inout usize
+) -> bool {
+    let hdr_sz: usize = if is_64 { 25 } else { 13 };
+    if (off + hdr_sz) > src.len() {
+        end_off = 0;
+        return false;
+    }
+    if is_64 {
+        end_off = fbx_read_u64_le(src, off) as usize;
+        num_props = fbx_read_u64_le(src, off + 8) as usize;
+        prop_list_len = fbx_read_u64_le(src, off + 16) as usize;
+        name_len = src[off + 24] as usize;
+        name_off = off + 25;
+    } else {
+        end_off = fbx_read_u32_le(src, off) as usize;
+        num_props = fbx_read_u32_le(src, off + 4) as usize;
+        prop_list_len = fbx_read_u32_le(src, off + 8) as usize;
+        name_len = src[off + 12] as usize;
+        name_off = off + 13;
+    }
+    if end_off == 0 {
+        return false;
+    }
+    children_off = name_off + name_len + prop_list_len;
+    return true;
+}
+
+pub fn fbx_extract_float_array(
+    src: cap ReadSlice<u8>,
+    prop_off: usize,
+    scratch: cap MutSlice<u8>,
+    out_floats: cap MutSlice<f32>
+) -> usize {
+    let tag: u8 = src[prop_off];
+    if tag != 100 && tag != 102 {
+        return 0;
+    }
+    let arr_len: usize = fbx_read_u32_le(src, prop_off + 1) as usize;
+    let encoding: u32 = fbx_read_u32_le(src, prop_off + 5);
+    let comp_len: usize = fbx_read_u32_le(src, prop_off + 9) as usize;
+    let payload_off: usize = prop_off + 13;
+    let dec_bytes: usize = fbx_decode_array_payload(src, payload_off, comp_len, encoding, scratch);
+    let mut count: usize = 0;
+    if tag == 100 {
+        while count < arr_len && count < out_floats.len() && ((count + 1) * 8) <= dec_bytes {
+            out_floats[count] = fbx_read_f64_as_f32(scratch, count * 8);
+            count = count + 1;
+        }
+    } else {
+        while count < arr_len && count < out_floats.len() && ((count + 1) * 4) <= dec_bytes {
+            out_floats[count] = fbx_read_f32_le(scratch, count * 4);
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+pub fn fbx_extract_i32_array(
+    src: cap ReadSlice<u8>,
+    prop_off: usize,
+    scratch: cap MutSlice<u8>,
+    out_ints: cap MutSlice<i32>
+) -> usize {
+    let tag: u8 = src[prop_off];
+    if tag != 105 {
+        return 0;
+    }
+    let arr_len: usize = fbx_read_u32_le(src, prop_off + 1) as usize;
+    let encoding: u32 = fbx_read_u32_le(src, prop_off + 5);
+    let comp_len: usize = fbx_read_u32_le(src, prop_off + 9) as usize;
+    let payload_off: usize = prop_off + 13;
+    let dec_bytes: usize = fbx_decode_array_payload(src, payload_off, comp_len, encoding, scratch);
+    let mut count: usize = 0;
+    while count < arr_len && count < out_ints.len() && ((count + 1) * 4) <= dec_bytes {
+        out_ints[count] = fbx_read_i32_le(scratch, count * 4);
+        count = count + 1;
+    }
+    return count;
+}
+
+// Calcula tangentes ortonormalizadas pelo metodo de Lengyel (Gram-Schmidt + handedness)
+pub fn fbx_compute_lengyel_tangents(
+    v_cnt: usize,
+    i_cnt: usize,
+    px: cap ReadSlice<f32>,
+    py: cap ReadSlice<f32>,
+    pz: cap ReadSlice<f32>,
+    nx: cap ReadSlice<f32>,
+    ny: cap ReadSlice<f32>,
+    nz: cap ReadSlice<f32>,
+    uv_u: cap ReadSlice<f32>,
+    uv_v: cap ReadSlice<f32>,
+    indices: cap ReadSlice<u32>,
+    tan1_x: cap MutSlice<f32>,
+    tan1_y: cap MutSlice<f32>,
+    tan1_z: cap MutSlice<f32>,
+    tan2_x: cap MutSlice<f32>,
+    tan2_y: cap MutSlice<f32>,
+    tan2_z: cap MutSlice<f32>,
+    out_tx: cap MutSlice<f32>,
+    out_ty: cap MutSlice<f32>,
+    out_tz: cap MutSlice<f32>,
+    out_tw: cap MutSlice<f32>
+) {
+    let mut vi: usize = 0;
+    while vi < v_cnt {
+        tan1_x[vi] = 0.0;
+        tan1_y[vi] = 0.0;
+        tan1_z[vi] = 0.0;
+        tan2_x[vi] = 0.0;
+        tan2_y[vi] = 0.0;
+        tan2_z[vi] = 0.0;
+        vi = vi + 1;
+    }
+
+    let mut ti: usize = 0;
+    while (ti + 2) < i_cnt {
+        let i0: usize = indices[ti + 0] as usize;
+        let i1: usize = indices[ti + 1] as usize;
+        let i2: usize = indices[ti + 2] as usize;
+        if i0 < v_cnt && i1 < v_cnt && i2 < v_cnt {
+            let x1: f32 = px[i1] - px[i0];
+            let y1: f32 = py[i1] - py[i0];
+            let z1: f32 = pz[i1] - pz[i0];
+            let x2: f32 = px[i2] - px[i0];
+            let y2: f32 = py[i2] - py[i0];
+            let z2: f32 = pz[i2] - pz[i0];
+            let s1: f32 = uv_u[i1] - uv_u[i0];
+            let t1: f32 = uv_v[i1] - uv_v[i0];
+            let s2: f32 = uv_u[i2] - uv_u[i0];
+            let t2: f32 = uv_v[i2] - uv_v[i0];
+            let denom: f32 = (s1 * t2) - (s2 * t1);
+            let r: f32 = if math::abs(denom) > 0.000001 { 1.0 / denom } else { 1.0 };
+            let sx: f32 = ((t2 * x1) - (t1 * x2)) * r;
+            let sy: f32 = ((t2 * y1) - (t1 * y2)) * r;
+            let sz: f32 = ((t2 * z1) - (t1 * z2)) * r;
+            let tx_d: f32 = ((s1 * x2) - (s2 * x1)) * r;
+            let ty_d: f32 = ((s1 * y2) - (s2 * y1)) * r;
+            let tz_d: f32 = ((s1 * z2) - (s2 * z1)) * r;
+
+            tan1_x[i0] = tan1_x[i0] + sx; tan1_y[i0] = tan1_y[i0] + sy; tan1_z[i0] = tan1_z[i0] + sz;
+            tan1_x[i1] = tan1_x[i1] + sx; tan1_y[i1] = tan1_y[i1] + sy; tan1_z[i1] = tan1_z[i1] + sz;
+            tan1_x[i2] = tan1_x[i2] + sx; tan1_y[i2] = tan1_y[i2] + sy; tan1_z[i2] = tan1_z[i2] + sz;
+
+            tan2_x[i0] = tan2_x[i0] + tx_d; tan2_y[i0] = tan2_y[i0] + ty_d; tan2_z[i0] = tan2_z[i0] + tz_d;
+            tan2_x[i1] = tan2_x[i1] + tx_d; tan2_y[i1] = tan2_y[i1] + ty_d; tan2_z[i1] = tan2_z[i1] + tz_d;
+            tan2_x[i2] = tan2_x[i2] + tx_d; tan2_y[i2] = tan2_y[i2] + ty_d; tan2_z[i2] = tan2_z[i2] + tz_d;
+        }
+        ti = ti + 3;
+    }
+
+    vi = 0;
+    while vi < v_cnt {
+        let n_x: f32 = nx[vi];
+        let n_y: f32 = ny[vi];
+        let n_z: f32 = nz[vi];
+        let t_x: f32 = tan1_x[vi];
+        let t_y: f32 = tan1_y[vi];
+        let t_z: f32 = tan1_z[vi];
+        let ndott: f32 = (n_x * t_x) + (n_y * t_y) + (n_z * t_z);
+        let mut ox: f32 = t_x - (n_x * ndott);
+        let mut oy: f32 = t_y - (n_y * ndott);
+        let mut oz: f32 = t_z - (n_z * ndott);
+        let len: f32 = math::sqrt((ox * ox) + (oy * oy) + (oz * oz));
+        if len > 0.00001 {
+            ox = ox / len;
+            oy = oy / len;
+            oz = oz / len;
+        } else {
+            ox = 1.0;
+            oy = 0.0;
+            oz = 0.0;
+        }
+        let cx: f32 = (n_y * t_z) - (n_z * t_y);
+        let cy: f32 = (n_z * t_x) - (n_x * t_z);
+        let cz: f32 = (n_x * t_y) - (n_y * t_x);
+        let dot_b: f32 = (cx * tan2_x[vi]) + (cy * tan2_y[vi]) + (cz * tan2_z[vi]);
+        out_tx[vi] = ox;
+        out_ty[vi] = oy;
+        out_tz[vi] = oz;
+        out_tw[vi] = if dot_b < 0.0 { -1.0 } else { 1.0 };
+        vi = vi + 1;
+    }
+}
+
+// Converte buffer Kaydara FBX Binary (7400/7500) em memoria para .zpmesh v2 (MAGIC_ZPM2, Q16.16)
+pub fn fbx_convert_bytes_to_zpmesh_v2(
+    fbx_buf: cap ReadSlice<u8>,
+    fbx_len: usize,
+    scratch_bytes: cap MutSlice<u8>,
+    pos_f32: cap MutSlice<f32>,
+    norm_f32: cap MutSlice<f32>,
+    uv_f32: cap MutSlice<f32>,
+    poly_i32: cap MutSlice<i32>,
+    v_px: cap MutSlice<f32>,
+    v_py: cap MutSlice<f32>,
+    v_pz: cap MutSlice<f32>,
+    v_nx: cap MutSlice<f32>,
+    v_ny: cap MutSlice<f32>,
+    v_nz: cap MutSlice<f32>,
+    v_u: cap MutSlice<f32>,
+    v_v: cap MutSlice<f32>,
+    v_tx: cap MutSlice<f32>,
+    v_ty: cap MutSlice<f32>,
+    v_tz: cap MutSlice<f32>,
+    v_tw: cap MutSlice<f32>,
+    tan1_x: cap MutSlice<f32>,
+    tan1_y: cap MutSlice<f32>,
+    tan1_z: cap MutSlice<f32>,
+    tan2_x: cap MutSlice<f32>,
+    tan2_y: cap MutSlice<f32>,
+    tan2_z: cap MutSlice<f32>,
+    indices: cap MutSlice<u32>,
+    out_zpmesh: cap MutSlice<u8>
+) -> FbxConvertReport {
+    let fail_rep: FbxConvertReport = FbxConvertReport {
+        ok: false,
+        vertex_count: 0,
+        index_count: 0,
+        triangle_count: 0,
+        material_count: 0,
+        texture_count: 0,
+        bone_count: 0,
+        anim_count: 0,
+        bytes_written: 0,
+    };
+    if !fbx_check_header(fbx_buf, fbx_len) {
+        return fail_rep;
+    }
+
+    let fbx_ver: u32 = fbx_read_u32_le(fbx_buf, 23);
+    let is_64: bool = fbx_ver >= 7500;
+    let hdr_sz: usize = if is_64 { 25 } else { 13 };
+
+    let mut total_v: usize = 0;
+    let mut total_i: usize = 0;
+    let mut mat_cnt: u32 = 0;
+    let mut tex_cnt: u32 = 0;
+    let mut bone_cnt: u32 = 0;
+    let mut anim_cnt: u32 = 0;
+
+    let mut top_off: usize = 27;
+    while (top_off + hdr_sz) <= fbx_len {
+        let mut top_end: usize = 0;
+        let mut top_nprops: usize = 0;
+        let mut top_plen: usize = 0;
+        let mut top_noff: usize = 0;
+        let mut top_nlen: usize = 0;
+        let mut top_coff: usize = 0;
+        if !fbx_read_node_header(
+            fbx_buf,
+            top_off,
+            is_64,
+            inout top_end,
+            inout top_nprops,
+            inout top_plen,
+            inout top_noff,
+            inout top_nlen,
+            inout top_coff
+        ) {
+            top_off = fbx_len;
+        } else {
+            if fbx_name_eq(fbx_buf, top_noff, top_nlen, "Objects") {
+                let mut obj_off: usize = top_coff;
+                while (obj_off + hdr_sz) <= top_end {
+                    let mut obj_end: usize = 0;
+                    let mut obj_nprops: usize = 0;
+                    let mut obj_plen: usize = 0;
+                    let mut obj_noff: usize = 0;
+                    let mut obj_nlen: usize = 0;
+                    let mut obj_coff: usize = 0;
+                    if !fbx_read_node_header(
+                        fbx_buf,
+                        obj_off,
+                        is_64,
+                        inout obj_end,
+                        inout obj_nprops,
+                        inout obj_plen,
+                        inout obj_noff,
+                        inout obj_nlen,
+                        inout obj_coff
+                    ) {
+                        obj_off = top_end;
+                    } else {
+                        if fbx_name_eq(fbx_buf, obj_noff, obj_nlen, "Material") {
+                            mat_cnt = mat_cnt + 1;
+                        } else if fbx_name_eq(fbx_buf, obj_noff, obj_nlen, "Texture") {
+                            tex_cnt = tex_cnt + 1;
+                        } else if fbx_name_eq(fbx_buf, obj_noff, obj_nlen, "Deformer") {
+                            bone_cnt = bone_cnt + 1;
+                        } else if fbx_name_eq(fbx_buf, obj_noff, obj_nlen, "AnimationStack") {
+                            anim_cnt = anim_cnt + 1;
+                        } else if fbx_name_eq(fbx_buf, obj_noff, obj_nlen, "Geometry") {
+                            let mut pos_len: usize = 0;
+                            let mut norm_len: usize = 0;
+                            let mut uv_len: usize = 0;
+                            let mut poly_len: usize = 0;
+
+                            let mut g_off: usize = obj_coff;
+                            while (g_off + hdr_sz) <= obj_end {
+                                let mut g_end: usize = 0;
+                                let mut g_nprops: usize = 0;
+                                let mut g_plen: usize = 0;
+                                let mut g_noff: usize = 0;
+                                let mut g_nlen: usize = 0;
+                                let mut g_coff: usize = 0;
+                                if !fbx_read_node_header(
+                                    fbx_buf,
+                                    g_off,
+                                    is_64,
+                                    inout g_end,
+                                    inout g_nprops,
+                                    inout g_plen,
+                                    inout g_noff,
+                                    inout g_nlen,
+                                    inout g_coff
+                                ) {
+                                    g_off = obj_end;
+                                } else {
+                                    let g_prop0: usize = g_noff + g_nlen;
+                                    if fbx_name_eq(fbx_buf, g_noff, g_nlen, "Vertices") && g_nprops >= 1 {
+                                        pos_len = fbx_extract_float_array(fbx_buf, g_prop0, scratch_bytes, pos_f32);
+                                    } else if fbx_name_eq(fbx_buf, g_noff, g_nlen, "PolygonVertexIndex") && g_nprops >= 1 {
+                                        poly_len = fbx_extract_i32_array(fbx_buf, g_prop0, scratch_bytes, poly_i32);
+                                    } else if fbx_name_eq(fbx_buf, g_noff, g_nlen, "LayerElementNormal") {
+                                        let mut ln_off: usize = g_coff;
+                                        while (ln_off + hdr_sz) <= g_end {
+                                            let mut ln_end: usize = 0;
+                                            let mut ln_nprops: usize = 0;
+                                            let mut ln_plen: usize = 0;
+                                            let mut ln_noff: usize = 0;
+                                            let mut ln_nlen: usize = 0;
+                                            let mut ln_coff: usize = 0;
+                                            if !fbx_read_node_header(
+                                                fbx_buf,
+                                                ln_off,
+                                                is_64,
+                                                inout ln_end,
+                                                inout ln_nprops,
+                                                inout ln_plen,
+                                                inout ln_noff,
+                                                inout ln_nlen,
+                                                inout ln_coff
+                                            ) {
+                                                ln_off = g_end;
+                                            } else {
+                                                if fbx_name_eq(fbx_buf, ln_noff, ln_nlen, "Normals") && ln_nprops >= 1 {
+                                                    norm_len = fbx_extract_float_array(
+                                                        fbx_buf,
+                                                        ln_noff + ln_nlen,
+                                                        scratch_bytes,
+                                                        norm_f32
+                                                    );
+                                                }
+                                                ln_off = ln_end;
+                                            }
+                                        }
+                                    } else if fbx_name_eq(fbx_buf, g_noff, g_nlen, "LayerElementUV") {
+                                        let mut lu_off: usize = g_coff;
+                                        while (lu_off + hdr_sz) <= g_end {
+                                            let mut lu_end: usize = 0;
+                                            let mut lu_nprops: usize = 0;
+                                            let mut lu_plen: usize = 0;
+                                            let mut lu_noff: usize = 0;
+                                            let mut lu_nlen: usize = 0;
+                                            let mut lu_coff: usize = 0;
+                                            if !fbx_read_node_header(
+                                                fbx_buf,
+                                                lu_off,
+                                                is_64,
+                                                inout lu_end,
+                                                inout lu_nprops,
+                                                inout lu_plen,
+                                                inout lu_noff,
+                                                inout lu_nlen,
+                                                inout lu_coff
+                                            ) {
+                                                lu_off = g_end;
+                                            } else {
+                                                if fbx_name_eq(fbx_buf, lu_noff, lu_nlen, "UV") && lu_nprops >= 1 {
+                                                    uv_len = fbx_extract_float_array(
+                                                        fbx_buf,
+                                                        lu_noff + lu_nlen,
+                                                        scratch_bytes,
+                                                        uv_f32
+                                                    );
+                                                }
+                                                lu_off = lu_end;
+                                            }
+                                        }
+                                    }
+                                    g_off = g_end;
+                                }
+                            }
+
+                            let base_v: u32 = total_v as u32;
+                            let v_cnt_g: usize = pos_len / 3;
+                            let mut vi: usize = 0;
+                            while vi < v_cnt_g && total_v < v_px.len() {
+                                v_px[total_v] = pos_f32[vi * 3 + 0];
+                                v_py[total_v] = pos_f32[vi * 3 + 1];
+                                v_pz[total_v] = pos_f32[vi * 3 + 2];
+                                v_nx[total_v] = if (vi * 3 + 2) < norm_len { norm_f32[vi * 3 + 0] } else { 0.0 };
+                                v_ny[total_v] = if (vi * 3 + 2) < norm_len { norm_f32[vi * 3 + 1] } else { 1.0 };
+                                v_nz[total_v] = if (vi * 3 + 2) < norm_len { norm_f32[vi * 3 + 2] } else { 0.0 };
+                                v_u[total_v] = if (vi * 2 + 1) < uv_len { uv_f32[vi * 2 + 0] } else { 0.0 };
+                                v_v[total_v] = if (vi * 2 + 1) < uv_len { uv_f32[vi * 2 + 1] } else { 0.0 };
+                                total_v = total_v + 1;
+                                vi = vi + 1;
+                            }
+
+                            let mut poly_ring: [u32; 16] = [0; 16];
+                            let mut poly_deg: usize = 0;
+                            let mut pi: usize = 0;
+                            while pi < poly_len {
+                                let raw_idx: i32 = poly_i32[pi];
+                                if raw_idx < 0 {
+                                    let last_v: u32 = ((!raw_idx) as u32) + base_v;
+                                    if poly_deg < 16 {
+                                        poly_ring[poly_deg] = last_v;
+                                        poly_deg = poly_deg + 1;
+                                    }
+                                    if poly_deg >= 3 {
+                                        let mut t: usize = 1;
+                                        while (t + 1) < poly_deg && (total_i + 3) <= indices.len() {
+                                            indices[total_i + 0] = poly_ring[0];
+                                            indices[total_i + 1] = poly_ring[t];
+                                            indices[total_i + 2] = poly_ring[t + 1];
+                                            total_i = total_i + 3;
+                                            t = t + 1;
+                                        }
+                                    }
+                                    poly_deg = 0;
+                                } else {
+                                    if poly_deg < 16 {
+                                        poly_ring[poly_deg] = (raw_idx as u32) + base_v;
+                                        poly_deg = poly_deg + 1;
+                                    }
+                                }
+                                pi = pi + 1;
+                            }
+                        }
+                        obj_off = obj_end;
+                    }
+                }
+            }
+            top_off = top_end;
+        }
+    }
+
+    if total_v == 0 || total_i == 0 {
+        return fail_rep;
+    }
+
+    fbx_compute_lengyel_tangents(
+        total_v,
+        total_i,
+        v_px, v_py, v_pz,
+        v_nx, v_ny, v_nz,
+        v_u, v_v,
+        indices,
+        tan1_x, tan1_y, tan1_z,
+        tan2_x, tan2_y, tan2_z,
+        v_tx, v_ty, v_tz, v_tw
+    );
+
+    if mat_cnt == 0 {
+        mat_cnt = 1;
+    }
+
+    // Serializacao binaria .zpmesh v2 (52B header + 60B * V + 4B * I + descritores)
+    let needed_bytes: usize = 52 + (total_v * 60) + (total_i * 4) + ((mat_cnt as usize) * 8) + 4;
+    if needed_bytes > out_zpmesh.len() {
+        return fail_rep;
+    }
+
+    fbx_write_u32_le(out_zpmesh, 0, zpmesh::MAGIC_ZPM2);
+    fbx_write_u32_le(out_zpmesh, 4, 2);
+    fbx_write_u32_le(out_zpmesh, 8, 15);
+    fbx_write_u32_le(out_zpmesh, 12, total_v as u32);
+    fbx_write_u32_le(out_zpmesh, 16, total_i as u32);
+    fbx_write_u32_le(out_zpmesh, 20, mat_cnt);
+    fbx_write_u32_le(out_zpmesh, 24, tex_cnt);
+    fbx_write_u32_le(out_zpmesh, 28, bone_cnt);
+    fbx_write_u32_le(out_zpmesh, 32, if bone_cnt > 0 { total_v as u32 } else { 0 });
+    fbx_write_u32_le(out_zpmesh, 36, 0);
+    fbx_write_u32_le(out_zpmesh, 40, anim_cnt);
+    fbx_write_u32_le(out_zpmesh, 44, 0);
+    fbx_write_u32_le(out_zpmesh, 48, 1);
+
+    let mut cur: usize = 52;
+    let mut k: usize = 0;
+    while k < total_v {
+        fbx_write_i32_le(out_zpmesh, cur + 0, zpmesh::zpmesh_f32_to_q16(v_px[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 4, zpmesh::zpmesh_f32_to_q16(v_py[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 8, zpmesh::zpmesh_f32_to_q16(v_pz[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 12, zpmesh::zpmesh_f32_to_q16(v_nx[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 16, zpmesh::zpmesh_f32_to_q16(v_ny[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 20, zpmesh::zpmesh_f32_to_q16(v_nz[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 24, zpmesh::zpmesh_f32_to_q16(v_tx[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 28, zpmesh::zpmesh_f32_to_q16(v_ty[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 32, zpmesh::zpmesh_f32_to_q16(v_tz[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 36, zpmesh::zpmesh_f32_to_q16(v_tw[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 40, zpmesh::zpmesh_f32_to_q16(v_u[k]));
+        fbx_write_i32_le(out_zpmesh, cur + 44, zpmesh::zpmesh_f32_to_q16(v_v[k]));
+        fbx_write_u32_le(out_zpmesh, cur + 48, 0xFFFFFFFF);
+        fbx_write_u32_le(out_zpmesh, cur + 52, 0);
+        fbx_write_u32_le(out_zpmesh, cur + 56, 65536);
+        cur = cur + 60;
+        k = k + 1;
+    }
+
+    let mut ii: usize = 0;
+    while ii < total_i {
+        fbx_write_u32_le(out_zpmesh, cur, indices[ii]);
+        cur = cur + 4;
+        ii = ii + 1;
+    }
+
+    let mut mi: u32 = 0;
+    while mi < mat_cnt {
+        fbx_write_i32_le(out_zpmesh, cur + 0, zpmesh::zpmesh_f32_to_q16(0.8));
+        fbx_write_i32_le(out_zpmesh, cur + 4, zpmesh::zpmesh_f32_to_q16(0.1));
+        cur = cur + 8;
+        mi = mi + 1;
+    }
+    fbx_write_i32_le(out_zpmesh, cur, zpmesh::zpmesh_f32_to_q16(1.0));
+    cur = cur + 4;
+
+    return FbxConvertReport {
+        ok: true,
+        vertex_count: total_v as u32,
+        index_count: total_i as u32,
+        triangle_count: (total_i / 3) as u32,
+        material_count: mat_cnt,
+        texture_count: tex_cnt,
+        bone_count: bone_cnt,
+        anim_count: anim_cnt,
+        bytes_written: cur as u32,
+    };
+}
+
+// Converte um arquivo .fbx em disco diretamente para .zpmesh v2 usando `fs.write_raw_len`
+pub fn fbx_convert_file_to_zpmesh_v2(
+    fs: cap FileSystem,
+    in_fbx_path: str,
+    out_zpmesh_path: str,
+    fbx_buf: cap MutSlice<u8>,
+    scratch_bytes: cap MutSlice<u8>,
+    pos_f32: cap MutSlice<f32>,
+    norm_f32: cap MutSlice<f32>,
+    uv_f32: cap MutSlice<f32>,
+    poly_i32: cap MutSlice<i32>,
+    v_px: cap MutSlice<f32>,
+    v_py: cap MutSlice<f32>,
+    v_pz: cap MutSlice<f32>,
+    v_nx: cap MutSlice<f32>,
+    v_ny: cap MutSlice<f32>,
+    v_nz: cap MutSlice<f32>,
+    v_u: cap MutSlice<f32>,
+    v_v: cap MutSlice<f32>,
+    v_tx: cap MutSlice<f32>,
+    v_ty: cap MutSlice<f32>,
+    v_tz: cap MutSlice<f32>,
+    v_tw: cap MutSlice<f32>,
+    tan1_x: cap MutSlice<f32>,
+    tan1_y: cap MutSlice<f32>,
+    tan1_z: cap MutSlice<f32>,
+    tan2_x: cap MutSlice<f32>,
+    tan2_y: cap MutSlice<f32>,
+    tan2_z: cap MutSlice<f32>,
+    indices: cap MutSlice<u32>,
+    out_zpmesh: cap MutSlice<u8>
+) -> FbxConvertReport {
+    let read_n: usize = fs.read_raw_slice(in_fbx_path, fbx_buf);
+    if read_n < 27 {
+        return FbxConvertReport {
+            ok: false,
+            vertex_count: 0,
+            index_count: 0,
+            triangle_count: 0,
+            material_count: 0,
+            texture_count: 0,
+            bone_count: 0,
+            anim_count: 0,
+            bytes_written: 0,
+        };
+    }
+    let rep: FbxConvertReport = fbx_convert_bytes_to_zpmesh_v2(
+        fbx_buf,
+        read_n,
+        scratch_bytes,
+        pos_f32,
+        norm_f32,
+        uv_f32,
+        poly_i32,
+        v_px, v_py, v_pz,
+        v_nx, v_ny, v_nz,
+        v_u, v_v,
+        v_tx, v_ty, v_tz, v_tw,
+        tan1_x, tan1_y, tan1_z,
+        tan2_x, tan2_y, tan2_z,
+        indices,
+        out_zpmesh
+    );
+    if !rep.ok {
+        return rep;
+    }
+    let wrote: bool = fs.write_raw_len(out_zpmesh_path, out_zpmesh, rep.bytes_written as usize);
+    if !wrote {
+        return FbxConvertReport {
+            ok: false,
+            vertex_count: 0,
+            index_count: 0,
+            triangle_count: 0,
+            material_count: 0,
+            texture_count: 0,
+            bone_count: 0,
+            anim_count: 0,
+            bytes_written: 0,
+        };
+    }
+    return rep;
+}

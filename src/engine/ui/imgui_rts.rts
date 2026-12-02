@@ -393,3 +393,101 @@ pub fn ui_slider_float_labeled(
     ui_draw_text(inout ctx, verts, inds, line.as_str(), sx + 12.0, sy + ((h - 10.0) * 0.5), 9.0, 10.0, COLOR_TEXT_WHITE);
     return changed;
 }
+
+// Campo de texto imediato para nomes de entidades/filtros/presets (zero heap, editado via MutSlice<u8>)
+@sealed_sig
+pub fn ui_text_input(
+    ctx: inout UiContext,
+    verts: cap MutSlice<UiVertex>,
+    inds: cap MutSlice<u32>,
+    widget_id: u32,
+    w: float,
+    h: float,
+    label: str,
+    text_chars: cap MutSlice<u8>,
+    text_len: inout u32,
+    append_char_ascii: u8,
+    backspace: bool
+) -> bool {
+    let bx = ctx.cursor_x;
+    let by = ctx.cursor_y;
+    let hovered = ui_point_in_rect(ctx.mouse_x, ctx.mouse_y, bx, by, w, h);
+
+    if hovered {
+        ctx.hot_widget_id = widget_id;
+        if ctx.mouse_clicked {
+            ctx.active_widget_id = widget_id;
+        }
+    }
+
+    let focused = ctx.active_widget_id == widget_id;
+    let mut changed = false;
+
+    if focused && backspace && text_len > 0 {
+        text_len -= 1;
+        changed = true;
+    }
+    if focused && append_char_ascii >= 32 && append_char_ascii <= 126 {
+        let cap_u = text_chars.len() as u32;
+        if text_len < cap_u {
+            text_chars[text_len as usize] = append_char_ascii;
+            text_len += 1;
+            changed = true;
+        }
+    }
+
+    let bg = if focused { COLOR_WIDGET_ACTIVE } else if hovered { COLOR_WIDGET_HOVER } else { COLOR_WIDGET_IDLE };
+    ui_push_quad(inout ctx, verts, inds, bx, by, w, h, 0.0, 0.0, 0.001, 0.001, bg);
+
+    ui_draw_text(inout ctx, verts, inds, label, bx + 8.0, by + ((h - 10.0) * 0.5), 9.0, 10.0, COLOR_TEXT_WHITE);
+    let mut digits_off = (label.len() as float) * 9.0 * 0.90 + 14.0;
+    let cell_uv = 1.0 / 16.0;
+    let mut ci: u32 = 0;
+    while ci < text_len && (ci as usize) < text_chars.len() {
+        let ch = text_chars[ci as usize];
+        if ch >= 32 && ch <= 126 {
+            let col = (ch % 16) as float;
+            let row = (ch / 16) as float;
+            let u0 = col * cell_uv;
+            let v0 = row * cell_uv;
+            ui_push_quad(inout ctx, verts, inds, bx + digits_off, by + ((h - 10.0) * 0.5), 9.0, 10.0, u0, v0, u0 + cell_uv, v0 + cell_uv, COLOR_TEXT_WHITE);
+        }
+        digits_off += 8.0;
+        ci += 1;
+    }
+    ctx.cursor_y += h + 6.0;
+    return changed;
+}
+
+// Seletor dropdown imediato ciclico sobre uma lista de opcoes (zero heap)
+@sealed_sig
+pub fn ui_dropdown(
+    ctx: inout UiContext,
+    verts: cap MutSlice<UiVertex>,
+    inds: cap MutSlice<u32>,
+    widget_id: u32,
+    w: float,
+    h: float,
+    label: str,
+    selected_idx: inout u32,
+    option_count: u32
+) -> bool {
+    let bx = ctx.cursor_x;
+    let by = ctx.cursor_y;
+    let clicked = ui_button_colored(inout ctx, verts, inds, widget_id, w, h, COLOR_WIDGET_IDLE);
+    let mut changed = false;
+    if clicked && option_count > 0 {
+        selected_idx = (selected_idx + 1) % option_count;
+        changed = true;
+    }
+
+    let mut line: str64 = str64::new();
+    line.push_str(label);
+    line.push_str(" [");
+    line.push_u32(selected_idx);
+    line.push_str("/");
+    line.push_u32(option_count);
+    line.push_str("]");
+    ui_draw_text(inout ctx, verts, inds, line.as_str(), bx + 8.0, by + ((h - 10.0) * 0.5), 9.0, 10.0, COLOR_TEXT_WHITE);
+    return changed;
+}

@@ -1,0 +1,214 @@
+module engine.gpu.shadow_atlas;
+
+pub const REFUSAL_NONE: u32        = 0;
+pub const REFUSAL_TOO_LARGE: u32   = 1;
+pub const REFUSAL_TILE_BUDGET: u32 = 2;
+pub const REFUSAL_NO_SPACE: u32    = 3;
+
+@view
+pub struct ShadowAtlas {
+    pub max_size: u32,
+    pub min_tile_size: u32,
+    pub max_tiles: u32,
+    pub grid_dim: u32,
+    pub tile_count: u32,
+    pub occupied: cap MutSlice<u8>,
+    pub tiles_x: cap MutSlice<u32>,
+    pub tiles_y: cap MutSlice<u32>,
+    pub tiles_size: cap MutSlice<u32>,
+    pub tiles_cells: cap MutSlice<u32>,
+    pub tiles_cx: cap MutSlice<u32>,
+    pub tiles_cy: cap MutSlice<u32>,
+}
+
+@sealed_sig
+pub fn shadow_atlas_init(
+    atlas: inout ShadowAtlas,
+    max_size: u32,
+    min_tile_size: u32,
+    max_tiles: u32
+) {
+    let safe_min: u32 = if min_tile_size > 0 { min_tile_size } else { 256 };
+    let safe_max: u32 = if max_size >= safe_min { max_size } else { safe_min };
+    let gdim: u32 = safe_max / safe_min;
+    atlas.occupied.fill(0);
+    atlas.tiles_x.fill(0);
+    atlas.tiles_y.fill(0);
+    atlas.tiles_size.fill(0);
+    atlas.tiles_cells.fill(0);
+    atlas.tiles_cx.fill(0);
+    atlas.tiles_cy.fill(0);
+    atlas.max_size = safe_max;
+    atlas.min_tile_size = safe_min;
+    atlas.max_tiles = max_tiles;
+    atlas.grid_dim = gdim;
+    atlas.tile_count = 0;
+}
+
+@sealed_sig
+pub fn shadow_atlas_reset(atlas: inout ShadowAtlas) {
+    atlas.occupied.fill(0);
+    atlas.tile_count = 0;
+}
+
+@sealed_sig
+pub fn shadow_atlas_region_free(
+    atlas: ShadowAtlas,
+    cx: u32,
+    cy: u32,
+    cells: u32
+) -> bool {
+    let gdim: u32 = atlas.grid_dim;
+    if cx + cells > gdim || cy + cells > gdim {
+        return false;
+    }
+    let mut dy: u32 = 0;
+    while dy < cells {
+        let mut dx: u32 = 0;
+        while dx < cells {
+            let idx: usize = ((cy + dy) * gdim + (cx + dx)) as usize;
+            if atlas.occupied[idx] != 0 {
+                return false;
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    return true;
+}
+
+@sealed_sig
+pub fn shadow_atlas_mark_region(
+    atlas: inout ShadowAtlas,
+    cx: u32,
+    cy: u32,
+    cells: u32,
+    val: u8
+) {
+    let gdim: u32 = atlas.grid_dim;
+    let mut dy: u32 = 0;
+    while dy < cells {
+        let mut dx: u32 = 0;
+        while dx < cells {
+            let idx: usize = ((cy + dy) * gdim + (cx + dx)) as usize;
+            atlas.occupied[idx] = val;
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+}
+
+// Alocacao transacional all-or-nothing alinhada em celulas (cells x cells).
+// Se falhar em qualquer tile do lote, desfaz todas as marcacoes parciais.
+@sealed_sig
+pub fn shadow_atlas_allocate(
+    atlas: inout ShadowAtlas,
+    count: u32,
+    cells: u32,
+    refusal: inout u32
+) -> i32 {
+    if count == 0 {
+        refusal = REFUSAL_NONE;
+        return 0;
+    }
+    let gdim: u32 = atlas.grid_dim;
+    if cells == 0 || cells > gdim {
+        refusal = REFUSAL_TOO_LARGE;
+        return -1;
+    }
+    if atlas.tile_count + count > atlas.max_tiles {
+        refusal = REFUSAL_TILE_BUDGET;
+        return -1;
+    }
+
+    let base_idx: u32 = atlas.tile_count;
+    let mut allocated: u32 = 0;
+    let mut failed: bool = false;
+
+    while allocated < count && !failed {
+        let mut found: bool = false;
+        let mut cy: u32 = 0;
+        while cy + cells <= gdim && !found {
+            let mut cx: u32 = 0;
+            while cx + cells <= gdim && !found {
+                if shadow_atlas_region_free(atlas, cx, cy, cells) {
+                    shadow_atlas_mark_region(inout atlas, cx, cy, cells, 1);
+                    let slot: usize = (base_idx + allocated) as usize;
+                    let px_size: u32 = cells * atlas.min_tile_size;
+                    atlas.tiles_x[slot] = cx * atlas.min_tile_size;
+                    atlas.tiles_y[slot] = cy * atlas.min_tile_size;
+                    atlas.tiles_size[slot] = px_size;
+                    atlas.tiles_cells[slot] = cells;
+                    atlas.tiles_cx[slot] = cx;
+                    atlas.tiles_cy[slot] = cy;
+                    found = true;
+                }
+                cx = cx + cells;
+            }
+            cy = cy + cells;
+        }
+        if !found {
+            failed = true;
+        } else {
+            allocated = allocated + 1;
+        }
+    }
+
+    if failed {
+        let mut rb: u32 = 0;
+        while rb < allocated {
+            let slot: usize = (base_idx + rb) as usize;
+            let r_cx: u32 = atlas.tiles_cx[slot];
+            let r_cy: u32 = atlas.tiles_cy[slot];
+            let r_cells: u32 = atlas.tiles_cells[slot];
+            shadow_atlas_mark_region(inout atlas, r_cx, r_cy, r_cells, 0);
+            rb = rb + 1;
+        }
+        refusal = REFUSAL_NO_SPACE;
+        return -1;
+    }
+
+    atlas.tile_count = base_idx + count;
+    refusal = REFUSAL_NONE;
+    return base_idx as i32;
+}
+
+// Menor potencia de 2 (>= min_tile_size) que cobre todos os tiles alocados no frame
+@sealed_sig
+pub fn shadow_atlas_occupied_size(atlas: ShadowAtlas) -> u32 {
+    if atlas.tile_count == 0 {
+        return 0;
+    }
+    let mut max_ext: u32 = atlas.min_tile_size;
+    let mut i: usize = 0;
+    let cnt: usize = atlas.tile_count as usize;
+    while i < cnt {
+        let ex: u32 = atlas.tiles_x[i] + atlas.tiles_size[i];
+        let ey: u32 = atlas.tiles_y[i] + atlas.tiles_size[i];
+        if ex > max_ext { max_ext = ex; }
+        if ey > max_ext { max_ext = ey; }
+        i = i + 1;
+    }
+    let mut p2: u32 = atlas.min_tile_size;
+    while p2 < max_ext && p2 < atlas.max_size {
+        p2 = p2 * 2;
+    }
+    if p2 > atlas.max_size {
+        return atlas.max_size;
+    }
+    return p2;
+}
+
+// Retangulo UV normalizado [u0, v0, du, dv] relativo a `texture_size`
+@sealed_sig
+pub fn shadow_atlas_unit_rect(atlas: ShadowAtlas, tile_idx: u32, texture_size: u32) -> vec4 {
+    if tile_idx >= atlas.tile_count || texture_size == 0 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let idx: usize = tile_idx as usize;
+    let inv: f32 = 1.0 / (texture_size as f32);
+    let u0: f32 = (atlas.tiles_x[idx] as f32) * inv;
+    let v0: f32 = (atlas.tiles_y[idx] as f32) * inv;
+    let sz: f32 = (atlas.tiles_size[idx] as f32) * inv;
+    return vec4(u0, v0, sz, sz);
+}

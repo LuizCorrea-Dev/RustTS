@@ -141,6 +141,7 @@ pub struct SymbolTable {
     pub fn_params: HashMap<String, Vec<FnParam>>,
     pub extern_fns: HashSet<String>,
     pub call_edges: HashMap<String, Vec<String>>,
+    pub unflattened_imports: HashSet<String>,
 }
 
 impl SymbolTable {
@@ -158,27 +159,37 @@ impl SymbolTable {
         let f32_ty = TypeExpr::Primitive(PrimitiveType::F32);
         let u32_ty = TypeExpr::Primitive(PrimitiveType::U32);
         for unary_math in [
-            "abs", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "exp", "log", "floor",
-            "ceil",
+            "abs", "sqrt", "sin", "cos", "tan", "tanh", "asin", "acos", "atan", "exp", "log",
+            "floor", "ceil", "round",
         ] {
-            let key = format!("math::{}", unary_math);
-            fn_return_types.insert(key.clone(), Some(f32_ty.clone()));
-            fn_param_types.insert(key, vec![f32_ty.clone()]);
+            for ns in ["math", "core.math"] {
+                let key = format!("{}::{}", ns, unary_math);
+                fn_return_types.insert(key.clone(), Some(f32_ty.clone()));
+                fn_param_types.insert(key, vec![f32_ty.clone()]);
+            }
         }
         for binary_math in ["min", "max", "atan2", "pow"] {
-            let key = format!("math::{}", binary_math);
-            fn_return_types.insert(key.clone(), Some(f32_ty.clone()));
-            fn_param_types.insert(key, vec![f32_ty.clone(), f32_ty.clone()]);
+            for ns in ["math", "core.math"] {
+                let key = format!("{}::{}", ns, binary_math);
+                fn_return_types.insert(key.clone(), Some(f32_ty.clone()));
+                fn_param_types.insert(key, vec![f32_ty.clone(), f32_ty.clone()]);
+            }
         }
         for ternary_math in ["clamp", "lerp"] {
-            let key = format!("math::{}", ternary_math);
-            fn_return_types.insert(key.clone(), Some(f32_ty.clone()));
-            fn_param_types.insert(key, vec![f32_ty.clone(), f32_ty.clone(), f32_ty.clone()]);
+            for ns in ["math", "core.math"] {
+                let key = format!("{}::{}", ns, ternary_math);
+                fn_return_types.insert(key.clone(), Some(f32_ty.clone()));
+                fn_param_types.insert(key, vec![f32_ty.clone(), f32_ty.clone(), f32_ty.clone()]);
+            }
         }
-        fn_return_types.insert("math::f32_from_bits".to_string(), Some(f32_ty.clone()));
-        fn_param_types.insert("math::f32_from_bits".to_string(), vec![u32_ty.clone()]);
-        fn_return_types.insert("math::f32_to_bits".to_string(), Some(u32_ty.clone()));
-        fn_param_types.insert("math::f32_to_bits".to_string(), vec![f32_ty.clone()]);
+        for ns in ["math", "core.math"] {
+            let k_from = format!("{}::f32_from_bits", ns);
+            fn_return_types.insert(k_from.clone(), Some(f32_ty.clone()));
+            fn_param_types.insert(k_from, vec![u32_ty.clone()]);
+            let k_to = format!("{}::f32_to_bits", ns);
+            fn_return_types.insert(k_to.clone(), Some(u32_ty.clone()));
+            fn_param_types.insert(k_to, vec![f32_ty.clone()]);
+        }
 
         // Intrínsecos de I/O determinístico para CLI e telemetria (`io::println`, `io::print_f32`, `io::print_i32`, `io::print_u32`)
         fn_return_types.insert("io::println".to_string(), None);
@@ -428,6 +439,20 @@ impl SymbolTable {
             }
         }
 
+        let is_flattened_project = module
+            .items
+            .iter()
+            .any(|it| matches!(it, Item::Function(f) if f.source_file.is_some()));
+        let mut unflattened_imports = HashSet::new();
+        if !is_flattened_project {
+            for imp in &module.imports {
+                if let Some(last) = imp.last() {
+                    unflattened_imports.insert(last.clone());
+                }
+                unflattened_imports.insert(imp.join("."));
+            }
+        }
+
         Self {
             functions,
             structs,
@@ -439,6 +464,7 @@ impl SymbolTable {
             fn_params,
             extern_fns,
             call_edges,
+            unflattened_imports,
         }
     }
 
@@ -793,7 +819,7 @@ impl SemanticAnalyzer {
         }
     }
 
-    fn is_gpu_shader_shared_type(ty: &TypeExpr) -> bool {
+    fn is_gpu_shader_shared_type(ty: &TypeExpr, sym_table: &SymbolTable) -> bool {
         match ty {
             TypeExpr::Primitive(
                 PrimitiveType::F32 | PrimitiveType::I32 | PrimitiveType::U32 | PrimitiveType::Fix32,
@@ -806,7 +832,15 @@ impl SemanticAnalyzer {
                 | MathType::Mat3
                 | MathType::Mat4,
             ) => true,
-            TypeExpr::Array(inner, _) => Self::is_gpu_shader_shared_type(inner),
+            TypeExpr::Array(inner, _) => Self::is_gpu_shader_shared_type(inner, sym_table),
+            TypeExpr::Named { name, generics } if generics.is_empty() => sym_table
+                .struct_decls
+                .get(name)
+                .map_or(false, |st| {
+                    st.attributes
+                        .iter()
+                        .any(|a| matches!(a, Attribute::ShaderShared))
+                }),
             _ => false,
         }
     }
@@ -816,6 +850,8 @@ impl SemanticAnalyzer {
             cap.domain_name.as_str(),
             "ReadColumn"
                 | "MutColumn"
+                | "ReadSlice"
+                | "MutSlice"
                 | "TimeStep"
                 | "GpuQueue"
                 | "WebGpuDevice"
@@ -825,6 +861,8 @@ impl SemanticAnalyzer {
             cap.kind,
             CapabilityKind::ReadColumn
                 | CapabilityKind::MutColumn
+                | CapabilityKind::ReadSlice
+                | CapabilityKind::MutSlice
                 | CapabilityKind::Clock
                 | CapabilityKind::DeviceQueue
                 | CapabilityKind::ScopedArena(ArenaScope::FrameOrRequest)
@@ -926,7 +964,7 @@ impl SemanticAnalyzer {
         // RTS-E0602: Verifica alinhamento e tipos std430/std140 em `@shader_shared struct`
         if s.attributes.iter().any(|a| matches!(a, Attribute::ShaderShared)) {
             for field in &s.fields {
-                if !Self::is_gpu_shader_shared_type(&field.ty) {
+                if !Self::is_gpu_shader_shared_type(&field.ty, sym_table) {
                     self.diagnostics.push(DiagnosticEntry {
                         error_code: "RTS-E0602".to_string(),
                         category: DiagnosticCategory::GpuLayoutAlignmentViolation,
@@ -1937,18 +1975,105 @@ impl SemanticAnalyzer {
                     };
                     let is_builtin_ns = matches!(
                         namespace.as_str(),
-                        "io" | "math" | "core" | "mem" | "time" | "physics" | "net" | "fs"
+                        "io" | "core.io"
+                            | "math"
+                            | "core.math"
+                            | "core"
+                            | "mem"
+                            | "time"
+                            | "physics"
+                            | "net"
+                            | "fs"
                     );
                     let lookup_key = if sym_table.functions.contains_key(&qualified_key)
+                        || sym_table.fn_return_types.contains_key(&qualified_key)
                         || is_builtin_ns
                         || namespace == "self"
                     {
-                        qualified_key
-                    } else if sym_table.functions.contains_key(called_fn) {
+                        qualified_key.clone()
+                    } else if sym_table.functions.contains_key(called_fn)
+                        || sym_table.fn_return_types.contains_key(called_fn)
+                    {
                         called_fn.clone()
                     } else {
-                        qualified_key
+                        qualified_key.clone()
                     };
+
+                    // Validação estrita de existência de função em `rtsc check` (§17.2 / §19.4)
+                    let is_valid_builtin_call = (namespace == "self"
+                        && matches!(
+                            called_fn.as_str(),
+                            "vec2" | "vec3" | "vec4" | "quat" | "Some" | "Ok" | "Err"
+                        ))
+                        || ((namespace == "Option" || namespace == "Result")
+                            && matches!(called_fn.as_str(), "Some" | "None" | "Ok" | "Err"))
+                        || (namespace == "Handle" && called_fn == "null")
+                        || (matches!(namespace.as_str(), "str64" | "str128" | "str256")
+                            && matches!(called_fn.as_str(), "new" | "from"))
+                        || ((namespace == "io" || namespace == "core.io")
+                            && matches!(
+                                called_fn.as_str(),
+                                "println" | "print_f32" | "print_i32" | "print_u32"
+                            ))
+                        || ((namespace == "math" || namespace == "core.math")
+                            && sym_table
+                                .fn_return_types
+                                .contains_key(&format!("math::{}", called_fn)))
+                        || matches!(namespace.as_str(), "core" | "time" | "physics" | "net" | "fs")
+                        || matches!(
+                            namespace.as_str(),
+                            "StdIO"
+                                | "FileRead"
+                                | "FileWrite"
+                                | "NetSocket"
+                                | "I2CBus"
+                                | "SpiBus"
+                                | "UartPort"
+                                | "GpioPin"
+                                | "WindowHost"
+                                | "InputDevice"
+                                | "FileSystem"
+                                | "AudioDevice"
+                                | "AudioInput"
+                                | "NetworkSocket"
+                                | "Clock"
+                        )
+                        || Self::is_unforgeable_capability_domain(namespace)
+                        || sym_table.enums.contains_key(namespace)
+                        || sym_table.structs.contains_key(namespace);
+
+                    let is_defined_fn = sym_table.functions.contains_key(&lookup_key)
+                        || sym_table.fn_return_types.contains_key(&lookup_key)
+                        || sym_table.functions.contains_key(called_fn)
+                        || sym_table.fn_return_types.contains_key(called_fn)
+                        || sym_table.extern_fns.contains(called_fn);
+
+                    let is_unflattened_ext_mod = namespace != "self"
+                        && !matches!(
+                            namespace.as_str(),
+                            "math" | "core.math" | "io" | "core.io" | "str64" | "str128" | "str256"
+                        )
+                        && sym_table.unflattened_imports.contains(namespace);
+
+                    if !is_valid_builtin_call && !is_defined_fn && !is_unflattened_ext_mod {
+                        let disp_call = if namespace == "self" {
+                            format!("{}()", called_fn)
+                        } else {
+                            format!("{}::{}()", namespace, called_fn)
+                        };
+                        self.diagnostics.push(DiagnosticEntry {
+                            error_code: "RTS-E0301".to_string(),
+                            category: DiagnosticCategory::TypeMismatch,
+                            file: self.file_path.clone(),
+                            span: *span,
+                            ast_node: format!("UndefinedFunction({})", disp_call),
+                            message: format!(
+                                "Undefined function '{}' called inside '{}'. Verify the function name or module import.",
+                                disp_call, func.name
+                            ),
+                            deterministic_fixes: vec![],
+                        });
+                    }
 
                     let mut escalated_slice_caps: Vec<CapabilitySpec> = Vec::new();
                     if let Some(callee_params) = sym_table.fn_params.get(&lookup_key) {
@@ -2065,7 +2190,61 @@ impl SemanticAnalyzer {
                 if let Some(TypeExpr::Primitive(rec_prim)) =
                     self.infer_expr_type(env, sym_table, receiver)
                 {
-                    if rec_prim.fixed_str_capacity().is_some() {
+                    if rec_prim == PrimitiveType::Str {
+                        match method.as_str() {
+                            "len" => {
+                                if !args.is_empty() {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0301".to_string(),
+                                        category: DiagnosticCategory::TypeMismatch,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: "StrMethodArity(len)".to_string(),
+                                        message: format!(
+                                            "Method '.len()' on 'str' expects 0 arguments, got {}.",
+                                            args.len()
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                }
+                            }
+                            "byte_at" => {
+                                if args.len() != 1 {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0301".to_string(),
+                                        category: DiagnosticCategory::TypeMismatch,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: "StrMethodArity(byte_at)".to_string(),
+                                        message: format!(
+                                            "Method '.byte_at(idx)' on 'str' expects 1 integer argument, got {}.",
+                                            args.len()
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                } else if let Some(actual) =
+                                    self.infer_expr_type(env, sym_table, &args[0])
+                                {
+                                    let exp_usize = TypeExpr::Primitive(PrimitiveType::Usize);
+                                    if !Self::types_compatible(&exp_usize, &actual) {
+                                        self.diagnostics.push(DiagnosticEntry {
+                                            error_code: "RTS-E0301".to_string(),
+                                            category: DiagnosticCategory::TypeMismatch,
+                                            file: self.file_path.clone(),
+                                            span: *span,
+                                            ast_node: "StrMethodArg(byte_at[0])".to_string(),
+                                            message: format!(
+                                                "Type mismatch in call to '.byte_at()' inside '{}': argument #1 expected 'usize' or integer, but found '{}'.",
+                                                func.name, actual
+                                            ),
+                                            deterministic_fixes: vec![],
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if rec_prim.fixed_str_capacity().is_some() {
                         let expected_args: Option<Vec<TypeExpr>> = match method.as_str() {
                             "clear" => Some(vec![]),
                             "push_str" => Some(vec![TypeExpr::Primitive(PrimitiveType::Str)]),
@@ -2709,7 +2888,17 @@ impl SemanticAnalyzer {
                 if let Some(TypeExpr::Primitive(rec_prim)) =
                     self.infer_expr_type(env, sym_table, receiver)
                 {
-                    if rec_prim.fixed_str_capacity().is_some() {
+                    if rec_prim == PrimitiveType::Str {
+                        match method.as_str() {
+                            "len" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Usize));
+                            }
+                            "byte_at" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::U8));
+                            }
+                            _ => {}
+                        }
+                    } else if rec_prim.fixed_str_capacity().is_some() {
                         match method.as_str() {
                             "len" | "capacity" => {
                                 return Some(TypeExpr::Primitive(PrimitiveType::Usize));
@@ -2951,8 +3140,11 @@ impl SemanticAnalyzer {
                 Some(CapGenericArg::TypeName("T".to_string())),
             )),
             "send" | "recv" | "broadcast" | "connect" | "udp_bind" | "udp_send_to"
-            | "udp_recv_from" | "tcp_connect" | "tcp_listen" | "tcp_accept" | "tcp_send"
-            | "tcp_recv" | "close_socket" => Some(CapabilitySpec::from_name_and_arg("NetSocket", None)),
+            | "udp_send_to_len" | "udp_recv_from" | "udp_recv_from_peer" | "udp_last_peer_port"
+            | "local_port" | "tcp_connect" | "tcp_listen" | "tcp_accept" | "tcp_send"
+            | "tcp_send_len" | "tcp_recv" | "close_socket" => {
+                Some(CapabilitySpec::from_name_and_arg("NetSocket", None))
+            }
             "query" | "select" | "find_by_id" | "fetch_one" => {
                 Some(CapabilitySpec::from_name_and_arg(
                     "SqlRead",
@@ -2975,8 +3167,10 @@ impl SemanticAnalyzer {
             | "set_fullscreen"
             | "set_cursor_locked"
             | "set_cursor_visible"
+            | "set_raw_mouse_input"
             | "width"
             | "height"
+            | "native_handle"
             | "poll_events"
             | "present_rgba"
             | "draw_text"
@@ -2992,6 +3186,8 @@ impl SemanticAnalyzer {
             | "mouse_y"
             | "mouse_dx"
             | "mouse_dy"
+            | "raw_mouse_dx"
+            | "raw_mouse_dy"
             | "mouse_wheel_delta"
             | "mouse_left_down"
             | "mouse_clicked"
@@ -3002,6 +3198,8 @@ impl SemanticAnalyzer {
             | "gamepad_move_y"
             | "gamepad_aim_x"
             | "gamepad_aim_y"
+            | "gamepad_left_trigger"
+            | "gamepad_right_trigger"
             | "gamepad_aim_active"
             | "gamepad_fire_down"
             | "was_gamepad_pressed"
@@ -3017,6 +3215,7 @@ impl SemanticAnalyzer {
             | "read_text"
             | "read_raw_slice"
             | "write_raw_slice"
+            | "write_raw_len"
             | "list_dir"
             | "load_image_rgba" => Some(CapabilitySpec::from_name_and_arg("FileSystem", None)),
             "write_synth_wav"
@@ -3026,7 +3225,11 @@ impl SemanticAnalyzer {
             | "mixer_play"
             | "mixer_set_channel"
             | "mixer_stop_channel"
-            | "mixer_mix_frame" => Some(CapabilitySpec::from_name_and_arg("AudioDevice", None)),
+            | "mixer_mix_frame"
+            | "mixer_submit_pcm"
+            | "mixer_stream_open"
+            | "mixer_stream_update"
+            | "mixer_stream_close" => Some(CapabilitySpec::from_name_and_arg("AudioDevice", None)),
             "open" | "set_muted" | "is_muted" | "read_pcm" => {
                 Some(CapabilitySpec::from_name_and_arg("AudioInput", None))
             }
@@ -3193,6 +3396,7 @@ impl SemanticAnalyzer {
     ) -> Option<Option<TypeExpr>> {
         let b = Some(Some(TypeExpr::Primitive(PrimitiveType::Bool)));
         let i = Some(Some(TypeExpr::Primitive(PrimitiveType::I32)));
+        let u16_t = Some(Some(TypeExpr::Primitive(PrimitiveType::U16)));
         let u64_t = Some(Some(TypeExpr::Primitive(PrimitiveType::U64)));
         let usize_t = Some(Some(TypeExpr::Primitive(PrimitiveType::Usize)));
         let f = Some(Some(TypeExpr::Primitive(PrimitiveType::F32)));
@@ -3211,11 +3415,13 @@ impl SemanticAnalyzer {
                 | "is_smoke_test",
             ) => b,
             (CapabilityKind::WindowHost, "width" | "height") => i,
+            (CapabilityKind::WindowHost, "native_handle") => u64_t,
             (
                 CapabilityKind::WindowHost,
                 "set_fullscreen"
                 | "set_cursor_locked"
                 | "set_cursor_visible"
+                | "set_raw_mouse_input"
                 | "present_rgba"
                 | "draw_text"
                 | "draw_rect"
@@ -3238,11 +3444,22 @@ impl SemanticAnalyzer {
             ) => b,
             (
                 CapabilityKind::InputDevice,
-                "mouse_x" | "mouse_y" | "mouse_dx" | "mouse_dy" | "mouse_wheel_delta",
+                "mouse_x"
+                | "mouse_y"
+                | "mouse_dx"
+                | "mouse_dy"
+                | "raw_mouse_dx"
+                | "raw_mouse_dy"
+                | "mouse_wheel_delta",
             ) => i,
             (
                 CapabilityKind::InputDevice,
-                "gamepad_move_x" | "gamepad_move_y" | "gamepad_aim_x" | "gamepad_aim_y",
+                "gamepad_move_x"
+                | "gamepad_move_y"
+                | "gamepad_aim_x"
+                | "gamepad_aim_y"
+                | "gamepad_left_trigger"
+                | "gamepad_right_trigger",
             ) => f,
             (CapabilityKind::InputDevice, "poll" | "set_vibration") => v,
             (
@@ -3254,19 +3471,20 @@ impl SemanticAnalyzer {
                 | "write_raw"
                 | "exists"
                 | "write_raw_slice"
+                | "write_raw_len"
                 | "load_image_rgba",
             ) => b,
             (CapabilityKind::FileSystem, "read_raw" | "file_size") => u64_t,
             (CapabilityKind::FileSystem, "read_text" | "read_raw_slice" | "list_dir") => usize_t,
             (
                 CapabilityKind::AudioDevice,
-                "write_synth_wav" | "mixer_init" | "mixer_load_wav",
+                "write_synth_wav" | "mixer_init" | "mixer_load_wav" | "mixer_submit_pcm",
             ) => b,
-            (CapabilityKind::AudioDevice, "mixer_play") => i,
-            (CapabilityKind::AudioDevice, "mixer_mix_frame") => usize_t,
+            (CapabilityKind::AudioDevice, "mixer_play" | "mixer_stream_open") => i,
+            (CapabilityKind::AudioDevice, "mixer_mix_frame" | "mixer_stream_update") => usize_t,
             (
                 CapabilityKind::AudioDevice,
-                "play_wav_async" | "mixer_set_channel" | "mixer_stop_channel",
+                "play_wav_async" | "mixer_set_channel" | "mixer_stop_channel" | "mixer_stream_close",
             ) => v,
             (CapabilityKind::AudioInput, "open" | "is_muted") => b,
             (CapabilityKind::AudioInput, "read_pcm") => usize_t,
@@ -3275,13 +3493,17 @@ impl SemanticAnalyzer {
                 CapabilityKind::Network,
                 "udp_bind"
                 | "udp_send_to"
+                | "udp_send_to_len"
                 | "udp_recv_from"
+                | "udp_recv_from_peer"
                 | "tcp_connect"
                 | "tcp_listen"
                 | "tcp_accept"
                 | "tcp_send"
+                | "tcp_send_len"
                 | "tcp_recv",
             ) => i,
+            (CapabilityKind::Network, "local_port" | "udp_last_peer_port") => u16_t,
             (CapabilityKind::Network, "close_socket") => v,
             (CapabilityKind::Clock, "tick_frame_fps" | "last_frame_ms") => f,
             _ => None,
@@ -3309,6 +3531,7 @@ impl SemanticAnalyzer {
         let u8_ty = TypeExpr::Primitive(PrimitiveType::U8);
         let u16_ty = TypeExpr::Primitive(PrimitiveType::U16);
         let u32_ty = TypeExpr::Primitive(PrimitiveType::U32);
+        let usize_ty = TypeExpr::Primitive(PrimitiveType::Usize);
         let f32_ty = TypeExpr::Primitive(PrimitiveType::F32);
         let slice_u32_ty = TypeExpr::Capability(CapabilitySpec::from_name_and_arg(
             "ReadSlice",
@@ -3325,6 +3548,14 @@ impl SemanticAnalyzer {
         let mut_slice_u8_ty = TypeExpr::Capability(CapabilitySpec::from_name_and_arg(
             "MutSlice",
             Some(CapGenericArg::ElementType(Box::new(u8_ty))),
+        ));
+        let mut_slice_u16_ty = TypeExpr::Capability(CapabilitySpec::from_name_and_arg(
+            "MutSlice",
+            Some(CapGenericArg::ElementType(Box::new(u16_ty.clone()))),
+        ));
+        let slice_i16_ty = TypeExpr::Capability(CapabilitySpec::from_name_and_arg(
+            "ReadSlice",
+            Some(CapGenericArg::ElementType(Box::new(i16_ty.clone()))),
         ));
         let mut_slice_i16_ty = TypeExpr::Capability(CapabilitySpec::from_name_and_arg(
             "MutSlice",
@@ -3344,11 +3575,14 @@ impl SemanticAnalyzer {
             }
             (
                 CapabilityKind::WindowHost,
-                "set_fullscreen" | "set_cursor_locked" | "set_cursor_visible",
+                "set_fullscreen"
+                | "set_cursor_locked"
+                | "set_cursor_visible"
+                | "set_raw_mouse_input",
             ) => Some(vec![bool_ty.clone()]),
             (
                 CapabilityKind::WindowHost,
-                "width" | "height" | "poll_events" | "close" | "is_smoke_test",
+                "width" | "height" | "native_handle" | "poll_events" | "close" | "is_smoke_test",
             ) => Some(vec![]),
             (CapabilityKind::WindowHost, "present_rgba") => Some(vec![slice_u32_ty.clone()]),
             (CapabilityKind::WindowHost, "draw_text") => {
@@ -3382,6 +3616,8 @@ impl SemanticAnalyzer {
                 | "mouse_y"
                 | "mouse_dx"
                 | "mouse_dy"
+                | "raw_mouse_dx"
+                | "raw_mouse_dy"
                 | "mouse_wheel_delta"
                 | "mouse_left_down"
                 | "mouse_clicked"
@@ -3392,6 +3628,8 @@ impl SemanticAnalyzer {
                 | "gamepad_move_y"
                 | "gamepad_aim_x"
                 | "gamepad_aim_y"
+                | "gamepad_left_trigger"
+                | "gamepad_right_trigger"
                 | "gamepad_aim_active"
                 | "gamepad_fire_down",
             ) => Some(vec![]),
@@ -3411,6 +3649,9 @@ impl SemanticAnalyzer {
             }
             (CapabilityKind::FileSystem, "write_raw_slice") => {
                 Some(vec![str_ty.clone(), slice_u8_ty.clone()])
+            }
+            (CapabilityKind::FileSystem, "write_raw_len") => {
+                Some(vec![str_ty.clone(), slice_u8_ty.clone(), usize_ty.clone()])
             }
             (CapabilityKind::FileSystem, "load_image_rgba") => Some(vec![
                 str_ty.clone(),
@@ -3524,6 +3765,16 @@ impl SemanticAnalyzer {
             ]),
             (CapabilityKind::AudioDevice, "mixer_stop_channel") => Some(vec![i32_ty.clone()]),
             (CapabilityKind::AudioDevice, "mixer_mix_frame") => Some(vec![mut_slice_i16_ty.clone()]),
+            (CapabilityKind::AudioDevice, "mixer_submit_pcm") => {
+                Some(vec![slice_i16_ty, usize_ty.clone()])
+            }
+            (CapabilityKind::AudioDevice, "mixer_stream_open") => {
+                Some(vec![str_ty.clone(), bool_ty.clone()])
+            }
+            (CapabilityKind::AudioDevice, "mixer_stream_update") => {
+                Some(vec![i32_ty.clone(), mut_slice_i16_ty.clone()])
+            }
+            (CapabilityKind::AudioDevice, "mixer_stream_close") => Some(vec![i32_ty.clone()]),
             (CapabilityKind::AudioInput, "open") => Some(vec![u32_ty.clone()]),
             (CapabilityKind::AudioInput, "set_muted") => Some(vec![bool_ty]),
             (CapabilityKind::AudioInput, "is_muted" | "close") => Some(vec![]),
@@ -3532,12 +3783,31 @@ impl SemanticAnalyzer {
             (CapabilityKind::Network, "udp_send_to") => {
                 Some(vec![i32_ty.clone(), str_ty.clone(), u16_ty.clone(), slice_u8_ty.clone()])
             }
+            (CapabilityKind::Network, "udp_send_to_len") => Some(vec![
+                i32_ty.clone(),
+                str_ty.clone(),
+                u16_ty.clone(),
+                slice_u8_ty.clone(),
+                usize_ty.clone(),
+            ]),
             (CapabilityKind::Network, "udp_recv_from") => {
                 Some(vec![i32_ty.clone(), mut_slice_u8_ty.clone(), mut_slice_u8_ty.clone()])
             }
+            (CapabilityKind::Network, "udp_recv_from_peer") => Some(vec![
+                i32_ty.clone(),
+                mut_slice_u8_ty.clone(),
+                mut_slice_u8_ty.clone(),
+                mut_slice_u16_ty,
+            ]),
             (CapabilityKind::Network, "tcp_connect") => Some(vec![str_ty, u16_ty]),
-            (CapabilityKind::Network, "tcp_accept" | "close_socket") => Some(vec![i32_ty.clone()]),
-            (CapabilityKind::Network, "tcp_send") => Some(vec![i32_ty.clone(), slice_u8_ty]),
+            (
+                CapabilityKind::Network,
+                "tcp_accept" | "close_socket" | "local_port" | "udp_last_peer_port",
+            ) => Some(vec![i32_ty.clone()]),
+            (CapabilityKind::Network, "tcp_send") => Some(vec![i32_ty.clone(), slice_u8_ty.clone()]),
+            (CapabilityKind::Network, "tcp_send_len") => {
+                Some(vec![i32_ty.clone(), slice_u8_ty, usize_ty])
+            }
             (CapabilityKind::Network, "tcp_recv") => Some(vec![i32_ty, mut_slice_u8_ty]),
             (CapabilityKind::Clock, "tick_frame_fps") => Some(vec![u32_ty]),
             (CapabilityKind::Clock, "last_frame_ms") => Some(vec![]),

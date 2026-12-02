@@ -1,0 +1,162 @@
+module tools.toml_loader;
+
+// Carregador declarativo Zero-Heap de configuracoes TOML sobre ReadSlice<u8>
+
+fn is_space(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 13;
+}
+
+fn find_key_value_start(buf: cap ReadSlice<u8>, len: usize, key: str) -> i64 {
+    let klen = key.len();
+    if klen == 0 || len == 0 {
+        return -1;
+    }
+    let mut pos: usize = 0;
+    while pos < len {
+        while pos < len && (buf[pos] == 10 || is_space(buf[pos])) {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        if buf[pos] == 35 || buf[pos] == 91 {
+            // '#' comentario ou '[section]'
+            while pos < len && buf[pos] != 10 {
+                pos += 1;
+            }
+            continue;
+        }
+        let mut match_ok = (pos + klen) < len;
+        let mut ki: usize = 0;
+        while match_ok && ki < klen {
+            if buf[pos + ki] != key.byte_at(ki) {
+                match_ok = false;
+            }
+            ki += 1;
+        }
+        if match_ok {
+            let mut p = pos + klen;
+            while p < len && is_space(buf[p]) {
+                p += 1;
+            }
+            if p < len && buf[p] == 61 {
+                p += 1;
+                while p < len && is_space(buf[p]) {
+                    p += 1;
+                }
+                return p as i64;
+            }
+        }
+        while pos < len && buf[pos] != 10 {
+            pos += 1;
+        }
+    }
+    return -1;
+}
+
+@sealed_sig
+pub fn toml_count_sections(buf: cap ReadSlice<u8>, len: usize) -> u32 {
+    let mut cnt: u32 = 0;
+    let mut i: usize = 0;
+    while i < len && i < buf.len() {
+        while i < len && (buf[i] == 10 || is_space(buf[i])) {
+            i += 1;
+        }
+        if i < len && buf[i] == 91 {
+            cnt += 1;
+        }
+        while i < len && buf[i] != 10 {
+            i += 1;
+        }
+    }
+    return cnt;
+}
+
+@sealed_sig
+pub fn toml_parse_i32(buf: cap ReadSlice<u8>, len: usize, key: str, default_val: i32) -> i32 {
+    let mut use_len = len;
+    if use_len > buf.len() {
+        use_len = buf.len();
+    }
+    let start = find_key_value_start(buf, use_len, key);
+    if start < 0 {
+        return default_val;
+    }
+    let mut p = start as usize;
+    let mut sign: i32 = 1;
+    if p < use_len && buf[p] == 45 {
+        sign = -1;
+        p += 1;
+    }
+    let mut acc: i32 = 0;
+    let mut digits: u32 = 0;
+    while p < use_len && buf[p] >= 48 && buf[p] <= 57 {
+        acc = (acc * 10) + ((buf[p] - 48) as i32);
+        digits += 1;
+        p += 1;
+    }
+    if digits == 0 {
+        return default_val;
+    }
+    return acc * sign;
+}
+
+@sealed_sig
+pub fn toml_parse_f32(buf: cap ReadSlice<u8>, len: usize, key: str, default_val: f32) -> f32 {
+    let mut use_len = len;
+    if use_len > buf.len() {
+        use_len = buf.len();
+    }
+    let start = find_key_value_start(buf, use_len, key);
+    if start < 0 {
+        return default_val;
+    }
+    let mut p = start as usize;
+    let mut sign: f32 = 1.0;
+    if p < use_len && buf[p] == 45 {
+        sign = -1.0;
+        p += 1;
+    }
+    let mut int_part: f32 = 0.0;
+    let mut digits: u32 = 0;
+    while p < use_len && buf[p] >= 48 && buf[p] <= 57 {
+        int_part = (int_part * 10.0) + ((buf[p] - 48) as f32);
+        digits += 1;
+        p += 1;
+    }
+    let mut frac_part: f32 = 0.0;
+    let mut frac_div: f32 = 10.0;
+    if p < use_len && buf[p] == 46 {
+        p += 1;
+        while p < use_len && buf[p] >= 48 && buf[p] <= 57 {
+            frac_part += ((buf[p] - 48) as f32) / frac_div;
+            frac_div *= 10.0;
+            digits += 1;
+            p += 1;
+        }
+    }
+    if digits == 0 {
+        return default_val;
+    }
+    return (int_part + frac_part) * sign;
+}
+
+@sealed_sig
+pub fn toml_parse_bool(buf: cap ReadSlice<u8>, len: usize, key: str, default_val: bool) -> bool {
+    let mut use_len = len;
+    if use_len > buf.len() {
+        use_len = buf.len();
+    }
+    let start = find_key_value_start(buf, use_len, key);
+    if start < 0 {
+        return default_val;
+    }
+    let p = start as usize;
+    if (p + 3) < use_len && buf[p] == 116 && buf[p + 1] == 114 && buf[p + 2] == 117 && buf[p + 3] == 101 {
+        return true;
+    }
+    if (p + 4) < use_len && buf[p] == 102 && buf[p + 1] == 97 && buf[p + 2] == 108 && buf[p + 3] == 115 && buf[p + 4] == 101 {
+        return false;
+    }
+    return default_val;
+}

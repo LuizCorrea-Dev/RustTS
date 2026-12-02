@@ -1,0 +1,274 @@
+module engine.ai.navmesh_3d;
+import core.math;
+import engine.math.vec3;
+
+pub const LINK_RAMP: u32   = 0;
+pub const LINK_LADDER: u32 = 1;
+pub const LINK_PORTAL: u32 = 2;
+pub const LINK_DROP: u32   = 3;
+
+@repr_c
+pub struct NavNode3D {
+    pub pos: vec3::Vec3,
+    pub layer_id: u32,
+    pub radius: f32,
+    pub flags: u32,
+    pub neighbor_start: u32,
+    pub neighbor_count: u32,
+}
+
+@repr_c
+pub struct OffMeshLink {
+    pub from_node: u32,
+    pub to_node: u32,
+    pub link_type: u32,
+    pub traversal_cost: f32,
+    pub bidirectional: bool,
+}
+
+@repr_c
+pub struct NavMesh3D {
+    pub node_count: u32,
+    pub edge_count: u32,
+    pub link_count: u32,
+    pub max_nodes: u32,
+    pub max_edges: u32,
+    pub max_links: u32,
+}
+
+@sealed_sig
+pub fn nav3d_init(max_nodes: u32, max_edges: u32, max_links: u32) -> NavMesh3D {
+    return NavMesh3D {
+        node_count: 0,
+        edge_count: 0,
+        link_count: 0,
+        max_nodes: max_nodes,
+        max_edges: max_edges,
+        max_links: max_links,
+    };
+}
+
+@sealed_sig
+pub fn nav3d_add_node(
+    nav: inout NavMesh3D,
+    nodes: cap MutSlice<NavNode3D>,
+    pos: vec3::Vec3,
+    layer_id: u32,
+    radius: f32
+) -> i32 {
+    if nav.node_count >= nav.max_nodes || (nav.node_count as usize) >= nodes.len() {
+        return -1;
+    }
+    let idx = nav.node_count;
+    nodes[idx as usize] = NavNode3D {
+        pos: pos,
+        layer_id: layer_id,
+        radius: radius,
+        flags: 1,
+        neighbor_start: 0,
+        neighbor_count: 0,
+    };
+    nav.node_count += 1;
+    return idx as i32;
+}
+
+@sealed_sig
+pub fn nav3d_connect(
+    nav: inout NavMesh3D,
+    edge_from: cap MutSlice<u32>,
+    edge_to: cap MutSlice<u32>,
+    edge_cost: cap MutSlice<f32>,
+    a: u32,
+    b: u32,
+    cost: f32,
+    bidirectional: bool
+) -> bool {
+    if a >= nav.node_count || b >= nav.node_count {
+        return false;
+    }
+    if nav.edge_count >= nav.max_edges || (nav.edge_count as usize) >= edge_from.len() {
+        return false;
+    }
+    let e0 = nav.edge_count as usize;
+    edge_from[e0] = a;
+    edge_to[e0] = b;
+    edge_cost[e0] = cost;
+    nav.edge_count += 1;
+    if bidirectional && nav.edge_count < nav.max_edges && (nav.edge_count as usize) < edge_from.len() {
+        let e1 = nav.edge_count as usize;
+        edge_from[e1] = b;
+        edge_to[e1] = a;
+        edge_cost[e1] = cost;
+        nav.edge_count += 1;
+    }
+    return true;
+}
+
+@sealed_sig
+pub fn nav3d_add_offmesh_link(
+    nav: inout NavMesh3D,
+    links: cap MutSlice<OffMeshLink>,
+    edge_from: cap MutSlice<u32>,
+    edge_to: cap MutSlice<u32>,
+    edge_cost: cap MutSlice<f32>,
+    from_node: u32,
+    to_node: u32,
+    link_type: u32,
+    traversal_cost: f32,
+    bidirectional: bool
+) -> bool {
+    if nav.link_count >= nav.max_links || (nav.link_count as usize) >= links.len() {
+        return false;
+    }
+    if !nav3d_connect(inout nav, edge_from, edge_to, edge_cost, from_node, to_node, traversal_cost, bidirectional) {
+        return false;
+    }
+    let li = nav.link_count as usize;
+    links[li] = OffMeshLink {
+        from_node: from_node,
+        to_node: to_node,
+        link_type: link_type,
+        traversal_cost: traversal_cost,
+        bidirectional: bidirectional,
+    };
+    nav.link_count += 1;
+    return true;
+}
+
+@sealed_sig
+pub fn nav3d_find_nearest_node(
+    nav: NavMesh3D,
+    nodes: cap ReadSlice<NavNode3D>,
+    pos: vec3::Vec3,
+    layer_filter: i32
+) -> i32 {
+    let mut best: i32 = -1;
+    let mut best_d2: f32 = 1000000000.0;
+    let mut i: u32 = 0;
+    while i < nav.node_count && (i as usize) < nodes.len() {
+        let nd = nodes[i as usize];
+        if nd.flags != 0 && (layer_filter < 0 || (nd.layer_id as i32) == layer_filter) {
+            let d = vec3::vec3_sub(nd.pos, pos);
+            let d2 = vec3::vec3_dot(d, d);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = i as i32;
+            }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+// A* multi-andar (via OffMeshLinks / rampas) sobre slices de scratch em StaticArena; retorna numero de nos no caminho
+@sealed_sig
+pub fn nav3d_find_path(
+    nav: NavMesh3D,
+    nodes: cap ReadSlice<NavNode3D>,
+    edge_from: cap ReadSlice<u32>,
+    edge_to: cap ReadSlice<u32>,
+    edge_cost: cap ReadSlice<f32>,
+    start_node: u32,
+    goal_node: u32,
+    g_score: cap MutSlice<f32>,
+    f_score: cap MutSlice<f32>,
+    came_from: cap MutSlice<i32>,
+    closed: cap MutSlice<u8>,
+    open_set: cap MutSlice<u8>,
+    out_path: cap MutSlice<u32>
+) -> u32 {
+    if start_node >= nav.node_count || goal_node >= nav.node_count {
+        return 0;
+    }
+    if (nav.node_count as usize) > g_score.len() {
+        return 0;
+    }
+    let mut i: u32 = 0;
+    while i < nav.node_count {
+        let iu = i as usize;
+        g_score[iu] = 1000000000.0;
+        f_score[iu] = 1000000000.0;
+        came_from[iu] = -1;
+        closed[iu] = 0;
+        open_set[iu] = 0;
+        i += 1;
+    }
+
+    let su = start_node as usize;
+    let goal_pos = nodes[goal_node as usize].pos;
+    let start_pos = nodes[su].pos;
+    g_score[su] = 0.0;
+    f_score[su] = vec3::vec3_length(vec3::vec3_sub(start_pos, goal_pos));
+    open_set[su] = 1;
+
+    let mut found = false;
+    let mut step_guard: u32 = 0;
+    while step_guard < nav.node_count {
+        step_guard += 1;
+        let mut cur: i32 = -1;
+        let mut cur_f: f32 = 1000000000.0;
+        let mut k: u32 = 0;
+        while k < nav.node_count {
+            let ku = k as usize;
+            if open_set[ku] != 0 && f_score[ku] < cur_f {
+                cur_f = f_score[ku];
+                cur = k as i32;
+            }
+            k += 1;
+        }
+        if cur < 0 {
+            break;
+        }
+        let cu = cur as u32;
+        if cu == goal_node {
+            found = true;
+            break;
+        }
+        open_set[cu as usize] = 0;
+        closed[cu as usize] = 1;
+
+        let mut e: u32 = 0;
+        while e < nav.edge_count && (e as usize) < edge_from.len() {
+            let eu = e as usize;
+            if edge_from[eu] == cu {
+                let nb = edge_to[eu];
+                if nb < nav.node_count && closed[nb as usize] == 0 {
+                    let tentative_g = g_score[cu as usize] + edge_cost[eu];
+                    if tentative_g < g_score[nb as usize] {
+                        came_from[nb as usize] = cu as i32;
+                        g_score[nb as usize] = tentative_g;
+                        f_score[nb as usize] = tentative_g + vec3::vec3_length(vec3::vec3_sub(nodes[nb as usize].pos, goal_pos));
+                        open_set[nb as usize] = 1;
+                    }
+                }
+            }
+            e += 1;
+        }
+    }
+
+    if !found {
+        return 0;
+    }
+
+    // Reconstroi reversamente em came_from e depois inverte no out_path
+    let mut raw_len: u32 = 0;
+    let mut trace: i32 = goal_node as i32;
+    while trace >= 0 && (raw_len as usize) < out_path.len() {
+        out_path[raw_len as usize] = trace as u32;
+        raw_len += 1;
+        if (trace as u32) == start_node {
+            break;
+        }
+        trace = came_from[trace as usize];
+    }
+
+    let mut l: u32 = 0;
+    while l * 2 < raw_len {
+        let r = raw_len - 1 - l;
+        let tmp = out_path[l as usize];
+        out_path[l as usize] = out_path[r as usize];
+        out_path[r as usize] = tmp;
+        l += 1;
+    }
+    return raw_len;
+}

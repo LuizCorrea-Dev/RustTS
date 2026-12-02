@@ -1,4 +1,4 @@
-module engine.zpmesh;
+module tools.zpmesh;
 
 pub const MAGIC_ZPM1: u32 = 0x4D505A31;
 pub const MAGIC_ZPM2: u32 = 0x4D505A32;

@@ -218,15 +218,15 @@ pub fn decidir_evacuacao_agente(
 
 ---
 
-## Instalação Rápida (`v2.3.0-rts`)
+## Instalação Rápida (`v2.3.1-rts`)
 
-**Via código-fonte (`v2.3.0-rts` — recomendado, requer Rust/Cargo):**
+**Via código-fonte (`v2.3.1-rts` — recomendado, requer Rust/Cargo):**
 ```bash
 git clone https://github.com/LuizCorrea-Dev/RustTS.git
 cd RustTS
 cargo install --path .
 rtsc --version
-# rtsc 2.3.0-rts
+# rtsc 2.3.1-rts
 ```
 
 **Instaladores pré-compilados (Release GitHub [`v2.0.0`](https://github.com/LuizCorrea-Dev/RustTS/releases/tag/v2.0.0)):**
@@ -245,7 +245,7 @@ Consulte o **[Guia Completo de Instalação e Uso (`INSTALACAO_E_USO.md`)](./INS
 
 ---
 
-## Interface de Linha de Comando (`rtsc 2.3.0-rts`)
+## Interface de Linha de Comando (`rtsc 2.3.1-rts`)
 
 O compilador `rtsc` centraliza criação de projetos, verificação semântica, pipeline de assets e compilação heterogênea (CPU, GPU e WASI):
 
@@ -253,9 +253,9 @@ O compilador `rtsc` centraliza criação de projetos, verificação semântica, 
 # 1. Criar novo projeto autônomo com `pub fn main()` e `rts.toml`
 rtsc init meu_projeto
 
-# 2. Compilar e executar diretamente (via C99/Clang ou direto via LLVM IR com `--llvm`, ou debug `-g`)
+# 2. Compilar e executar diretamente (via C99/Clang ou direto via LLVM IR com `--llvm`, debug `-g`, ou override da StaticArena `--arena-mb`)
 rtsc run examples/kanori_gpu_wasi_sim/src/main.rts --llvm
-rtsc run examples/kanori_zone_sim/src/main.rts -g
+rtsc run examples/kanori_zone_sim/src/main.rts -g --arena-mb 128
 
 # 3. Validar código, paridade C99/LLVM e projetos multi-arquivo com saída humana ou JSON (< 15ms)
 rtsc check examples/kanori_gpu_wasi_sim/src/main.rts
@@ -297,7 +297,7 @@ Quando um agente de IA tenta violar uma regra de memória ou permissão de hardw
 
 ```json
 {
-  "compiler_version": "2.3.0-rts",
+  "compiler_version": "2.3.1-rts",
   "status": "error",
   "diagnostics": [
     {
@@ -331,7 +331,7 @@ Quando um agente de IA tenta violar uma regra de memória ou permissão de hardw
 * [`INSTALACAO_E_USO.md`](./INSTALACAO_E_USO.md) — **Guia Oficial de Instalação e Uso:** Instalação, build via Cargo, manual da CLI `rtsc`, backends MLIR/LLVM/SPIR-V/WGSL/WASI, exemplos e solução de problemas.
 * [`MANUAL_TIPOS_RUSTTS.md`](./MANUAL_TIPOS_RUSTTS.md) — **Manual Oficial de Tipos, Capacidades e Memória:** Referência dos 14 tipos escalares e seus aliases, inferência `let`, tipos SIMD, coleções `[T; N]`, tipos algébricos e tokens `cap`.
 * [`manual_e_matriz_de_regras_da_linguagem_rustts.md`](./manual_e_matriz_de_regras_da_linguagem_rustts.md) — **Manual e Matriz de Regras da Linguagem:** Regras sintáticas, capacidades, atributos e restrições semânticas.
-* [`roadmap_mestre_e_arquitetura_rustts_v3_0_0_pro.md`](./roadmap_mestre_e_arquitetura_rustts_v3_0_0_pro.md) — **Master Roadmap & Arquitetura da Engine 2D/3D (`v2.3.0-rts`):** RHI Vulkan nativo, `VramArena`, `Renderer3D`, `SpriteBatch2D` e compilação de shaders em `.rts`.
+* [`roadmap_mestre_e_arquitetura_rustts_v3_0_0_pro.md`](./roadmap_mestre_e_arquitetura_rustts_v3_0_0_pro.md) — **Master Roadmap & Arquitetura da Engine 2D/3D (`v2.3.1-rts`):** RHI Vulkan nativo, `VramArena`, `Renderer3D`, `SpriteBatch2D` e compilação de shaders em `.rts`.
 * [`Guia_Interativo_e_Documentacao_RustTS.html`](./Guia_Interativo_e_Documentacao_RustTS.html) — **Guia Interativo & Documentação HTML:** Dashboard interativo com documentação da linguagem e Cheat Sheet.
 * [`CONTRIBUTING.md`](./CONTRIBUTING.md) — **Guia de Contribuição:** Mapa do compilador (`src/`), padrões de código, suíte `cargo test` e checklist para Pull Requests.
 * [`devlog.md`](./devlog.md) — **Devlog & Cronologia:** Histórico técnico de versões, auditorias e benchmarks.
@@ -357,6 +357,7 @@ Quando um agente de IA tenta violar uma regra de memória ou permissão de hardw
 - [x] **Fase 9 & 10 (`v1.9.0-rts` → `v2.0.0-rts`):** Sandbox WASI determinística (`.wat` e `.wasm`) com *Fuel Metering* (`--fuel-limit <N>` + `RTS-E0701`) e imutabilidade `let` vs `let mut` (`RTS-E0405`).
 - [x] **Fase 11 (`v2.2.0-rts`):** Motor Gráfico Nativo 2D/3D em Vulkan (`src/engine/*`): RHI + `VramArena`, `Renderer3D`, `SpriteBatch2D` multi-textura, decodificador de texturas PNG/BMP/TGA + DMA Staging, loader `.OBJ`, áudio WAV (`engine.audio`), input completo + `rtsc_time_now_sec()`, e shaders gráficos `@vertex_shader` / `@fragment_shader` (`--target spirv-vert` / `spirv-frag`, `PushConstant Mat4`, `Sampler2D`) carregados em runtime (`cargo test` **73/73 PASS**).
 - [x] **Fase 12 (`v2.3.0-rts`):** Backend Godot 4 & Consolidação P0/P1/P2: gerador C++17 Godot 4 (`--target=godot` GDExtension/`godot-cpp`/`SConstruct`/`.gdextension` e `--target=godot-module` SCons), HAL FPS/Input/Windowed (`set_cursor_locked`, `open_windowed`, primitivas 2D), `FileSystem` + PNG nativo (`load_image_rgba`), `StaticArena` configurável em `rts.toml`, `@view struct`, `AudioDevice` mixer + `AudioInput`, `NetworkSocket`, PBR RHI (`PIPELINE_PBR_3D`), módulos `engine.{json,collections,threads,zpmesh,diagnostics}`, ferramentas nativas `rtsc bake-mesh` / `bake-textures` e verificação `rtsc check --verify-parity` (`cargo test` **80/80 PASS**).
+- [x] **Fase 13 (`v2.3.1-rts`):** RHI GPU Programável (`GfxDevice`, `RenderGraph` + `TargetPool`, `ShadowAtlas` Transacional e Compute/Storage Zero-Readback, pool Vulkan de 256 texturas, HUD 2D, `shadow_pass`, pós-processamento, MSAA e `fn_bdesc`), consolidação de ferramentas em `src/tools/` (`tools.{fbx_to_zpmesh,pack_textures,toml_loader}` e módulos zero-heap `coroutine`, `bvh`, `navmesh_3d`, `ui_text_input`/`ui_dropdown`), métodos `str.{len,byte_at}`, `StaticArena` até 1024 MB (`--arena-mb`), correções `--llvm` (*alloca hoisting* contra stack overflow, curto-circuito `&&`/`||`, retornos `u32` bit 31 e `math::{min,max,tanh,atan2,round}`), validação estática de funções indefinidas (`RTS-E0301`), HAL (`WindowHost::{native_handle,set_raw_mouse_input}`, `InputDevice::{raw_mouse_dx,raw_mouse_dy,gamepad_left_trigger,gamepad_right_trigger}`, `AudioDevice::{mixer_submit_pcm,mixer_stream_open,mixer_stream_update,mixer_stream_close}`, `FileSystem::write_raw_len` e `NetworkSocket` com portas efêmeras) (`cargo test` **88/88 PASS**).
 
 ---
 

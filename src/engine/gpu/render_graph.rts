@@ -1,0 +1,516 @@
+module engine.gpu.render_graph;
+import engine.gpu.rhi;
+
+pub const RG_INVALID_RES: u32    = 0;
+pub const RG_RES_TRANSIENT: u32  = 1;
+pub const RG_RES_EXTERNAL: u32   = 2;
+pub const RG_RES_IMPORTED_T: u32 = 3;
+pub const RG_RES_IMPORTED_F: u32 = 4;
+
+@repr_c
+pub struct TargetDesc {
+    pub scale: f32,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub samples: u32,
+    pub depth_stencil: bool,
+    pub gbuffer: bool,
+    pub storage: bool,
+}
+
+@repr_c
+pub struct PassDesc {
+    pub read0: u32,
+    pub read1: u32,
+    pub read2: u32,
+    pub read3: u32,
+    pub dep0: u32,
+    pub dep1: u32,
+    pub write_target: u32,
+    pub compute: bool,
+    pub keep: bool,
+    pub clear_color: bool,
+    pub clear_depth: bool,
+    pub clear_viewport_only: bool,
+    pub viewport_x: i32,
+    pub viewport_y: i32,
+    pub viewport_w: i32,
+    pub viewport_h: i32,
+}
+
+@view
+pub struct RenderGraph {
+    pub base_width: u32,
+    pub base_height: u32,
+    pub res_count: u32,
+    pub pass_count: u32,
+    pub pool_count: u32,
+    pub pool_reuse_hits: u32,
+
+    // Resource arrays (1-indexed: 0 = RG_INVALID_RES)
+    pub res_kind: cap MutSlice<u32>,
+    pub res_w: cap MutSlice<u32>,
+    pub res_h: cap MutSlice<u32>,
+    pub res_fmt: cap MutSlice<u32>,
+    pub res_samples: cap MutSlice<u32>,
+    pub res_flags: cap MutSlice<u32>,
+    pub res_phys_fbo: cap MutSlice<u32>,
+    pub res_phys_tex: cap MutSlice<u32>,
+    pub res_ref_count: cap MutSlice<u32>,
+    pub res_first_write: cap MutSlice<i32>,
+    pub res_last_read: cap MutSlice<i32>,
+
+    // Pass arrays (0-indexed)
+    pub pass_r0: cap MutSlice<u32>,
+    pub pass_r1: cap MutSlice<u32>,
+    pub pass_r2: cap MutSlice<u32>,
+    pub pass_r3: cap MutSlice<u32>,
+    pub pass_d0: cap MutSlice<u32>,
+    pub pass_d1: cap MutSlice<u32>,
+    pub pass_write: cap MutSlice<u32>,
+    pub pass_flags: cap MutSlice<u32>,
+    pub pass_culled: cap MutSlice<u8>,
+    pub pass_phys_fbo: cap MutSlice<u32>,
+
+    // TargetPool persistent physical FBO cache
+    pub pool_fbo: cap MutSlice<u32>,
+    pub pool_w: cap MutSlice<u32>,
+    pub pool_h: cap MutSlice<u32>,
+    pub pool_fmt: cap MutSlice<u32>,
+    pub pool_samples: cap MutSlice<u32>,
+    pub pool_flags: cap MutSlice<u32>,
+    pub pool_in_use: cap MutSlice<u8>,
+}
+
+@sealed_sig
+pub fn rg_target_desc_scaled(
+    scale: f32,
+    format: u32,
+    depth_stencil: bool,
+    gbuffer: bool
+) -> TargetDesc {
+    return TargetDesc {
+        scale: scale,
+        width: 0,
+        height: 0,
+        format: format,
+        samples: 1,
+        depth_stencil: depth_stencil,
+        gbuffer: gbuffer,
+        storage: false,
+    };
+}
+
+@sealed_sig
+pub fn rg_target_desc_fixed(
+    width: u32,
+    height: u32,
+    format: u32,
+    depth_stencil: bool,
+    storage: bool
+) -> TargetDesc {
+    return TargetDesc {
+        scale: 0.0,
+        width: width,
+        height: height,
+        format: format,
+        samples: 1,
+        depth_stencil: depth_stencil,
+        gbuffer: false,
+        storage: storage,
+    };
+}
+
+@sealed_sig
+pub fn rg_pass_desc_new(write_target: u32, compute: bool, keep: bool) -> PassDesc {
+    return PassDesc {
+        read0: 0,
+        read1: 0,
+        read2: 0,
+        read3: 0,
+        dep0: 0,
+        dep1: 0,
+        write_target: write_target,
+        compute: compute,
+        keep: keep,
+        clear_color: false,
+        clear_depth: false,
+        clear_viewport_only: false,
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 0,
+        viewport_h: 0,
+    };
+}
+
+@sealed_sig
+pub fn rg_pack_target_flags(depth_stencil: bool, gbuffer: bool, storage: bool) -> u32 {
+    let mut f: u32 = 0;
+    if depth_stencil { f = f | 1; }
+    if gbuffer { f = f | 2; }
+    if storage { f = f | 4; }
+    return f;
+}
+
+@sealed_sig
+pub fn rg_begin(rg: inout RenderGraph, base_width: u32, base_height: u32) {
+    rg.base_width = if base_width > 0 { base_width } else { 1280 };
+    rg.base_height = if base_height > 0 { base_height } else { 720 };
+    rg.res_count = 0;
+    rg.pass_count = 0;
+    rg.pool_in_use.fill(0);
+}
+
+@sealed_sig
+pub fn rg_resolve_dim(base: u32, fixed: u32, scale: f32) -> u32 {
+    if fixed > 0 {
+        return fixed;
+    }
+    if scale > 0.0 {
+        let scaled: i32 = ((base as f32) * scale) as i32;
+        return if scaled > 1 { scaled as u32 } else { 1 };
+    }
+    return base;
+}
+
+@sealed_sig
+pub fn rg_import_texture(rg: inout RenderGraph, tex_h: u32) -> u32 {
+    let idx: u32 = rg.res_count + 1;
+    if (idx as usize) >= rg.res_kind.len() {
+        return 0;
+    }
+    rg.res_count = idx;
+    let slot: usize = idx as usize;
+    rg.res_kind[slot] = RG_RES_IMPORTED_T;
+    rg.res_w[slot] = rg.base_width;
+    rg.res_h[slot] = rg.base_height;
+    rg.res_fmt[slot] = rhi::TEX_FMT_RGBA8;
+    rg.res_samples[slot] = 1;
+    rg.res_flags[slot] = 0;
+    rg.res_phys_fbo[slot] = 0;
+    rg.res_phys_tex[slot] = tex_h;
+    rg.res_ref_count[slot] = 0;
+    rg.res_first_write[slot] = -1;
+    rg.res_last_read[slot] = -1;
+    return idx;
+}
+
+@sealed_sig
+pub fn rg_import_target(rg: inout RenderGraph, fbo_h: u32, width: u32, height: u32) -> u32 {
+    let idx: u32 = rg.res_count + 1;
+    if (idx as usize) >= rg.res_kind.len() {
+        return 0;
+    }
+    rg.res_count = idx;
+    let slot: usize = idx as usize;
+    rg.res_kind[slot] = RG_RES_IMPORTED_F;
+    rg.res_w[slot] = if width > 0 { width } else { rg.base_width };
+    rg.res_h[slot] = if height > 0 { height } else { rg.base_height };
+    rg.res_fmt[slot] = rhi::TEX_FMT_RGBA8;
+    rg.res_samples[slot] = 1;
+    rg.res_flags[slot] = 1;
+    rg.res_phys_fbo[slot] = fbo_h;
+    rg.res_phys_tex[slot] = 0;
+    rg.res_ref_count[slot] = 0;
+    rg.res_first_write[slot] = -1;
+    rg.res_last_read[slot] = -1;
+    return idx;
+}
+
+@sealed_sig
+pub fn rg_create_target_internal(rg: inout RenderGraph, desc: TargetDesc, kind: u32) -> u32 {
+    let idx: u32 = rg.res_count + 1;
+    if (idx as usize) >= rg.res_kind.len() {
+        return 0;
+    }
+    rg.res_count = idx;
+    let slot: usize = idx as usize;
+    rg.res_kind[slot] = kind;
+    rg.res_w[slot] = rg_resolve_dim(rg.base_width, desc.width, desc.scale);
+    rg.res_h[slot] = rg_resolve_dim(rg.base_height, desc.height, desc.scale);
+    rg.res_fmt[slot] = desc.format;
+    rg.res_samples[slot] = if desc.samples > 0 { desc.samples } else { 1 };
+    rg.res_flags[slot] = rg_pack_target_flags(desc.depth_stencil, desc.gbuffer, desc.storage);
+    rg.res_phys_fbo[slot] = 0;
+    rg.res_phys_tex[slot] = 0;
+    rg.res_ref_count[slot] = 0;
+    rg.res_first_write[slot] = -1;
+    rg.res_last_read[slot] = -1;
+    return idx;
+}
+
+@sealed_sig
+pub fn rg_create_target(rg: inout RenderGraph, desc: TargetDesc) -> u32 {
+    return rg_create_target_internal(inout rg, desc, RG_RES_TRANSIENT);
+}
+
+@sealed_sig
+pub fn rg_create_external_target(rg: inout RenderGraph, desc: TargetDesc) -> u32 {
+    return rg_create_target_internal(inout rg, desc, RG_RES_EXTERNAL);
+}
+
+@sealed_sig
+pub fn rg_add_pass(rg: inout RenderGraph, desc: PassDesc) -> u32 {
+    let pid: u32 = rg.pass_count;
+    if (pid as usize) >= rg.pass_write.len() {
+        return pid;
+    }
+    rg.pass_count = pid + 1;
+    let slot: usize = pid as usize;
+    rg.pass_r0[slot] = desc.read0;
+    rg.pass_r1[slot] = desc.read1;
+    rg.pass_r2[slot] = desc.read2;
+    rg.pass_r3[slot] = desc.read3;
+    rg.pass_d0[slot] = desc.dep0;
+    rg.pass_d1[slot] = desc.dep1;
+    rg.pass_write[slot] = desc.write_target;
+    let mut pflags: u32 = 0;
+    if desc.compute { pflags = pflags | 1; }
+    if desc.keep { pflags = pflags | 2; }
+    if desc.clear_color { pflags = pflags | 4; }
+    if desc.clear_depth { pflags = pflags | 8; }
+    if desc.clear_viewport_only { pflags = pflags | 16; }
+    rg.pass_flags[slot] = pflags;
+    rg.pass_culled[slot] = 0;
+    rg.pass_phys_fbo[slot] = 0;
+    return pid;
+}
+
+@sealed_sig
+pub fn rg_touch_read(rg: inout RenderGraph, res_id: u32, pass_idx: i32) {
+    if res_id == 0 || res_id > rg.res_count {
+        return;
+    }
+    let s: usize = res_id as usize;
+    rg.res_ref_count[s] = rg.res_ref_count[s] + 1;
+    if pass_idx > rg.res_last_read[s] {
+        rg.res_last_read[s] = pass_idx;
+    }
+}
+
+@sealed_sig
+pub fn rg_acquire_pooled_fbo(
+    rg: inout RenderGraph,
+    dev: inout rhi::RhiDevice,
+    res_id: u32
+) -> u32 {
+    let s: usize = res_id as usize;
+    let kind: u32 = rg.res_kind[s];
+    if kind == RG_RES_IMPORTED_F {
+        return rg.res_phys_fbo[s];
+    }
+    if kind == RG_RES_IMPORTED_T {
+        return 0;
+    }
+    if rg.res_phys_fbo[s] != 0 {
+        return rg.res_phys_fbo[s];
+    }
+
+    let rw: u32 = rg.res_w[s];
+    let rh: u32 = rg.res_h[s];
+    let rfmt: u32 = rg.res_fmt[s];
+    let rsmp: u32 = rg.res_samples[s];
+    let rflg: u32 = rg.res_flags[s];
+
+    let mut pi: usize = 0;
+    let pcnt: usize = rg.pool_count as usize;
+    while pi < pcnt {
+        if rg.pool_in_use[pi] == 0
+           && rg.pool_w[pi] == rw
+           && rg.pool_h[pi] == rh
+           && rg.pool_fmt[pi] == rfmt
+           && rg.pool_samples[pi] == rsmp
+           && rg.pool_flags[pi] == rflg {
+            rg.pool_in_use[pi] = 1;
+            rg.pool_reuse_hits = rg.pool_reuse_hits + 1;
+            let fbo_h: u32 = rg.pool_fbo[pi];
+            rg.res_phys_fbo[s] = fbo_h;
+            rg.res_phys_tex[s] = rhi::rhi_framebuffer_color_texture(dev, fbo_h);
+            return fbo_h;
+        }
+        pi = pi + 1;
+    }
+
+    let has_depth: bool = (rflg & 1) != 0;
+    let is_gbuf: bool = (rflg & 2) != 0;
+    let is_stor: bool = (rflg & 4) != 0;
+    let new_fbo: u32 = rhi::rhi_create_render_target(
+        inout dev,
+        rw,
+        rh,
+        rfmt,
+        has_depth,
+        rsmp,
+        is_gbuf,
+        is_stor
+    );
+    if (rg.pool_count as usize) < rg.pool_fbo.len() {
+        let nslot: usize = rg.pool_count as usize;
+        rg.pool_fbo[nslot] = new_fbo;
+        rg.pool_w[nslot] = rw;
+        rg.pool_h[nslot] = rh;
+        rg.pool_fmt[nslot] = rfmt;
+        rg.pool_samples[nslot] = rsmp;
+        rg.pool_flags[nslot] = rflg;
+        rg.pool_in_use[nslot] = 1;
+        rg.pool_count = rg.pool_count + 1;
+    }
+    rg.res_phys_fbo[s] = new_fbo;
+    rg.res_phys_tex[s] = rhi::rhi_framebuffer_color_texture(dev, new_fbo);
+    return new_fbo;
+}
+
+@sealed_sig
+pub fn rg_release_transient_if_expired(rg: inout RenderGraph, res_id: u32, cur_pass: i32) {
+    if res_id == 0 || res_id > rg.res_count {
+        return;
+    }
+    let s: usize = res_id as usize;
+    if rg.res_kind[s] != RG_RES_TRANSIENT {
+        return;
+    }
+    if rg.res_last_read[s] != cur_pass {
+        return;
+    }
+    let fbo_h: u32 = rg.res_phys_fbo[s];
+    if fbo_h == 0 {
+        return;
+    }
+    let mut pi: usize = 0;
+    let pcnt: usize = rg.pool_count as usize;
+    while pi < pcnt {
+        if rg.pool_fbo[pi] == fbo_h {
+            rg.pool_in_use[pi] = 0;
+        }
+        pi = pi + 1;
+    }
+}
+
+// Compila o RenderGraph:
+// 1. Executa dead-pass culling reverso (preserva passes `keep=true`, `write=EXTERNAL/IMPORTED` ou lidos por passes vivos).
+// 2. Calcula intervalos de vida (`first_write` .. `last_read`).
+// 3. Aloca e recicla alvos fisicos no `TargetPool` assim que `cur_pass == last_read`.
+@sealed_sig
+pub fn rg_compile(rg: inout RenderGraph, dev: inout rhi::RhiDevice) -> u32 {
+    let mut r: usize = 1;
+    let rcnt: usize = rg.res_count as usize;
+    while r <= rcnt {
+        rg.res_ref_count[r] = 0;
+        rg.res_first_write[r] = -1;
+        rg.res_last_read[r] = -1;
+        if rg.res_kind[r] == RG_RES_EXTERNAL || rg.res_kind[r] == RG_RES_IMPORTED_F {
+            rg.res_ref_count[r] = 1;
+        }
+        r = r + 1;
+    }
+
+    // 1. Varredura reversa para dead-pass culling e calculo de `last_read`
+    let mut p_rev: i32 = (rg.pass_count as i32) - 1;
+    while p_rev >= 0 {
+        let ps: usize = p_rev as usize;
+        let wt: u32 = rg.pass_write[ps];
+        let keep: bool = (rg.pass_flags[ps] & 2) != 0;
+        let mut alive: bool = keep;
+        if wt > 0 && wt <= rg.res_count {
+            let ws: usize = wt as usize;
+            if rg.res_ref_count[ws] > 0 {
+                alive = true;
+            }
+        }
+        if alive {
+            rg.pass_culled[ps] = 0;
+            if wt > 0 && wt <= rg.res_count {
+                rg.res_first_write[wt as usize] = p_rev;
+            }
+            let r0: u32 = rg.pass_r0[ps];
+            let r1: u32 = rg.pass_r1[ps];
+            let r2: u32 = rg.pass_r2[ps];
+            let r3: u32 = rg.pass_r3[ps];
+            let d0: u32 = rg.pass_d0[ps];
+            let d1: u32 = rg.pass_d1[ps];
+            rg_touch_read(inout rg, r0, p_rev);
+            rg_touch_read(inout rg, r1, p_rev);
+            rg_touch_read(inout rg, r2, p_rev);
+            rg_touch_read(inout rg, r3, p_rev);
+            rg_touch_read(inout rg, d0, p_rev);
+            rg_touch_read(inout rg, d1, p_rev);
+        } else {
+            rg.pass_culled[ps] = 1;
+            rg.pass_phys_fbo[ps] = 0;
+        }
+        p_rev = p_rev - 1;
+    }
+
+    // 2. Varredura direta para alocar e reciclar alvos fisicos no TargetPool
+    let mut active_passes: u32 = 0;
+    let mut p_fwd: i32 = 0;
+    let p_total: i32 = rg.pass_count as i32;
+    while p_fwd < p_total {
+        let ps: usize = p_fwd as usize;
+        if rg.pass_culled[ps] == 0 {
+            active_passes = active_passes + 1;
+            let wt: u32 = rg.pass_write[ps];
+            if wt > 0 && wt <= rg.res_count {
+                let fbo_h: u32 = rg_acquire_pooled_fbo(inout rg, inout dev, wt);
+                rg.pass_phys_fbo[ps] = fbo_h;
+            }
+            let r0: u32 = rg.pass_r0[ps];
+            let r1: u32 = rg.pass_r1[ps];
+            let r2: u32 = rg.pass_r2[ps];
+            let r3: u32 = rg.pass_r3[ps];
+            let d0: u32 = rg.pass_d0[ps];
+            let d1: u32 = rg.pass_d1[ps];
+            rg_release_transient_if_expired(inout rg, r0, p_fwd);
+            rg_release_transient_if_expired(inout rg, r1, p_fwd);
+            rg_release_transient_if_expired(inout rg, r2, p_fwd);
+            rg_release_transient_if_expired(inout rg, r3, p_fwd);
+            rg_release_transient_if_expired(inout rg, d0, p_fwd);
+            rg_release_transient_if_expired(inout rg, d1, p_fwd);
+            if wt > 0 && wt <= rg.res_count {
+                let ws: usize = wt as usize;
+                if rg.res_kind[ws] == RG_RES_TRANSIENT && rg.res_last_read[ws] < p_fwd {
+                    rg.res_last_read[ws] = p_fwd;
+                    rg_release_transient_if_expired(inout rg, wt, p_fwd);
+                }
+            }
+        }
+        p_fwd = p_fwd + 1;
+    }
+
+    return active_passes;
+}
+
+@sealed_sig
+pub fn rg_is_pass_culled(rg: RenderGraph, pass_id: u32) -> bool {
+    if pass_id >= rg.pass_count {
+        return true;
+    }
+    return rg.pass_culled[pass_id as usize] != 0;
+}
+
+@sealed_sig
+pub fn rg_pass_framebuffer(rg: RenderGraph, pass_id: u32) -> u32 {
+    if pass_id >= rg.pass_count {
+        return 0;
+    }
+    return rg.pass_phys_fbo[pass_id as usize];
+}
+
+@sealed_sig
+pub fn rg_resource_texture(rg: RenderGraph, res_id: u32) -> u32 {
+    if res_id == 0 || res_id > rg.res_count {
+        return 0;
+    }
+    return rg.res_phys_tex[res_id as usize];
+}
+
+@sealed_sig
+pub fn rg_pool_total_allocated(rg: RenderGraph) -> u32 {
+    return rg.pool_count;
+}
+
+@sealed_sig
+pub fn rg_pool_reuse_count(rg: RenderGraph) -> u32 {
+    return rg.pool_reuse_hits;
+}
