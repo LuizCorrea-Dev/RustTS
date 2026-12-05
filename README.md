@@ -11,6 +11,10 @@
 
 **RustTS** é uma linguagem de programação de sistemas, motores de jogos e servidores de alta performance projetada sob uma premissa de engenharia: **permitir que desenvolvedores humanos e modelos de Inteligência Artificial (Gemini, Claude, GPT, DeepSeek, Qwen) escrevam código de baixo nível na mesma língua, com zero alucinação sintática, tempo de quadro previsível e segurança física de hardware.**
 
+> **Guias Interativos Online (HTML):**
+> - [Guia Interativo & Documentação da Linguagem RustTS](https://htmlpreview.github.io/?https://github.com/LuizCorrea-Dev/RustTS/blob/main/Guia_Interativo_e_Documentacao_RustTS.html)
+> - [Manual Interativo do Microkernel `rts-core` & Sistema `rts-os`](https://htmlpreview.github.io/?https://github.com/LuizCorrea-Dev/RustTS/blob/main/rts-core/docs/Guia_Interativo_Kernel_rts_core.html)
+
 ---
 
 ## O Problema que a RustTS Resolve
@@ -338,7 +342,8 @@ Quando um agente de IA tenta violar uma regra de memória ou permissão de hardw
 * [`MANUAL_TIPOS_RUSTTS.md`](./MANUAL_TIPOS_RUSTTS.md) — **Manual Oficial de Tipos, Capacidades e Memória:** Referência dos 14 tipos escalares e seus aliases, inferência `let`, tipos SIMD, coleções `[T; N]`, tipos algébricos e tokens `cap`.
 * [`manual_e_matriz_de_regras_da_linguagem_rustts.md`](./manual_e_matriz_de_regras_da_linguagem_rustts.md) — **Manual e Matriz de Regras da Linguagem:** Regras sintáticas, capacidades, atributos e restrições semânticas.
 * [`roadmap_mestre_e_arquitetura_rustts_v3_0_0_pro.md`](./roadmap_mestre_e_arquitetura_rustts_v3_0_0_pro.md) — **Master Roadmap & Arquitetura da Engine 2D/3D (`v2.3.1-rts`):** RHI Vulkan nativo, `VramArena`, `Renderer3D`, `SpriteBatch2D` e compilação de shaders em `.rts`.
-* [`Guia_Interativo_e_Documentacao_RustTS.html`](./Guia_Interativo_e_Documentacao_RustTS.html) — **Guia Interativo & Documentação HTML:** Dashboard interativo com documentação da linguagem e Cheat Sheet.
+* [`Guia_Interativo_e_Documentacao_RustTS.html`](./Guia_Interativo_e_Documentacao_RustTS.html) ([Abrir online](https://htmlpreview.github.io/?https://github.com/LuizCorrea-Dev/RustTS/blob/main/Guia_Interativo_e_Documentacao_RustTS.html)) — **Guia Interativo & Documentação HTML da Linguagem:** Dashboard interativo com documentação da linguagem, Cheat Sheet e playground `rtsc check`.
+* [`rts-core/docs/Guia_Interativo_Kernel_rts_core.html`](./rts-core/docs/Guia_Interativo_Kernel_rts_core.html) ([Abrir online](https://htmlpreview.github.io/?https://github.com/LuizCorrea-Dev/RustTS/blob/main/rts-core/docs/Guia_Interativo_Kernel_rts_core.html)) — **Manual Interativo HTML do Microkernel `rts-core` & `rts-os`:** Diagrama clicável das 5 camadas, 13 estágios de boot, explorador dos 36 módulos `.rts`, mapa de memória W^X, tabela de syscalls/CSpace, RTSFS v3, TCP/IP e simulador do terminal `rts-sh`.
 * [`CONTRIBUTING.md`](./CONTRIBUTING.md) — **Guia de Contribuição:** Mapa do compilador (`src/`), padrões de código, suíte `cargo test` e checklist para Pull Requests.
 * [`devlog.md`](./devlog.md) — **Devlog & Cronologia:** Histórico técnico de versões, auditorias e benchmarks.
 * [`examples/demo_2d.rts`](./examples/demo_2d.rts) — **Demo Engine 2D:** Câmera ortográfica (`MODE_ORTHO_2D`), `SpriteBatch2D`, texturas RGBA e animação de sprites (`sprite_anim`).
