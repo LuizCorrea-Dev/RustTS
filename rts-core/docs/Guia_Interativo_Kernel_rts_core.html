@@ -1,0 +1,1299 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>rts-core &amp; rts-os (v1.5.0-rts) — Manual Interativo e Documentação Completa do Microkernel</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c1214;
+      --surface-low: #111a1e;
+      --surface: #152024;
+      --surface-high: #1c2a30;
+      --text: #edf3f5;
+      --muted: #94a8b0;
+      --outline: #38515c;
+      --outline-soft: #213138;
+      --cyan: #63c7d6;
+      --sage: #87d69b;
+      --amber: #e8b954;
+      --coral: #f08c70;
+      --err: #f27474;
+      --purple: #b392f0;
+      --font-head: 'Instrument Sans', system-ui, sans-serif;
+      --font-body: 'Plus Jakarta Sans', system-ui, sans-serif;
+      --font-mono: 'Geist Mono', ui-monospace, Consolas, monospace;
+      --radius: 10px;
+      --radius-lg: 14px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-body);
+      font-size: 15px;
+      line-height: 1.6;
+      scroll-behavior: smooth;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      background: rgba(99, 199, 214, 0.10);
+      color: #c7f0f7;
+      padding: 0.12em 0.42em;
+      border-radius: 5px;
+      border: 1px solid rgba(99, 199, 214, 0.18);
+    }
+    pre {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 0.83rem;
+      line-height: 1.55;
+      background: #0a1012;
+      border: 1px solid var(--outline-soft);
+      border-radius: var(--radius);
+      padding: 1rem 1.15rem;
+      overflow-x: auto;
+      color: #dbe7eb;
+    }
+    pre code { background: none; border: none; padding: 0; color: inherit; font-size: inherit; }
+
+    /* Layout */
+    .layout {
+      display: grid;
+      grid-template-columns: 270px 1fr;
+      min-height: 100vh;
+    }
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      background: var(--surface-low);
+      border-right: 1px solid var(--outline-soft);
+      padding: 1.4rem 1rem 2rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.1rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid var(--outline-soft);
+    }
+    .brand-badge {
+      width: 38px; height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #163840, #234f3d);
+      border: 1px solid rgba(99, 199, 214, 0.45);
+      display: grid; place-items: center;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 0.85rem;
+      color: var(--cyan);
+      flex-shrink: 0;
+    }
+    .brand h1 {
+      font-family: var(--font-head);
+      font-size: 1.05rem;
+      margin: 0;
+      letter-spacing: -0.02em;
+    }
+    .brand small {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--sage);
+    }
+    .nav-group-title {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      padding: 0 0.55rem;
+      margin-bottom: 0.35rem;
+    }
+    .nav-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+    .nav-list a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.46rem 0.65rem;
+      border-radius: 8px;
+      color: var(--muted);
+      font-size: 0.88rem;
+      font-weight: 500;
+      transition: background 0.15s, color 0.15s;
+    }
+    .nav-list a:hover, .nav-list a.active {
+      background: rgba(99, 199, 214, 0.12);
+      color: var(--text);
+      text-decoration: none;
+    }
+    .nav-pill {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(255,255,255,0.06);
+      color: var(--cyan);
+    }
+
+    .main {
+      padding: 2.2rem clamp(1.2rem, 3.5vw, 3.2rem) 4rem;
+      max-width: 1220px;
+      width: 100%;
+    }
+
+    /* Hero */
+    .hero {
+      background: radial-gradient(circle at 85% 15%, rgba(99, 199, 214, 0.14), transparent 48%),
+                  radial-gradient(circle at 12% 85%, rgba(135, 214, 155, 0.10), transparent 45%),
+                  linear-gradient(180deg, #162226 0%, #111a1e 100%);
+      border: 1px solid var(--outline);
+      border-radius: var(--radius-lg);
+      padding: 2rem 2.2rem;
+      margin-bottom: 2.2rem;
+    }
+    .hero-eyebrow {
+      display: inline-flex;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.85rem;
+    }
+    .tag {
+      font-family: var(--font-mono);
+      font-size: 0.73rem;
+      padding: 0.22rem 0.62rem;
+      border-radius: 999px;
+      border: 1px solid var(--outline);
+      background: rgba(255,255,255,0.04);
+      color: var(--muted);
+    }
+    .tag.cyan { border-color: rgba(99,199,214,0.45); background: rgba(99,199,214,0.12); color: #c7f0f7; }
+    .tag.sage { border-color: rgba(135,214,155,0.45); background: rgba(135,214,155,0.12); color: var(--sage); }
+    .tag.amber { border-color: rgba(232,185,84,0.45); background: rgba(232,185,84,0.12); color: var(--amber); }
+    .tag.coral { border-color: rgba(240,140,112,0.45); background: rgba(240,140,112,0.12); color: var(--coral); }
+
+    .hero h2 {
+      font-family: var(--font-head);
+      font-size: clamp(1.75rem, 2.6vw, 2.35rem);
+      margin: 0 0 0.65rem;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+    }
+    .hero p {
+      color: var(--muted);
+      max-width: 78ch;
+      margin: 0 0 1.4rem;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 0.85rem;
+    }
+    .kpi {
+      background: rgba(12, 18, 20, 0.65);
+      border: 1px solid var(--outline-soft);
+      border-radius: var(--radius);
+      padding: 0.85rem 1rem;
+    }
+    .kpi-val {
+      font-family: var(--font-head);
+      font-size: 1.4rem;
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.2;
+    }
+    .kpi-val.cyan { color: var(--cyan); }
+    .kpi-val.sage { color: var(--sage); }
+    .kpi-val.amber { color: var(--amber); }
+    .kpi-lbl {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+      margin-top: 0.2rem;
+    }
+
+    /* Sections */
+    section.doc-sec {
+      margin-bottom: 3rem;
+      scroll-margin-top: 1.2rem;
+    }
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      border-bottom: 1px solid var(--outline-soft);
+      padding-bottom: 0.6rem;
+      margin-bottom: 1.25rem;
+    }
+    .sec-head h3 {
+      font-family: var(--font-head);
+      font-size: 1.42rem;
+      margin: 0;
+      letter-spacing: -0.02em;
+    }
+    .sec-num {
+      font-family: var(--font-mono);
+      color: var(--cyan);
+      margin-right: 0.45rem;
+      font-size: 0.95rem;
+    }
+    .sec-desc {
+      color: var(--muted);
+      margin: 0 0 1.15rem;
+      max-width: 85ch;
+    }
+
+    /* Cards & Grids */
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
+    .card {
+      background: linear-gradient(180deg, #162226 0%, #111a1e 100%);
+      border: 1px solid var(--outline-soft);
+      border-radius: var(--radius);
+      padding: 1.15rem 1.25rem;
+    }
+    .card h4 {
+      font-family: var(--font-head);
+      margin: 0 0 0.45rem;
+      font-size: 1.04rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    .card p { margin: 0 0 0.65rem; color: var(--muted); font-size: 0.9rem; }
+    .card p:last-child { margin-bottom: 0; }
+
+    /* Interactive Layer Diagram */
+    .layers-wrap {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 1.2rem;
+      align-items: start;
+    }
+    .layer-stack { display: flex; flex-direction: column; gap: 0.6rem; }
+    .layer-btn {
+      width: 100%;
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--outline-soft);
+      border-left: 4px solid var(--cyan);
+      border-radius: var(--radius);
+      padding: 0.85rem 1.05rem;
+      cursor: pointer;
+      transition: transform 0.12s, border-color 0.15s, background 0.15s;
+    }
+    .layer-btn:hover { background: var(--surface-high); transform: translateX(3px); }
+    .layer-btn.active { background: #192b31; border-color: var(--cyan); }
+    .layer-btn.ring3 { border-left-color: var(--sage); }
+    .layer-btn.abi { border-left-color: var(--amber); }
+    .layer-btn.ring0 { border-left-color: var(--cyan); }
+    .layer-btn.hw { border-left-color: var(--coral); }
+    .layer-btn .l-top {
+      display: flex; justify-content: space-between; align-items: center;
+      font-family: var(--font-head); font-weight: 600; font-size: 0.98rem;
+      color: var(--text);
+    }
+    .layer-btn .l-sub {
+      font-family: var(--font-mono); font-size: 0.76rem; color: var(--muted); margin-top: 0.22rem;
+    }
+    .detail-panel {
+      background: var(--surface-low);
+      border: 1px solid var(--outline);
+      border-radius: var(--radius-lg);
+      padding: 1.35rem;
+      min-height: 310px;
+    }
+    .detail-panel h4 { font-family: var(--font-head); margin: 0 0 0.5rem; font-size: 1.15rem; color: var(--cyan); }
+    .detail-panel ul { margin: 0.6rem 0 0; padding-left: 1.15rem; color: var(--muted); font-size: 0.9rem; }
+    .detail-panel li { margin-bottom: 0.4rem; }
+
+    /* Boot Timeline */
+    .boot-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(245px, 1fr));
+      gap: 0.75rem;
+    }
+    .boot-step {
+      background: var(--surface);
+      border: 1px solid var(--outline-soft);
+      border-radius: var(--radius);
+      padding: 0.85rem 1rem;
+    }
+    .boot-step .b-num {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--amber);
+      font-weight: 600;
+    }
+    .boot-step h5 { margin: 0.2rem 0 0.35rem; font-family: var(--font-head); font-size: 0.96rem; }
+    .boot-step p { margin: 0; font-size: 0.83rem; color: var(--muted); }
+
+    /* Filter Bar */
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+      align-items: center;
+    }
+    .search-input {
+      background: #0a1012;
+      border: 1px solid var(--outline);
+      border-radius: 8px;
+      padding: 0.48rem 0.85rem;
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      min-width: 240px;
+      flex: 1;
+      max-width: 360px;
+    }
+    .search-input:focus { outline: none; border-color: var(--cyan); }
+    .pill-btn {
+      background: var(--surface);
+      border: 1px solid var(--outline-soft);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      padding: 0.4rem 0.75rem;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .pill-btn:hover { border-color: var(--outline); color: var(--text); }
+    .pill-btn.active {
+      background: rgba(99, 199, 214, 0.16);
+      border-color: var(--cyan);
+      color: #c7f0f7;
+    }
+
+    /* Module Cards */
+    .mod-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+      gap: 0.85rem;
+    }
+    .mod-card {
+      background: var(--surface);
+      border: 1px solid var(--outline-soft);
+      border-radius: var(--radius);
+      padding: 1rem 1.1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+    .mod-card-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 0.5rem;
+    }
+    .mod-path {
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--cyan);
+    }
+    .mod-fns {
+      display: flex; flex-wrap: wrap; gap: 0.32rem; margin-top: 0.25rem;
+    }
+    .fn-chip {
+      font-family: var(--font-mono);
+      font-size: 0.71rem;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(255,255,255,0.05);
+      color: #d6e4e8;
+      border: 1px solid rgba(255,255,255,0.08);
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--outline-soft);
+      border-radius: var(--radius);
+      background: var(--surface-low);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.62rem 0.8rem;
+      border-bottom: 1px solid var(--outline-soft);
+      vertical-align: top;
+    }
+    th {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--cyan);
+      background: rgba(99, 199, 214, 0.06);
+    }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+
+    /* Memory Map Visual */
+    .mem-map {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+    .mem-row {
+      display: grid;
+      grid-template-columns: 235px 170px 1fr;
+      gap: 0.8rem;
+      align-items: center;
+      background: var(--surface);
+      border: 1px solid var(--outline-soft);
+      border-left: 4px solid var(--cyan);
+      border-radius: 8px;
+      padding: 0.65rem 0.9rem;
+      font-size: 0.86rem;
+    }
+    .mem-row.ring3 { border-left-color: var(--sage); }
+    .mem-row.guard { border-left-color: var(--err); }
+    .mem-row.mmio { border-left-color: var(--amber); }
+    .mem-row.kernel { border-left-color: var(--purple); }
+    .mem-addr { font-family: var(--font-mono); font-size: 0.78rem; color: #c7f0f7; }
+
+    /* Tabs for Annotations */
+    .tabs { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 1rem; }
+    .annot-box {
+      background: var(--surface-low);
+      border: 1px solid var(--outline);
+      border-radius: var(--radius-lg);
+      padding: 1.3rem;
+    }
+
+    /* Terminal Simulator */
+    .term-shell {
+      background: #090d10;
+      border: 1px solid var(--outline);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+    }
+    .term-bar {
+      background: #161b22;
+      border-bottom: 1px solid var(--outline-soft);
+      padding: 0.55rem 0.95rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .term-dots { display: flex; gap: 6px; }
+    .term-dots span { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    .term-out {
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      line-height: 1.5;
+      padding: 1rem 1.1rem;
+      height: 300px;
+      overflow-y: auto;
+      color: #d8e6ea;
+      white-space: pre-wrap;
+    }
+    .term-input-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.65rem 1rem;
+      border-top: 1px solid var(--outline-soft);
+      background: #0d1317;
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+    }
+    .term-prompt { color: var(--sage); font-weight: 600; }
+    .term-in {
+      flex: 1;
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      outline: none;
+    }
+    .term-presets {
+      display: flex; flex-wrap: wrap; gap: 0.4rem;
+      padding: 0.65rem 1rem;
+      background: #11181c;
+      border-top: 1px solid var(--outline-soft);
+    }
+
+    footer {
+      margin-top: 3rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--outline-soft);
+      color: var(--muted);
+      font-size: 0.84rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.8rem;
+    }
+
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; }
+      .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--outline-soft); }
+      .layers-wrap { grid-template-columns: 1fr; }
+      .mem-row { grid-template-columns: 1fr; gap: 0.3rem; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">rts</div>
+        <div>
+          <h1>rts-core / rts-os</h1>
+          <small>v1.5.0-rts · rtsc 2.4.0-rts</small>
+        </div>
+      </div>
+
+      <div>
+        <div class="nav-group-title">Arquitetura</div>
+        <ul class="nav-list">
+          <li><a href="#camadas" class="active">1. Camadas &amp; Divisões <span class="nav-pill">5</span></a></li>
+          <li><a href="#boot">2. Sequência de Boot <span class="nav-pill">13</span></a></li>
+          <li><a href="#modulos">3. Módulos &amp; Funções <span class="nav-pill">36</span></a></li>
+          <li><a href="#memoria">4. PMM, VMM &amp; Mapa VA <span class="nav-pill">W^X</span></a></li>
+        </ul>
+      </div>
+
+      <div>
+        <div class="nav-group-title">ABI, Drivers &amp; Linguagem</div>
+        <ul class="nav-list">
+          <li><a href="#syscalls">5. CSpace &amp; Syscalls <span class="nav-pill">33</span></a></li>
+          <li><a href="#storage-net">6. RTSFS v3 &amp; TCP/IP <span class="nav-pill">Ring 3</span></a></li>
+          <li><a href="#anotacoes">7. Anotações RustTS <span class="nav-pill">7</span></a></li>
+          <li><a href="#terminal">8. Terminal &amp; Simulador <span class="nav-pill">Live</span></a></li>
+        </ul>
+      </div>
+
+      <div>
+        <div class="nav-group-title">Documentação Relacionada</div>
+        <ul class="nav-list">
+          <li>
+            <a
+              href="https://htmlpreview.github.io/?https://github.com/LuizCorrea-Dev/RustTS/blob/main/Guia_Interativo_e_Documentacao_RustTS.html"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="border-color: var(--cyan-border); background: var(--cyan-tint); color: var(--cyan);"
+            >
+              Guia da Linguagem RustTS <span class="nav-pill">&nearr;</span>
+            </a>
+          </li>
+        </ul>
+      </div>
+
+      <div class="card" style="padding:0.85rem; margin-top:auto;">
+        <div style="font-family:var(--font-mono); font-size:0.74rem; color:var(--sage); margin-bottom:0.35rem;">INVARIANTS VERIFICADOS</div>
+        <div style="font-size:0.8rem; color:var(--muted); line-height:1.45;">
+          • <strong>W^X estrito</strong> em todos os ELFs<br>
+          • <strong>0 instruções XMM/SSE</strong><br>
+          • <strong>PMM leaked = 0</strong> (zero-leak)<br>
+          • <strong>QEMU 4-boot + VirtualBox</strong> PASS
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <div class="hero-eyebrow">
+          <span class="tag cyan">100% Pure RustTS (.rts)</span>
+          <span class="tag sage">x86_64 Higher-Half + UEFI Limine v8</span>
+          <span class="tag amber">Capability-Based (Zero Ambient Authority)</span>
+          <span class="tag coral">SMP 2 Cores + AHCI + Intel e1000</span>
+        </div>
+        <h2>Manual Interativo do Microkernel <code>rts-core</code> &amp; Sistema <code>rts-os</code></h2>
+        <p>
+          Documentação arquitetural completa de tudo o que compõe o microkernel <strong>rts-core</strong> (Ring 0) e o ecossistema de servidores em espaço de usuário <strong>rts-os</strong> (Ring 3): camadas, estágios de inicialização, todos os 36 arquivos <code>.rts</code>, paginação PML4, segurança CSpace, RTSFS v3, pilha TCP/IP, anotações bare-metal e simulador interativo do shell <code>rts-sh</code>.
+        </p>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-val cyan">26 + 10</div><div class="kpi-lbl">Módulos Ring 0 + Apps Ring 3</div></div>
+          <div class="kpi"><div class="kpi-val sage">0 XMM</div><div class="kpi-lbl">W^X Estrito / CR4.OSFXSR=0</div></div>
+          <div class="kpi"><div class="kpi-val amber">33</div><div class="kpi-lbl">Syscalls ABI (1..42, 60)</div></div>
+          <div class="kpi"><div class="kpi-val">2 Cores</div><div class="kpi-lbl">SMP BSP + AP1 + IPI 0xFE</div></div>
+          <div class="kpi"><div class="kpi-val sage">leaked=0</div><div class="kpi-lbl">PMM Zero-Leak Verificado</div></div>
+          <div class="kpi"><div class="kpi-val cyan">64 entr.</div><div class="kpi-lbl">RTSFS v3 Hierárquico + Flush</div></div>
+        </div>
+      </header>
+
+      <!-- 1. CAMADAS -->
+      <section id="camadas" class="doc-sec">
+        <div class="sec-head">
+          <h3><span class="sec-num">01</span>Arquitetura em Camadas e Divisão Ring 0 vs Ring 3</h3>
+          <span class="tag cyan">Clique em cada camada para inspecionar</span>
+        </div>
+        <p class="sec-desc">
+          O <code>rts-core</code> adota o modelo de <strong>microkernel baseado em capacidades</strong>: apenas o mecanismo mínimo (memória, CPU, IPC, CSpace e DMA bruto) permanece em Ring 0. Toda política de alto nível — sistema de arquivos, rede TCP/IP, janelas gráficas e shell — executa isolada em Ring 3 sem autoridade ambiente.
+        </p>
+        <div class="layers-wrap">
+          <div class="layer-stack" id="layerStack"></div>
+          <div class="detail-panel" id="layerDetail"></div>
+        </div>
+      </section>
+
+      <!-- 2. BOOT -->
+      <section id="boot" class="doc-sec">
+        <div class="sec-head">
+          <h3><span class="sec-num">02</span>Sequência de Boot — Os 13 Estágios do <code>kernel_main.rts</code></h3>
+          <span class="tag amber">UEFI Limine v8 → Desktop Ring 3</span>
+        </div>
+        <p class="sec-desc">
+          Desde a entrega do controle pelo bootloader UEFI Limine v8 no endereço higher-half <code>0xFFFFFFFF80001000</code> até a abertura automática do compositor gráfico <code>rts-wm.elf</code>, o kernel executa uma sequência determinística com autotestes integrados.
+        </p>
+        <div class="boot-grid" id="bootGrid"></div>
+      </section>
+
+      <!-- 3. MODULOS -->
+      <section id="modulos" class="doc-sec">
+        <div class="sec-head">
+          <h3><span class="sec-num">03</span>Explorador Completo de Módulos e Funções (36 Arquivos <code>.rts</code>)</h3>
+          <span class="tag sage">Kernel (26) + Userspace (10)</span>
+        </div>
+        <div class="controls">
+          <input type="text" id="modSearch" class="search-input" placeholder="Buscar módulo, função ou subsistema (ex.: e1000, ahci, pmm, dhcp)...">
+          <div id="modFilters" style="display:flex; flex-wrap:wrap; gap:0.4rem;"></div>
+        </div>
+        <div class="mod-grid" id="modGrid"></div>
+      </section>
+
+      <!-- 4. MEMORIA -->
+      <section id="memoria" class="doc-sec">
+        <div class="sec-head">
+          <h3><span class="sec-num">04</span>Memória Física (PMM), Virtual (VMM PML4) &amp; Mapa de Endereços</h3>
+          <span class="tag cyan">W^X + NXE + PTE_OS_FOREIGN (bit 9)</span>
+        </div>
+        <p class="sec-desc">
+          Cada processo Ring 3 recebe um espaço de endereçamento PML4 clonado (<code>vmm_clone_kernel_pml4</code>) que compartilha apenas a metade superior do kernel (com <code>PTE_USER = 0</code>, inacessível ao usuário). Páginas externas de SHM e Framebuffer recebem o bit 9 (<code>PTE_OS_FOREIGN</code>) para que <code>vmm_free_user_pml4</code> libere 100% dos frames privados sem nunca corromper recursos compartilhados.
+        </p>
+        <div class="mem-map">
+          <div class="mem-row ring3"><span class="mem-addr">0x00400000 .. 0x004FFFFF</span><span class="tag sage">Ring 3 · ELF PT_LOAD</span><span>Segmentos de código (<code>USER_RX</code>), constantes (<code>USER_RO</code>) e dados (<code>USER_RW</code>) sob <strong>W^X estrito</strong>.</span></div>
+          <div class="mem-row ring3"><span class="mem-addr">0x00500000 .. 0x005FFFFF</span><span class="tag cyan">Ring 3 · SHM Zero-Copy</span><span>Regiões compartilhadas (<code>shm0</code> 64 KiB, <code>shm1</code> 4 KiB, <code>dl_shm @0x00520000</code>) marcadas com <code>PTE_OS_FOREIGN</code>.</span></div>
+          <div class="mem-row guard"><span class="mem-addr">0x007FE000</span><span class="tag coral">Página Guarda</span><span>Página intencionalmente não-presente logo abaixo da pilha ELF64 para capturar <em>stack overflow</em> via <code>#PF</code>.</span></div>
+          <div class="mem-row ring3"><span class="mem-addr">0x007FF000 .. 0x00800FFF</span><span class="tag sage">Ring 3 · Pilha 8 KiB</span><span>Pilha de usuário (<code>ELF_STACK_TOP = 0x00800FF0</code>), protegida contra sobrescrita via <code>SYS_MMAP</code>.</span></div>
+          <div class="mem-row ring3"><span class="mem-addr">0x01000000 .. 0x017FFFFF</span><span class="tag cyan">Ring 3 · SYS_MMAP</span><span>Alocação dinâmica sob demanda com <code>CAP_FACTORY</code> (cota máx. 256 páginas = 1 MiB, <code>RW</code>/<code>RO</code>/<code>RX</code>).</span></div>
+          <div class="mem-row mmio"><span class="mem-addr">0x02000000 .. 0x02FFFFFF</span><span class="tag amber">Ring 3 · GOP Framebuffer</span><span>Mapeamento exclusivo do framebuffer (até 16 MiB / 4096 págs) delegado via <code>SYS_FB_MAP</code> ao <code>rts-wm.elf</code>.</span></div>
+          <div class="mem-row kernel"><span class="mem-addr">0xFFFF800000000000+</span><span class="tag">Ring 0 · HHDM</span><span><em>Higher-Half Direct Map</em> do Limine para acesso físico determinístico (<code>mmu.read/write_phys_*</code>).</span></div>
+          <div class="mem-row kernel"><span class="mem-addr">0xFFFFFFFF80000000+</span><span class="tag">Ring 0 · rts-core.elf</span><span>Kernel higher-half: <code>.limine_requests</code>, <code>.text.boot</code>/<code>.text</code> (<code>r-x</code>), <code>.rodata</code> (<code>r--</code>), <code>.data</code>/<code>.bss</code> (<code>rw-</code>).</span></div>
+          <div class="mem-row mmio"><span class="mem-addr">0xFFFFFFFF90010000 .. 90040000</span><span class="tag amber">Ring 0 · MMIO (PCD|PWT)</span><span>Janelas não-cacheáveis: <code>9001</code> LAPIC · <code>9002</code> IOAPIC · <code>9003</code> AHCI ABAR · <code>9004</code> Intel e1000 BAR0.</span></div>
+        </div>
+      </section>
+
+      <!-- 5. SYSCALLS & CSPACE -->
+      <section id="syscalls" class="doc-sec">
+        <div class="sec-head">
+          <h3><span class="sec-num">05</span>CSpace (Zero Ambient Authority) &amp; Tabela de Syscalls (<code>1..42</code>, <code>60</code>)</h3>
+          <span class="tag amber">24 handles / processo</span>
+        </div>
+        <div class="grid-2" style="margin-bottom:1.15rem;">
+          <div class="card">
+            <h4>Convenção de Registradores <code>SYSCALL</code> / <code>SYSRETQ</code></h4>
+            <p><code>RAX</code> = número da syscall (entrada) e retorno (saída); <code>RDI</code> = <code>a0</code>, <code>RSI</code> = <code>a1</code>, <code>RDX</code> = <code>a2</code>; <code>RCX</code> = RIP salvo (validado como canônico antes do <code>sysretq</code>); <code>RSP</code> salvo em <code>%gs:8</code> (Per-CPU SMP).</p>
+            <p>Erros padronizados: <code>CAP_EACCES = 0xFFFFFFFFFFFFFFF3</code> (-13), <code>ABI_EFAULT = -14</code>, <code>ABI_ERR_GENERIC = -1</code>.</p>
+          </div>
+          <div class="card">
+            <h4>Atenuação de Capacidades (<code>GRANT_*</code>)</h4>
+            <p>O <code>rts-sh.elf</code> recebe 16 handles raiz (<code>0..15</code>). Ao lançar servidores via <code>SYS_SPAWN</code>, o kernel concede apenas o subconjunto estrito solicitado:</p>
+            <p><code>GRANT_FSD_SERVER</code> (disco + IPC 1/2 + SHM0) · <code>GRANT_NETD_SERVER</code> (NIC + IPC 3/4 + SHM1) · <code>GRANT_WM_SERVER</code> (GOP + IPC 5/6 + SHM0 + FS IPC + SPAWN).</p>
+          </div>
+        </div>
+
+        <div class="controls">
+          <input type="text" id="sysSearch" class="search-input" placeholder="Filtrar syscall por número, nome ou capacidade...">
+          <div id="sysFilters" style="display:flex; flex-wrap:wrap; gap:0.4rem;"></div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Nr</th><th>Syscall</th><th>Categoria</th><th>Capacidade Exigida</th><th>Descrição &amp; Retorno</th></tr>
+            </thead>
+            <tbody id="sysBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 6. STORAGE & NET -->
+      <section id="storage-net" class="doc-sec">
+        <div class="sec-head">
+          <h3><span class="sec-num">06</span>Armazenamento Persistente (<code>RTSFS v3</code>) &amp; Rede TCP/IP (<code>netd</code>)</h3>
+          <span class="tag sage">AHCI / VirtIO-Blk · Intel e1000 / VirtIO-Net</span>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h4>Layout em Disco — RTSFS v3 (64 Entradas + Diretórios)</h4>
+            <p>Gerenciado em Ring 3 pelo <code>fsd.elf</code> sobre <code>AHCI SATA Porta 1</code> (VirtualBox) ou <code>VirtIO-Blk PCI</code> (QEMU). Nunca escreve na Porta SATA 0 (boot UEFI).</p>
+            <pre><code>Setor 0..1    : Assinatura opcional ("RTS-DISK-V1") / self-test
+Setor 12..15  : Tabela RTSFS v3 (64 entradas x 32B = 2 KiB)
+                meta = type(8)|nlen(8)|entry_id(8)|parent_id(8)|size(32)
+Setor 16      : Superbloco ("RTSFS003", next_free_sec, ver=3, max=64)
+Setor 17      : Tabela legada RTSFS v2 (migrada auto v2 -&gt; v3)
+Setor 18..N   : Dados contíguos multi-setor (até 58 KiB/arq) + FLUSH</code></pre>
+            <p style="margin-top:0.65rem;">Códigos de erro propagados em <code>CAP_REP</code>: <code>FS_ERR_EXISTS</code>, <code>FS_ERR_FULL</code>, <code>FS_ERR_INVAL</code>, <code>FS_ERR_IO</code> e <code>CAP_EACCES</code>.</p>
+          </div>
+          <div class="card">
+            <h4>Pilha de Rede Ring 3 — <code>netd.elf</code> (Dual-NIC Transparente)</h4>
+            <p>O kernel autodetecta <strong>VirtIO-Net Legacy</strong> (<code>1AF4:1000</code>, até <code>qsz=2048</code>) ou <strong>Intel PRO/1000</strong> (<code>8086:100E/100F/10D3</code>, 32 RX / 16 TX DMA) e expõe a mesma ABI L2.</p>
+            <pre><code>L4/L7 : DHCPv4 (UDP 68-&gt;67) · DNS (:53) · HTTP/1.0 (:80) · wget
+L4    : ICMP Echo (4x ping + RTT) · UDP (ACK + CRC32) · TCP 3-way
+L3/L2 : IPv4 + Checksum · ARP Gateway · Ethernet II Frames
+SHM   : SHM1 (4 KiB TX/RX L2) + SHM0 (64 KiB via SYS_IPC_SEND_CAP)
+        0xE000 saída texto · 0xF000 args · 0xF800 config IPv4/DHCP</code></pre>
+            <p style="margin-top:0.65rem;">DHCP real com fallback estático automático (<code>10.0.2.15/24</code>, GW <code>10.0.2.2</code>, DNS <code>1.1.1.1</code>).</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. ANOTACOES -->
+      <section id="anotacoes" class="doc-sec">
+        <div class="sec-head">
+          <h3><span class="sec-num">07</span>Anotações RustTS no Microkernel (<code>rtsc 2.4.0-rts</code>)</h3>
+          <span class="tag amber">Guia Didático das 7 Anotações</span>
+        </div>
+        <p class="sec-desc">
+          Selecione uma anotação abaixo para entender exatamente o que ela instrui o compilador <code>rtsc</code> a validar e emitir no binário ELF64 freestanding.
+        </p>
+        <div class="tabs" id="annotTabs"></div>
+        <div class="annot-box" id="annotBox"></div>
+      </section>
+
+      <!-- 8. TERMINAL SIMULADOR -->
+      <section id="terminal" class="doc-sec">
+        <div class="sec-head">
+          <h3><span class="sec-num">08</span>Terminal Interativo <code>rts-sh</code> — Simulador &amp; Comandos</h3>
+          <span class="tag sage">Teste os comandos aqui mesmo</span>
+        </div>
+        <p class="sec-desc">
+          Clique nos botões de atalho abaixo ou digite comandos reais do <code>rts-sh.elf</code> (como <code>help</code>, <code>diskinfo</code>, <code>mkdir /docs</code>, <code>cp /initrd/hello.elf /bin/hello.elf</code>, <code>exec /bin/hello.elf</code>, <code>dhcp</code>, <code>netinfo</code>, <code>netping</code>, <code>wget example.com / /docs/index.html</code>, <code>cat /docs/index.html</code>, <code>caps</code>, <code>faulttest</code>) para explorar o comportamento real do sistema.
+        </p>
+        <div class="term-shell">
+          <div class="term-bar">
+            <div class="term-dots">
+              <span style="background:#f27474;"></span>
+              <span style="background:#e8b954;"></span>
+              <span style="background:#87d69b;"></span>
+            </div>
+            <span>Terminal (rts-sh.elf via IPC) — Simulador Interativo (AHCI P1 + Intel e1000)</span>
+            <span>RTSFS v3</span>
+          </div>
+          <div class="term-out" id="termOut"></div>
+          <div class="term-input-row">
+            <span class="term-prompt">rts-sh&gt;</span>
+            <input type="text" id="termIn" class="term-in" placeholder="Digite um comando (ex.: help, diskinfo, dhcp, netping) e pressione Enter..." autocomplete="off">
+          </div>
+          <div class="term-presets" id="termPresets"></div>
+        </div>
+      </section>
+
+      <footer>
+        <span><strong>rts-core / rts-os v1.5.0-rts</strong> · Compilado com <strong>RustTS (rtsc v2.4.0-rts)</strong> · 100% Pure <code>.rts</code></span>
+        <span>Docs relacionadas: <code>KERNEL_DOCUMENTATION.md</code> · <code>ABI_SYSCALLS.md</code> · <code>RTS_OS_ARCHITECTURE_AND_GUIDE.md</code></span>
+      </footer>
+    </main>
+  </div>
+
+  <script>
+    // === 1. CAMADAS DA ARQUITETURA ===
+    const LAYERS = [
+      {
+        id: 'l4', cls: 'ring3', badge: 'Ring 3 · Usuário',
+        title: 'Camada 4 — Desktop Gráfico, Shell & Aplicativos',
+        sub: 'rts-wm.elf · rts-sh.elf · hello.elf · fault_test.elf · ipc_worker.elf · proc_a/b · netapp.elf',
+        summary: 'Interface interativa com o usuário e aplicativos isolados em espaços virtuais PML4 independentes.',
+        bullets: [
+          'rts-wm.elf: compositor multi-janela (1024x768 / 1280x800+) com Terminal 64x36, System Monitor 10 Hz, File Manager GUI ([Files] com preview e [Run]), Z-order, drag, botões [X]/[_] e taskbar.',
+          'rts-sh.elf: shell baseado em capacidades (16 handles), parser tokenizado com Usage:/erros explícitos, editor interativo (edit com Ctrl+S/Ctrl+Q) e roteamento de saída via IPC.',
+          'Aplicativos de validação: fault_test.elf (#PF isolado exit=139), ipc_worker.elf (6 negações CAP_EACCES), proc_a/proc_b (SMP paralelo) e netapp.elf (deploy remoto via UDP).'
+        ]
+      },
+      {
+        id: 'l3', cls: 'ring3', badge: 'Ring 3 · Servidores',
+        title: 'Camada 3 — Servidores de Sistema (fsd & netd)',
+        sub: 'user/fsd/fsd.rts (RTSFS v3) · user/netd/netd.rts (TCP/IP + DHCP + DNS + HTTP + wget)',
+        summary: 'Toda lógica complexa de disco e rede roda fora do kernel, comunicando-se por IPC síncrono e memória compartilhada SHM zero-copy.',
+        bullets: [
+          'fsd.elf: gerencia o RTSFS v3 (64 entradas, diretórios com parent_id, migração v2->v3, flush automático e códigos FS_ERR_*) usando apenas CAP_BLK_DEVICE + CAP_SHM(0) + canais IPC 1/2.',
+          'netd.elf: pilha TCP/IP completa (Ethernet, ARP, IPv4, ICMP, UDP ACK+CRC32, DHCPv4 real, DNS com NXDOMAIN, TCP/HTTP e wget) usando CAP_NET_DEVICE + SHM1 + SHM0 transferida dinamicamente via SYS_IPC_SEND_CAP.'
+        ]
+      },
+      {
+        id: 'l2', cls: 'abi', badge: 'Fronteira Ring 3 ↔ Ring 0',
+        title: 'Camada 2 — ABI SYSCALL/SYSRETQ, CSpace & IPC/SHM',
+        sub: 'kernel/abi/constants.rts · kernel/sec/cspace.rts · kernel/syscall/dispatch.rts · kernel/ipc/ipc.rts · kernel/mm/shm.rts',
+        summary: 'Fronteira de segurança Zero Ambient Authority: cada syscall valida tipo, direitos e limites de memória antes de tocar qualquer recurso.',
+        bullets: [
+          '33 syscalls congeladas (1..10, 14, 20..42, 60) com validação de endereço canônico em RCX antes de SYSRETQ.',
+          'CSpace: 24 slots por processo (8 processos simultâneos) com atenuação obrigatória na delegação (GRANT_*) e transferência via IPC.',
+          'SHM zero-copy (até 8 regiões de 64 KiB) e 16 canais IPC em anel FIFO com bloqueio/acordo automático no escalonador.'
+        ]
+      },
+      {
+        id: 'l1', cls: 'ring0', badge: 'Ring 0 · Microkernel',
+        title: 'Camada 1 — Núcleo Microkernel (Memória, SMP & Loader)',
+        sub: 'kernel/boot/pmm.rts · kernel/mm/vmm.rts · kernel/sched/proc.rts · kernel/user/elf_loader.rts · kernel/fs/ramfs.rts',
+        summary: 'Gerenciamento determinístico de memória física/virtual, escalonamento preemptivo multi-core e carregamento ELF64 W^X.',
+        bullets: [
+          'PMM: bitmap de frames de 4 KiB + alocador contíguo para DMA, verificado com 0 vazamentos (leaked=0).',
+          'VMM: paginação x86_64 de 4 níveis (PML4), NXE, W^X estrito, clonagem por processo e bit PTE_OS_FOREIGN.',
+          'Escalonador Preemptivo + SMP: BSP (Core 0) + AP #1 (Core 1) com spinlocks lock cmpxchg e IPI TLB shootdown (0xFE).',
+          'ELF64 Loader + RAMFS USTAR: carrega initrd.tar e executáveis PT_LOAD com página guarda em 0x007FE000.'
+        ]
+      },
+      {
+        id: 'l0', cls: 'hw', badge: 'Ring 0 · Bare-Metal',
+        title: 'Camada 0 — Hardware x86_64, Boot UEFI & Drivers Nativos',
+        sub: 'Limine v8 · LAPIC/IOAPIC · PIT · PS/2 · PCI · AHCI SATA · VirtIO-Blk · VirtIO-Net · Intel e1000',
+        summary: 'Acesso direto ao hardware blindado por capacidades estáticas (PortIO<BASE>, MmioRegion<VA>, CpuControl, InterruptTable).',
+        bullets: [
+          'Boot UEFI via Limine v8 higher-half (0xFFFFFFFF80000000) com 0 instruções XMM/SSE e GDT/TSS64/IDT completas.',
+          'LAPIC Timer calibrado em janela limpa de 50 ms (~100 Hz reais) + IOAPIC (IRQ1 teclado, IRQ12 mouse) + PIC 8259 mascarado.',
+          'Drivers de disco (AHCI SATA Porta 1+ e VirtIO-Blk PCI) e rede (Intel PRO/1000 8086:100E/100F/10D3 e VirtIO-Net Legacy).'
+        ]
+      }
+    ];
+
+    const layerStack = document.getElementById('layerStack');
+    const layerDetail = document.getElementById('layerDetail');
+    function renderLayer(id) {
+      const l = LAYERS.find(x => x.id === id) || LAYERS[0];
+      layerStack.querySelectorAll('.layer-btn').forEach(b => b.classList.toggle('active', b.dataset.id === l.id));
+      layerDetail.innerHTML = `
+        <span class="tag cyan" style="margin-bottom:0.65rem; display:inline-block;">${l.badge}</span>
+        <h4>${l.title}</h4>
+        <p style="color:var(--text); margin:0 0 0.6rem; font-size:0.92rem;">${l.summary}</p>
+        <div style="font-family:var(--font-mono); font-size:0.75rem; color:var(--amber); margin-bottom:0.6rem;">${l.sub}</div>
+        <ul>${l.bullets.map(b => `<li>${b}</li>`).join('')}</ul>
+      `;
+    }
+    LAYERS.forEach(l => {
+      const btn = document.createElement('button');
+      btn.className = `layer-btn ${l.cls}`;
+      btn.dataset.id = l.id;
+      btn.innerHTML = `<div class="l-top"><span>${l.title}</span><span class="nav-pill">${l.badge}</span></div><div class="l-sub">${l.sub}</div>`;
+      btn.onclick = () => renderLayer(l.id);
+      layerStack.appendChild(btn);
+    });
+    renderLayer('l4');
+
+    // === 2. BOOT TIMELINE ===
+    const BOOT_STAGES = [
+      ['01', 'Limine v8 + UART + GOP', 'Entrada @kernel_entry em 0xFFFFFFFF80001000, inicialização COM1 (0x3F8) e console bitmap 8x8 no framebuffer UEFI.'],
+      ['02', 'GDT + TSS64 + IDT64', 'Configura descritores Ring 0/Ring 3, pilhas IST1 e vetores #DE, #BP, #DF, #GP, #PF; dispara int3 (#BP) de validação.'],
+      ['03', 'PMM (Bitmap 4 KiB)', 'Lê o mapa de memória UEFI Limine, marca frames livres e valida alloc/free/reuso sem vazamentos.'],
+      ['04', 'VMM PML4 + NXE + W^X', 'Ativa IA32_EFER.NXE, clona/mapeia página de teste e confirma tradução física via HHDM.'],
+      ['05', 'Local APIC + IOAPIC + SMP', 'Mapeia LAPIC/IOAPIC MMIO, acorda Core 1 (AP #1) via Limine MP, calibra LAPIC Timer em janela de 50 ms e testa spinlock (2000).'],
+      ['06', 'Timer 100 Hz + PS/2 + Shell R0', 'Armado LAPIC Timer periódico (100 Hz), inicializa i8042 (teclado + mouse) e roda self-test do shell Ring 0.'],
+      ['07', 'Context Switch Cooperativo', 'Valida troca de contexto entre task_worker_a e task_worker_b com pilhas protegidas por página guarda.'],
+      ['08', 'Ring 3 SYSCALL + RAMFS USTAR', 'Configura MSRs STAR/LSTAR/SFMASK, testa syscall Ring 3 e monta o initrd.tar (10 arquivos ELF/texto).'],
+      ['09', 'ELF64 Loader + Preempção', 'Carrega hello.elf (exit=77, bloqueia leak kernel), testa preempção Ring 3 (proc_a/proc_b) com isolamento PML4.'],
+      ['10', 'SMP Ring 3 + IPI + Zero-Leak', 'Executa proc_a (Core 0) e proc_b (Core 1) em paralelo, dispara IPI TLB shootdown (0xFE) e comprova PMM leaked=0.'],
+      ['11', 'PCI Armazenamento (VirtIO/AHCI)', 'Sonda VirtIO-Blk PCI ou AHCI SATA (Porta 1+), monta RTSFS v3 persistido, migra v2->v3 ou auto-formata disco virgem.'],
+      ['12', 'PCI Rede (VirtIO-Net / e1000)', 'Autodetecta VirtIO-Net Legacy ou Intel PRO/1000 (8086:100E/100F/10D3), mapeia MMIO/DMA e lê o MAC real.'],
+      ['13', 'Sessão Ring 3 (rts-sh + rts-wm)', 'Ativa keymap PT-PT ISO 105, delega os 16 handles CSpace ao rts-sh.elf e inicia o Desktop Multi-Janela interativo.']
+    ];
+    document.getElementById('bootGrid').innerHTML = BOOT_STAGES.map(([n, t, d]) => `
+      <div class="boot-step">
+        <div class="b-num">ESTÁGIO ${n}</div>
+        <h5>${t}</h5>
+        <p>${d}</p>
+      </div>
+    `).join('');
+
+    // === 3. MODULOS & FUNCOES ===
+    const MODULES = [
+      { cat: 'abi', path: 'kernel/abi/constants.rts', desc: 'Fonte única de verdade para syscalls (1..42, 60), tipos CAP_*, direitos RIGHT_*, delegações GRANT_* e constantes de memória.', fns: ['SYS_*', 'CAP_*', 'RIGHT_*', 'GRANT_*', 'PTE_OS_FOREIGN'] },
+      { cat: 'arch', path: 'kernel/arch/apic_smp.rts', desc: 'Driver Local APIC + IOAPIC, calibração determinística do timer (50 ms), boot SMP do Core 1, spinlocks e IPI TLB shootdown.', fns: ['apic_smp_init_and_verify', 'lapic_timer_start_periodic', 'lapic_send_eoi', 'ioapic_route_irq', 'lapic_send_ipi_tlb_shootdown', 'kernel_spin_lock'] },
+      { cat: 'arch', path: 'kernel/arch/pic.rts', desc: 'Remapeamento e mascaramento total do PIC 8259 legado ao migrar para IOAPIC + tratamento de IRQs espúrias (7/15).', fns: ['pic_remap_and_mask', 'pic_mask_all', 'pic_read_isr_master', 'pic_read_isr_slave', 'pic_send_eoi_master'] },
+      { cat: 'arch', path: 'kernel/arch/pit.rts', desc: 'Programação do PIT 8254 Canal 0 a 100 Hz (referência de tempo para calibração do LAPIC Timer).', fns: ['pit_init_100hz'] },
+      { cat: 'arch', path: 'kernel/arch/ps2_kbd.rts', desc: 'Driver teclado PS/2 (Scan Code Set 1) com layouts US ANSI e PT-PT ISO 105 (AltGr, Ctrl, setas) e ring buffer SPSC de 1024 B.', fns: ['ps2_kbd_init', 'ps2_kbd_push_scancode', 'ps2_kbd_pop', 'ps2_kbd_push_ascii_str'] },
+      { cat: 'arch', path: 'kernel/arch/ps2_mouse.rts', desc: 'Driver mouse PS/2 auxiliar (IRQ12), inicialização i8042, drenagem unificada e decodificador de pacotes de 3 bytes.', fns: ['ps2_mouse_init', 'ps2_drain_i8042', 'ps2_mouse_apply_delta', 'ps2_mouse_push_byte'] },
+      { cat: 'boot', path: 'kernel/boot/kernel_main.rts', desc: 'Ponto de entrada @kernel_entry: orquestra os 13 estágios de boot, abriga os 10 @interrupt_handler e o @panic_handler.', fns: ['kernel_main', 'isr_page_fault', 'irq0_preempt_handler', 'irq_kbd_handler', 'irq_mouse_handler', 'syscall_dispatch', 'rts_panic_handler'] },
+      { cat: 'boot', path: 'kernel/boot/fb_console.rts', desc: 'Console de texto bitmap 8x8 (95 glifos ASCII) direto no framebuffer GOP com scroll e banner superior.', fns: ['fb_console_init', 'fb_console_draw_char', 'fb_console_putc', 'fb_console_write', 'fb_console_clear'] },
+      { cat: 'boot', path: 'kernel/boot/pmm.rts', desc: 'Physical Memory Manager por bitmap de 4 KiB com alocação unitária e blocos físicos contíguos para DMA.', fns: ['pmm_init', 'pmm_alloc_frame', 'pmm_free_frame', 'pmm_alloc_contiguous'] },
+      { cat: 'boot', path: 'kernel/boot/shell.rts', desc: 'Mini-shell de diagnóstico em Ring 0 usado no self-test PS/2 durante o boot.', fns: ['shell_init', 'shell_exec_line', 'shell_handle_char'] },
+      { cat: 'drivers', path: 'kernel/drivers/pci.rts', desc: 'Enumerador PCI Configuration Space (0xCF8/0xCFC) por Vendor/Device ID ou Classe/Subclasse/ProgIF + acesso a BARs.', fns: ['pci_read_u32', 'pci_write_u32', 'pci_find_device', 'pci_find_class', 'pci_bar_in_u32', 'pci_bar_out_u32'] },
+      { cat: 'drivers', path: 'kernel/drivers/ahci.rts', desc: 'Driver nativo SATA AHCI (01:06:01), mapeamento MMIO BAR5, seleção segura da Porta 1+, DMA EXT e FLUSH CACHE EXT.', fns: ['ahci_init', 'ahci_rw_sector', 'ahci_flush', 'ahci_issue_cmd'] },
+      { cat: 'drivers', path: 'kernel/drivers/virtio_blk.rts', desc: 'Driver legado VirtIO-Blk PCI (1AF4:1001) com virtqueue DMA e leitura/escrita síncrona de setores 512 B.', fns: ['virtio_blk_init', 'virtio_blk_rw', 'virtio_blk_clear_buf'] },
+      { cat: 'drivers', path: 'kernel/drivers/virtio_net.rts', desc: 'Driver legado VirtIO-Net PCI (1AF4:1000) com alocação contígua dinâmica até qsz=2048, leitura de MAC e TX/RX L2.', fns: ['virtio_net_init', 'virtio_net_send', 'virtio_net_poll_rx'] },
+      { cat: 'drivers', path: 'kernel/drivers/e1000.rts', desc: 'Driver nativo Intel PRO/1000 (8086:100E/100F/10D3), MMIO BAR0, MAC via EEPROM (EERD) + fallback RAL0/RAH0 e anéis 32 RX / 16 TX.', fns: ['e1000_init', 'e1000_read_eeprom', 'e1000_send', 'e1000_poll_rx'] },
+      { cat: 'mm', path: 'kernel/mm/vmm.rts', desc: 'Paginação 4 níveis (PML4/PDPT/PD/PT), NXE, W^X, mapeamento MMIO (PCD|PWT), clonagem e liberação zero-leak de processos.', fns: ['vmm_ensure_nxe', 'vmm_map_page', 'vmm_unmap_page', 'vmm_translate', 'vmm_clone_kernel_pml4', 'vmm_free_user_pml4'] },
+      { cat: 'mm', path: 'kernel/mm/shm.rts', desc: 'Pool de 8 regiões de Memória Compartilhada zero-copy (até 64 KiB cada) mapeadas com PTE_OS_FOREIGN.', fns: ['shm_init_pool', 'shm_alloc_region', 'shm_map_into_pml4'] },
+      { cat: 'fs', path: 'kernel/fs/ramfs.rts', desc: 'Parser POSIX USTAR somente-leitura para o módulo initrd.tar carregado pelo Limine.', fns: ['ramfs_init', 'ramfs_find_str', 'ramfs_list', 'ramfs_cat'] },
+      { cat: 'ipc', path: 'kernel/ipc/ipc.rts', desc: '16 canais IPC em anel FIFO (8 slots) com envio/recebimento bloqueante e transferência atômica de capacidades.', fns: ['ipc_init', 'ipc_alloc_channel', 'ipc_send', 'ipc_send_cap', 'ipc_pop_msg', 'ipc_pop_msg_cap'] },
+      { cat: 'sched', path: 'kernel/sched/proc.rts', desc: 'Tabela ProcSlot (8 processos Ring 3), estados RUNNABLE/BLOCKED/EXITED e escalonamento preemptivo round-robin.', fns: ['proc_sched_init', 'proc_alloc_slot', 'proc_wake_slot', 'proc_pick_next_runnable', 'proc_handle_timer_preempt'] },
+      { cat: 'sched', path: 'kernel/sched/sched.rts', desc: 'Escalonador cooperativo Ring 0 com pilhas protegidas por página guarda para self-test de context switch.', fns: ['sched_init', 'sched_alloc_stack', 'sched_register_task', 'sched_yield'] },
+      { cat: 'sec', path: 'kernel/sec/cspace.rts', desc: 'Tabela CSpace em runtime (8 processos x 24 slots): concessão, validação de direitos, atenuação e dump de auditoria.', fns: ['cspace_init_all', 'cspace_grant', 'cspace_check', 'cspace_has_cap', 'cspace_alloc_grant', 'cspace_dump_proc'] },
+      { cat: 'syscall', path: 'kernel/syscall/dispatch.rts', desc: 'Despachante central das 33 syscalls Ring 3: unifica AHCI/VirtIO-Blk e e1000/VirtIO-Net, SYS_MMAP, SYS_SPAWN, SYS_YIELD e SYS_EXIT.', fns: ['ring3_handle_syscall', 'dispatch_poll_input'] },
+      { cat: 'user_k', path: 'kernel/user/elf_loader.rts', desc: 'Carregador freestanding ELF64 (ET_EXEC) em PML4 isolado com W^X estrito, pilha 8 KiB e página guarda 0x007FE000.', fns: ['elf_load_into_pml4'] },
+      { cat: 'user_k', path: 'kernel/user/fb_delegate.rts', desc: 'Delegação exclusiva do framebuffer GOP (até 16 MiB) para rts-wm.elf e empacotamento atômico do mouse PS/2.', fns: ['fb_del_init', 'fb_del_map_to_user', 'fb_del_release_if_owner', 'fb_del_pack_mouse'] },
+      { cat: 'tests', path: 'kernel/tests/selftest.rts', desc: 'Suíte de autotestes no boot: PMM, VMM/NXE, Ring-3 SYSCALL, ELF64, preempção, SMP Ring-3 + IPI e PMM leaked=0.', fns: ['selftest_pmm_and_vmm', 'selftest_ring3_and_elf', 'selftest_preempt_and_smp_ring3'] },
+      { cat: 'ring3', path: 'user/rts_sh/rts_sh.rts', desc: 'Shell interativo Ring 3: parser tokenizado (Usage:/erros explícitos), editor de texto (edit), rede, disco e gestão de servidores.', fns: ['main', 'sh_run_editor', 'sh_resolve_dir', 'sh_print_netinfo', 'sh_print_fs_err'] },
+      { cat: 'ring3', path: 'user/fsd/fsd.rts', desc: 'Servidor RTSFS v3 em Ring 3: 64 entradas, diretórios, migração v2->v3, flush automático e códigos FS_ERR_*/CAP_EACCES.', fns: ['main', 'fsd_load_meta', 'fsd_save_meta', 'fsd_zero_shm_sector'] },
+      { cat: 'ring3', path: 'user/netd/netd.rts', desc: 'Servidor TCP/IP Ring 3: Ethernet, ARP, IPv4, ICMP 4x, UDP ACK+CRC32, DHCPv4 real, DNS (NXDOMAIN), TCP/HTTP e wget.', fns: ['main', 'netd_dhcp_acquire', 'netd_do_ping_rich', 'netd_do_dns_cmd', 'netd_do_httpget_cmd', 'netd_do_wget_cmd'] },
+      { cat: 'ring3', path: 'user/rts_wm/rts_wm.rts', desc: 'Compositor multi-janela Ring 3: Terminal 64x36, System Monitor, File Manager GUI ([Files]), Z-order, drag e taskbar.', fns: ['main', 'wm_compose_all', 'draw_files_interior', 'draw_sysmon_interior', 'term_putc_win', 'zorder_bring_to_top'] },
+      { cat: 'ring3', path: 'user/hello/hello.rts', desc: 'ELF64 de teste (valida bloqueio de leitura do higher-half e execução via RAMFS/RTSFS v3, exit=77).', fns: ['main'] },
+      { cat: 'ring3', path: 'user/proc_a/proc_a.rts', desc: 'Processo de teste de isolamento PML4 e execução SMP paralela no Core 0 (exit=11).', fns: ['main'] },
+      { cat: 'ring3', path: 'user/proc_b/proc_b.rts', desc: 'Processo de teste de isolamento PML4 e execução SMP paralela no Core 1 (exit=22).', fns: ['main'] },
+      { cat: 'ring3', path: 'user/ipc_worker/ipc_worker.rts', desc: 'Sonda CSpace: provoca 6 negações CAP_EACCES intencionais e envia 0xC0DE0042 no canal IPC autorizado (exit=55).', fns: ['main'] },
+      { cat: 'ring3', path: 'user/fault_test/fault_test.rts', desc: 'Provoca #PF proposital em 0x00990000 para validar isolamento Ring 3 (kernel mata o processo com exit=139).', fns: ['main'] },
+      { cat: 'ring3', path: 'user/netapp/netapp.rts', desc: 'ELF64 distribuído fora do initrd.tar: baixado via UDP confiável (netget), persistido no RTSFS e executado (exit=88).', fns: ['main'] }
+    ];
+
+    const MOD_CATS = [
+      ['all', 'Todos (36)'], ['arch', 'arch/'], ['boot', 'boot/'], ['drivers', 'drivers/'],
+      ['mm', 'mm/'], ['sec', 'sec/ & syscall/'], ['sched', 'sched/ & ipc/'], ['ring3', 'Ring 3 (user/)']
+    ];
+    let activeModCat = 'all';
+    const modFilters = document.getElementById('modFilters');
+    const modGrid = document.getElementById('modGrid');
+    const modSearch = document.getElementById('modSearch');
+
+    function renderModFilters() {
+      modFilters.innerHTML = MOD_CATS.map(([k, lbl]) =>
+        `<button class="pill-btn ${activeModCat===k?'active':''}" onclick="setModCat('${k}')">${lbl}</button>`
+      ).join('');
+    }
+    window.setModCat = (k) => { activeModCat = k; renderModFilters(); renderMods(); };
+    function renderMods() {
+      const q = modSearch.value.trim().toLowerCase();
+      const list = MODULES.filter(m => {
+        const catOk = activeModCat === 'all'
+          || (activeModCat === 'sec' && (m.cat === 'sec' || m.cat === 'syscall' || m.cat === 'abi'))
+          || (activeModCat === 'sched' && (m.cat === 'sched' || m.cat === 'ipc' || m.cat === 'fs' || m.cat === 'user_k' || m.cat === 'tests'))
+          || m.cat === activeModCat;
+        if (!catOk) return false;
+        if (!q) return true;
+        return m.path.toLowerCase().includes(q) || m.desc.toLowerCase().includes(q) || m.fns.some(f => f.toLowerCase().includes(q));
+      });
+      modGrid.innerHTML = list.map(m => `
+        <div class="mod-card">
+          <div class="mod-card-head">
+            <span class="mod-path">${m.path}</span>
+            <span class="tag ${m.cat==='ring3'?'sage':'cyan'}">${m.cat==='ring3'?'Ring 3':'Ring 0'}</span>
+          </div>
+          <div style="font-size:0.84rem; color:var(--muted);">${m.desc}</div>
+          <div class="mod-fns">${m.fns.map(f => `<span class="fn-chip">${f}</span>`).join('')}</div>
+        </div>
+      `).join('') || '<div class="card"><p>Nenhum módulo encontrado para o filtro atual.</p></div>';
+    }
+    modSearch.oninput = renderMods;
+    renderModFilters(); renderMods();
+
+    // === 5. SYSCALLS ===
+    const SYSCALLS = [
+      [1, 'SYS_WRITE', 'io', 'CAP_CONSOLE (W)', 'Escreve buffer de usuário (<= 4096 B) na UART COM1 e fb_console com spinlock SMP.'],
+      [2, 'SYS_GET_TICKS', 'proc', 'Nenhuma', 'Retorna contador monotônico de ticks (~100 Hz) e drena eventos pendentes do i8042.'],
+      [3, 'SYS_GET_PID', 'proc', 'Nenhuma', 'Retorna PID (slot 0..7) do processo chamador.'],
+      [4, 'SYS_READ_CHAR', 'io', 'CAP_CONSOLE (R)', 'Lê próximo caractere ASCII/controle do ring buffer PS/2 (bloqueia em PROC_BLOCKED_READ se a0=1).'],
+      [5, 'SYS_SPAWN', 'proc', 'CAP_PROC_SPAWN', 'Lança ELF64 do initrd.tar em PML4 isolado com delegação atenuada via máscara GRANT_*.'],
+      [6, 'SYS_WAIT', 'proc', 'CAP_PROC_SPAWN', 'Aguarda término de processo filho, libera PML4/CSpace e retorna exit_code.'],
+      [7, 'SYS_IPC_SEND', 'ipc', 'CAP_IPC_ENDPOINT (SEND)', 'Envia payload de 64 bits ao canal IPC acordando receptor bloqueado.'],
+      [8, 'SYS_IPC_RECV', 'ipc', 'CAP_IPC_ENDPOINT (RECV)', 'Recebe payload de 64 bits (bloqueia em PROC_BLOCKED_IPC se fila vazia).'],
+      [9, 'SYS_LIST_FILES', 'fs', 'CAP_RAMFS (R)', 'Lista arquivos do initrd.tar (USTAR) no console.'],
+      [10, 'SYS_CAT_FILE', 'fs', 'CAP_RAMFS (R)', 'Imprime arquivo do initrd.tar; retorna 1 (ok) ou 0 (não encontrado).'],
+      [14, 'SYS_CAP_INSPECT', 'proc', 'Nenhuma', 'Imprime todos os handles ativos na CSpace do chamador.'],
+      [20, 'SYS_SHM_MAP', 'mem', 'CAP_SHM (R)', 'Mapeia região SHM zero-copy em target_va com PTE_OS_FOREIGN (bit 9).'],
+      [21, 'SYS_BLK_READ_SHM', 'fs', 'CAP_BLK_DEVICE (R) + SHM (W)', 'Lê setor 512 B (VirtIO-Blk ou AHCI SATA) direto para offset na SHM.'],
+      [22, 'SYS_BLK_WRITE_SHM', 'fs', 'CAP_BLK_DEVICE (W) + SHM (R)', 'Grava setor 512 B da SHM para o disco (VirtIO-Blk ou AHCI SATA).'],
+      [23, 'SYS_SPAWN_SHM', 'proc', 'CAP_PROC_SPAWN + SHM (R)', 'Executa binário ELF64 carregado na SHM (usado por exec do disco e fsexec).'],
+      [24, 'SYS_NET_GET_MAC', 'net', 'CAP_NET_DEVICE (R)', 'Retorna endereço MAC de 48 bits da NIC ativa (VirtIO-Net ou Intel e1000).'],
+      [25, 'SYS_NET_TX_SHM', 'net', 'CAP_NET_DEVICE (W) + SHM (R)', 'Transmite frame Ethernet L2 (<= 1514 B) diretamente da SHM.'],
+      [26, 'SYS_NET_RX_SHM', 'net', 'CAP_NET_DEVICE (R) + SHM (W)', 'Recebe próximo frame Ethernet L2 em shm + 2048 (polling não-bloqueante).'],
+      [27, 'SYS_FB_MAP', 'gui', 'CAP_FRAMEBUFFER (W)', 'Mapeia framebuffer GOP (até 16 MiB) em Ring 3 e ativa wm_exclusive=1.'],
+      [28, 'SYS_SEED_RAMFS_TO_SHM', 'fs', 'CAP_RAMFS (R) + SHM (W)', 'Copia arquivo do initrd.tar para SHM0 (usado em cp /initrd/...).'],
+      [29, 'SYS_MMAP', 'mem', 'CAP_FACTORY (W)', 'Aloca 1..16 páginas W^X (auto-VA em 0x01000000+, cota 1 MiB, guarda contra colisão/overflow).'],
+      [30, 'SYS_IPC_CREATE', 'ipc', 'CAP_FACTORY (W)', 'Aloca dinamicamente novo canal IPC (7..15) e retorna novo handle CSpace.'],
+      [31, 'SYS_SHM_CREATE', 'mem', 'CAP_FACTORY (W)', 'Aloca dinamicamente nova região SHM (1..16 páginas) e retorna handle CSpace.'],
+      [32, 'SYS_IPC_SEND_CAP', 'ipc', 'CAP_IPC_ENDPOINT + src_cap', 'Transfere capacidade atenuada + payload48 por IPC (rejeita bits > 48).'],
+      [33, 'SYS_IPC_RECV_CAP', 'ipc', 'CAP_IPC_ENDPOINT (RECV)', 'Recebe capacidade transferida instalando-a na CSpace do receptor.'],
+      [34, 'SYS_MOUSE_GET', 'gui', 'CAP_FRAMEBUFFER (W)', 'Retorna estado atômico do mouse PS/2: (buttons<<48)|(y<<24)|x.'],
+      [35, 'SYS_GET_CPU', 'proc', 'Nenhuma', 'Retorna ID físico do núcleo SMP (0=BSP, 1=AP #1).'],
+      [36, 'SYS_IPC_TRY_RECV', 'ipc', 'CAP_IPC_ENDPOINT (RECV)', 'Recepção IPC não-bloqueante (usada no loop de 10 Hz do rts-wm.elf).'],
+      [37, 'SYS_YIELD', 'proc', 'Nenhuma', 'Cede CPU; executa sti; hlt; cli somente quando todos os processos estão ociosos.'],
+      [38, 'SYS_NET_STATUS', 'net', 'Nenhuma', 'Retorna 0 (offline), (1<<48)|mac (VirtIO-Net) ou (2<<48)|mac (Intel e1000).'],
+      [39, 'SYS_NET_INFO', 'net', 'Nenhuma', 'Telemetria unificada da NIC (kind, dev_id/BAR0, qsz RX/TX, pkts, bytes, MAC, MMIO).'],
+      [40, 'SYS_BLK_FLUSH', 'fs', 'CAP_BLK_DEVICE (W)', 'Executa FLUSH CACHE EXT (AHCI) ou sync no disco persistente.'],
+      [41, 'SYS_BLK_INFO', 'fs', 'Nenhuma', 'Telemetria do disco (0=none, 1=VirtIO-Blk, 2|(port<<8)=AHCI; setores, reads, writes, flushes).'],
+      [42, 'SYS_KBD_SET_LAYOUT', 'io', 'Nenhuma', 'Alterna ou consulta layout PS/2 (0=US ANSI, 1=PT-PT ISO 105, 2=consultar).'],
+      [60, 'SYS_EXIT', 'proc', 'Nenhuma', 'Encerra processo, libera wm_exclusive, troca CR3 para o kernel e acorda pai em SYS_WAIT.']
+    ];
+
+    const SYS_CATS = [['all','Todas (35)'], ['proc','Processos/SMP'], ['ipc','IPC'], ['mem','Memória/SHM'], ['fs','Disco/FS'], ['net','Rede'], ['gui','GUI/Input'], ['io','Console/KBD']];
+    let activeSysCat = 'all';
+    const sysFilters = document.getElementById('sysFilters');
+    const sysBody = document.getElementById('sysBody');
+    const sysSearch = document.getElementById('sysSearch');
+
+    function renderSysFilters() {
+      sysFilters.innerHTML = SYS_CATS.map(([k, lbl]) =>
+        `<button class="pill-btn ${activeSysCat===k?'active':''}" onclick="setSysCat('${k}')">${lbl}</button>`
+      ).join('');
+    }
+    window.setSysCat = (k) => { activeSysCat = k; renderSysFilters(); renderSyscalls(); };
+    function renderSyscalls() {
+      const q = sysSearch.value.trim().toLowerCase();
+      const rows = SYSCALLS.filter(([nr, name, cat, cap, desc]) => {
+        if (activeSysCat !== 'all' && cat !== activeSysCat) return false;
+        if (!q) return true;
+        return String(nr).includes(q) || name.toLowerCase().includes(q) || cap.toLowerCase().includes(q) || desc.toLowerCase().includes(q);
+      });
+      sysBody.innerHTML = rows.map(([nr, name, cat, cap, desc]) => `
+        <tr>
+          <td><code>${nr}</code></td>
+          <td><strong><code>${name}</code></strong></td>
+          <td><span class="tag">${cat}</span></td>
+          <td><code>${cap}</code></td>
+          <td style="color:var(--muted);">${desc}</td>
+        </tr>
+      `).join('');
+    }
+    sysSearch.oninput = renderSyscalls;
+    renderSysFilters(); renderSyscalls();
+
+    // === 7. ANOTACOES ===
+    const ANNOTS = [
+      {
+        id: 'sealed_sig', name: '@sealed_sig', badge: '316 usos no kernel/user',
+        desc: 'Sela a assinatura da função na ABI do compilador RustTS. Obriga que todas as capacidades (cap) usadas sejam declaradas explicitamente nos parâmetros — eliminando autoridade ambiente — e congela o contrato de chamada.',
+        code: `@sealed_sig\npub fn ahci_flush(\n    ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>,\n    mmu: cap PageTableRoot,\n    cpu: cap CpuControl,\n    hhdm: u64,\n    st: cap MutColumn<AhciState>\n) -> bool { ... }`
+      },
+      {
+        id: 'component', name: '@component', badge: '40 structs ECS/SoA',
+        desc: 'Declara uma estrutura de dados ECS/SoA (Structure of Arrays) alocável em colunas tipadas (MutColumn<T>) dentro da StaticArena sem heap dinâmico (malloc/free), com alinhamento de 64 bytes por campo.',
+        code: `@component\npub struct E1000State {\n    pub ready: bool,\n    pub dev_id: u32,\n    pub mmio_phys: u64,\n    pub rx_tail: u32,\n    pub tx_tail: u32,\n    pub mac0: u8, /* ... */\n}`
+      },
+      {
+        id: 'kernel_entry', name: '@kernel_entry + @link_section', badge: 'Boot UEFI Limine v8',
+        desc: '@kernel_entry conecta kernel_main ao stub _start freestanding com handoff Limine v8; @link_section(".text.boot") posiciona o código no início do segmento executável (r-x) em 0xFFFFFFFF80001000.',
+        code: `@kernel_entry\n@link_section(".text.boot")\n@sealed_sig\npub fn kernel_main(boot: BootInfo, kernel_arena: cap StaticArena, cpu: cap CpuControl, ...) { ... }`
+      },
+      {
+        id: 'interrupt_handler', name: '@interrupt_handler', badge: '10 ISRs x86_64',
+        desc: 'Instrui o backend LLVM bare-metal a gerar trampolim e prólogo/epílogo de interrupção x86_64: salva registradores, chama o handler RustTS com capacidades explícitas e retorna com iretq sem corromper o contexto interrompido.',
+        code: `@interrupt_handler\n@sealed_sig\npub fn isr_page_fault(\n    cpu: cap CpuControl,\n    mmu: cap PageTableRoot,\n    com1: cap PortIO<0x3F8>,\n    exc: cap MutColumn<ExceptionState>\n) { ... }`
+      },
+      {
+        id: 'repr_c', name: '@repr_c', badge: 'ABI C / Limine',
+        desc: 'Força layout binário de campos idêntico à ABI C (sem reordenação), usado nas estruturas trocadas diretamente com o bootloader UEFI Limine (BootInfo, MemMapEntry).',
+        code: `@repr_c\npub struct BootInfo {\n    pub fb_addr: u64,\n    pub fb_width: u64,\n    pub fb_height: u64,\n    pub hhdm_offset: u64,\n}`
+      },
+      {
+        id: 'panic_handler', name: '@panic_handler', badge: 'Runtime Freestanding',
+        desc: 'Registra o tratador global de pânico do microkernel bare-metal: imprime o código de erro na serial COM1, sinaliza debug_exit (0x11) e paralisa a CPU com cli; hlt.',
+        code: `@panic_handler\n@sealed_sig\npub fn rts_panic_handler(code: u32, cpu: cap CpuControl, com1: cap PortIO<0x3F8>, debug_exit: cap PortIO<0xF4>) { ... }`
+      }
+    ];
+    let activeAnnot = 'sealed_sig';
+    const annotTabs = document.getElementById('annotTabs');
+    const annotBox = document.getElementById('annotBox');
+    function renderAnnots() {
+      annotTabs.innerHTML = ANNOTS.map(a =>
+        `<button class="pill-btn ${activeAnnot===a.id?'active':''}" onclick="setAnnot('${a.id}')">${a.name}</button>`
+      ).join('');
+      const cur = ANNOTS.find(a => a.id === activeAnnot) || ANNOTS[0];
+      annotBox.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.6rem;">
+          <h4 style="margin:0; font-family:var(--font-mono); color:var(--amber); font-size:1.05rem;">${cur.name}</h4>
+          <span class="tag cyan">${cur.badge}</span>
+        </div>
+        <p style="color:var(--muted); margin:0 0 0.9rem; font-size:0.92rem;">${cur.desc}</p>
+        <pre><code>${cur.code.replace(/</g,'&lt;').replace(/>/g,'&gt;')}</code></pre>
+      `;
+    }
+    window.setAnnot = (id) => { activeAnnot = id; renderAnnots(); };
+    renderAnnots();
+
+    // === 8. SIMULADOR INTERATIVO DO TERMINAL rts-sh ===
+    const termOut = document.getElementById('termOut');
+    const termIn = document.getElementById('termIn');
+    const termPresets = document.getElementById('termPresets');
+
+    const simState = {
+      cwd: '/',
+      dhcp: false,
+      dirs: new Set(['/']),
+      files: { '/teste.txt': 'RTSFS v3 persistido no AHCI Port 1!' }
+    };
+
+    function appendTerm(text) {
+      termOut.textContent += text;
+      termOut.scrollTop = termOut.scrollHeight;
+    }
+    function normPath(p) {
+      if (!p) return simState.cwd;
+      let full = p.startsWith('/') ? p : (simState.cwd === '/' ? '/' + p : simState.cwd + '/' + p);
+      const parts = [];
+      for (const seg of full.split('/')) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') parts.pop(); else parts.push(seg);
+      }
+      return '/' + parts.join('/');
+    }
+    function parentOf(p) {
+      const idx = p.lastIndexOf('/');
+      return idx <= 0 ? '/' : p.slice(0, idx);
+    }
+
+    function runSimCmd(raw) {
+      const line = raw.trim();
+      appendTerm(`rts-sh> ${raw}\n`);
+      if (!line) return;
+      const sp = line.indexOf(' ');
+      const cmd = sp < 0 ? line : line.slice(0, sp);
+      const args = sp < 0 ? '' : line.slice(sp + 1).trim();
+
+      if (cmd === 'help') {
+        appendTerm(
+          `Disk: diskinfo, pwd, cd [dir], mkdir <d>, rmdir <d>, ls [dir]\n` +
+          `      cat <f>, write <f> <txt>, rm <f>, cp <s> <d>, edit <f>, exec <f>, sync\n` +
+          `Net : dhcp, netping [ip], netinfo, dns <host>, httpget <host> [path], wget <host> <path> <file>\n` +
+          `Term: clear, cls, keymap [pt|us]\n` +
+          `OS  : help, caps, mmaptest, capxfer, faulttest, ipc, exit\n`
+        );
+      } else if (cmd === 'clear' || cmd === 'cls') {
+        termOut.textContent = '';
+      } else if (cmd === 'diskinfo') {
+        const cnt = (simState.dirs.size - 1) + Object.keys(simState.files).length;
+        appendTerm(
+          `Driver   : AHCI SATA (Port 1)\n` +
+          `Capacity : 16 MiB (16384 KiB, 32768 sectors)\n` +
+          `RTSFS v3 : VALID (entries=${cnt}/64, free=16352 KiB)\n` +
+          `I/O Ops  : read=18 write=12 flush=4\n`
+        );
+      } else if (cmd === 'pwd') {
+        appendTerm(`${simState.cwd}\n`);
+      } else if (cmd === 'mkdir') {
+        if (!args) return appendTerm('Usage: mkdir <dir>\n');
+        const p = normPath(args);
+        if (!simState.dirs.has(parentOf(p))) return appendTerm('Error: parent directory not found\n');
+        if (simState.dirs.has(p) || simState.files[p] !== undefined) return appendTerm('Error: already exists\n');
+        simState.dirs.add(p);
+        appendTerm(`Created dir ${p.split('/').pop()} (synced)\n`);
+      } else if (cmd === 'cd') {
+        const p = args ? normPath(args) : '/';
+        if (simState.files[p] !== undefined) return appendTerm('Error: not a directory\n');
+        if (!simState.dirs.has(p)) return appendTerm('Error: directory not found\n');
+        simState.cwd = p;
+        appendTerm(`${simState.cwd}\n`);
+      } else if (cmd === 'ls') {
+        const p = args ? normPath(args) : simState.cwd;
+        if (!simState.dirs.has(p)) return appendTerm('Error: directory not found\n');
+        let rows = [];
+        for (const d of simState.dirs) if (d !== '/' && parentOf(d) === p) rows.push(`  <DIR>  ${d.split('/').pop()}`);
+        for (const [f, body] of Object.entries(simState.files)) if (parentOf(f) === p) rows.push(`         ${f.split('/').pop()}  (${body.length} bytes)`);
+        appendTerm((rows.length ? rows.join('\n') : '  (empty)') + '\n');
+      } else if (cmd === 'write') {
+        const sp2 = args.indexOf(' ');
+        if (sp2 < 0) return appendTerm('Usage: write <path> <text...>\n');
+        const p = normPath(args.slice(0, sp2));
+        const txt = args.slice(sp2 + 1).trim();
+        if (!simState.dirs.has(parentOf(p))) return appendTerm('Error: parent directory not found\n');
+        simState.files[p] = txt;
+        appendTerm(`Wrote ${p.split('/').pop()} (${txt.length} bytes, synced)\n`);
+      } else if (cmd === 'cat') {
+        if (!args) return appendTerm('Usage: cat <file>\n');
+        const p = normPath(args);
+        if (simState.files[p] === undefined) return appendTerm('Error: file not found\n');
+        appendTerm(`${simState.files[p]}\n`);
+      } else if (cmd === 'cp') {
+        const parts = args.split(/\s+/).filter(Boolean);
+        if (parts.length < 2) return appendTerm('Usage: cp <src> <dst>\n');
+        const [src, dst] = parts;
+        const dp = normPath(dst);
+        if (!simState.dirs.has(parentOf(dp))) return appendTerm('Error: cp destination directory not found\n');
+        if (src === '/initrd/hello.elf') {
+          simState.files[dp] = '<ELF64 hello.elf binary · 8952 bytes>';
+          appendTerm(`Copied ${src} -> ${dst} (8952B, synced)\n`);
+        } else {
+          const spth = normPath(src);
+          if (simState.files[spth] === undefined) return appendTerm('Error: cp source not found\n');
+          simState.files[dp] = simState.files[spth];
+          appendTerm(`Copied ${src} -> ${dst} (${simState.files[dp].length}B, synced)\n`);
+        }
+      } else if (cmd === 'exec') {
+        if (!args) return appendTerm('Usage: exec <elf_path>\n');
+        const p = normPath(args);
+        if (simState.files[p] && p.endsWith('.elf')) {
+          appendTerm(`[user/hello.elf] Hello from real .rts ELF64 in Ring 3! ticks=919\n[rts-sh] exec ${args} (disk) exit=77\n`);
+        } else {
+          appendTerm('Error: exec ELF not found\n');
+        }
+      } else if (cmd === 'edit') {
+        if (!args) return appendTerm('Usage: edit <file>\n');
+        const p = normPath(args);
+        if (simState.dirs.has(p)) return appendTerm('Error: cannot edit a directory\n');
+        if (!simState.dirs.has(parentOf(p))) return appendTerm('Error: parent directory not found\n');
+        if (simState.files[p] === undefined) simState.files[p] = 'Editado no editor interativo (Ctrl+S -> [SAVED])';
+        appendTerm(`=== EDIT: ${p.split('/').pop()} (${simState.files[p].length}B) [SAVED] ===\n${simState.files[p]}|\n--- [Ctrl+S: Save]  [Ctrl+Q / ESC: Exit] ---\nClosed editor (${p.split('/').pop()})\n`);
+      } else if (cmd === 'dhcp') {
+        simState.dhcp = true;
+        appendTerm(`DHCP     : BOUND (DISCOVER/OFFER/REQUEST/ACK OK)\nIPv4     : 10.0.2.15\nNetmask  : 255.255.255.0\nGateway  : 10.0.2.2\nDNS      : 192.168.1.1\n`);
+      } else if (cmd === 'netinfo') {
+        appendTerm(
+          `Status   : ONLINE\nDriver   : Intel e1000 (dev=0x100E, qsz=32/16)\nMAC      : 08:00:27:38:BB:00\n` +
+          `IPv4     : 10.0.2.15 / 255.255.255.0 (${simState.dhcp ? 'DHCP' : 'Static Fallback'})\n` +
+          `Gateway  : 10.0.2.2\nDNS      : ${simState.dhcp ? '192.168.1.1' : '1.1.1.1'}:53 (UDP)\n`
+        );
+      } else if (cmd === 'netping') {
+        appendTerm(
+          `Status   : ONLINE (Internet OK)\nAdapter  : Intel e1000 (dev=0x100E, qsz=32)\n` +
+          `Gateway  : 10.0.2.2 (MAC 52:54:00:12:35:00 via ARP)\n` +
+          `Pinging 10.0.2.2 with 32 bytes of data:\nReply from 10.0.2.2: bytes=32 seq=1..4 time=10ms TTL=64\nPackets: Sent = 4, Received = 4, Lost = 0 (0% loss)\n`
+        );
+      } else if (cmd === 'wget') {
+        const parts = args.split(/\s+/).filter(Boolean);
+        if (parts.length < 3) return appendTerm('Usage: wget <host> <path> <local_file>\n');
+        const dp = normPath(parts[2]);
+        if (!simState.dirs.has(parentOf(dp))) return appendTerm('Error: wget target directory not found\n');
+        simState.files[dp] = '<!doctype html><html><head><title>Example Domain</title></head><body><h1>Example Domain</h1></body></html>';
+        appendTerm(`wget 172.66.147.243:80 -> HTTP/1.1 200 OK (577B body)\nSaved ${parts[2]} (577 bytes, synced)\n`);
+      } else if (cmd === 'caps') {
+        appendTerm('CSpace   : handles 0..15 active (CON,RAMFS,SPAWN,IPC,BLK,NET,SHM,FB,FACTORY)\n');
+      } else if (cmd === 'faulttest') {
+        appendTerm('[EXC #PF Ring3] killed pid=4 cr2_lo=0x00990000 err=6 -> exit=139 (kernel alive)\n[rts-sh] fault_test isolated (exit=139, shell alive!)\n');
+      } else {
+        appendTerm(`[rts-sh] unknown cmd: ${cmd} (type 'help')\n`);
+      }
+    }
+
+    const PRESETS = [
+      'help', 'diskinfo', 'mkdir /docs', 'mkdir /bin', 'cp /initrd/hello.elf /bin/hello.elf',
+      'exec /bin/hello.elf', 'dhcp', 'netinfo', 'netping', 'wget example.com / /docs/index.html',
+      'cat /docs/index.html', 'edit /docs/notas.txt', 'ls /docs', 'faulttest', 'clear'
+    ];
+    termPresets.innerHTML = PRESETS.map(p =>
+      `<button class="pill-btn" onclick="runSimCmd('${p}')">${p}</button>`
+    ).join('');
+    termIn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        const v = termIn.value;
+        termIn.value = '';
+        runSimCmd(v);
+      }
+    });
+    appendTerm('rts-os v1.5.0-rts Interactive Terminal Simulator (AHCI Port 1 + Intel e1000)\nDigite "help" ou clique nos atalhos abaixo para simular uma sessão real.\n\n');
+  </script>
+</body>
+</html>
