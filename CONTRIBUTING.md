@@ -2,9 +2,9 @@
   <img src="./rustts_language_logo.png" alt="RustTS Logo" width="220">
 </p>
 
-# Guia de Contribuição — RustTS (`rtsc v2.3.1-rts`)
+# Guia de Contribuição — RustTS (`rtsc v2.4.0-rts`)
 
-Obrigado pelo interesse em contribuir com o **RustTS (`rtsc`)**! Este repositório reúne o compilador de sistemas determinístico em Rust e seus backends para **C99 SIMD/SoA**, **MLIR SSA**, **LLVM IR Direto**, **GPU Compute (SPIR-V 1.5 / WGSL)**, **Sandbox WASI (Fuel Metering)**, **Unreal Engine 5**, **Unity** e **TypeScript SDK**.
+Obrigado pelo interesse em contribuir com o **RustTS (`rtsc`)**! Este repositório reúne o compilador de sistemas determinístico em Rust e seus backends para **C99 SIMD/SoA**, **MLIR SSA**, **LLVM IR Direto**, **Bare-Metal OS-Dev (`x86_64` / `aarch64`, Ring 0 / Ring 3)**, **GPU Compute (SPIR-V 1.5 / WGSL)**, **Sandbox WASI (Fuel Metering)**, **Unreal Engine 5**, **Unity**, **Godot 4** e **TypeScript SDK**, além do microkernel de referência [`rts-core/`](./rts-core/docs/KERNEL_DOCUMENTATION.md).
 
 ---
 
@@ -29,10 +29,11 @@ Antes de propor alterações na linguagem ou no compilador, tenha em mente os pi
 | [`src/parser.rs`](./src/parser.rs) | Parser recursivo para `.rts` |
 | [`src/gbnf_exporter.rs`](./src/gbnf_exporter.rs) | Exportação da gramática formal `.gbnf` (`rtsc --export-gbnf`) |
 | [`src/sema.rs`](./src/sema.rs) | *TypeChecker* (`RTS-E0301`), `match` exaustivo (`RTS-E0302`), capacidades e imutabilidade local `let`/`let mut` (`RTS-E0402`–`E0405`), arenas (`RTS-E0501`), kernels GPU (`RTS-E0601`–`E0603`), sandbox WASI (`RTS-E0701`) e regras Tier 1/Tier 0 (`RTS-E0900`) |
+| [`src/monomorphize.rs`](./src/monomorphize.rs) | Monomorfização *zero-cost* de funções e structs genéricas (`type_params`) em tempo de compilação |
 | [`src/diagnostics.rs`](./src/diagnostics.rs) | Formatação de relatórios para terminal humano e `--json-diagnostics` |
 | [`src/codegen_native.rs`](./src/codegen_native.rs) | Backend C99 (`SoA 64B`, *Strip-Mining L1d*, unrolling vetorial, `TryOp ?`, `switch`, acoplamento `ReadFrameArena`) |
 | [`src/codegen_mlir.rs`](./src/codegen_mlir.rs) | Backend intermediário MLIR SSA (`--target=mlir`: dialetos `func`, `scf`, `memref`, `arith`, `vector`, metadados `rts.cap` e `llvm.noalias`) |
-| [`src/codegen_llvm.rs`](./src/codegen_llvm.rs) | Backend direto LLVM IR (`.ll`, `--target=llvm-ir --bin` e `rtsc run --llvm`: GEP SoA, `noalias`, `fast` math, `!llvm.loop.vectorize.enable`) |
+| [`src/codegen_llvm.rs`](./src/codegen_llvm.rs) | Backend direto LLVM IR (`.ll`, `--target=llvm-ir --bin`, `rtsc run --llvm` e targets freestanding `baremetal-x86_64`, `userspace-x86_64`, `baremetal-aarch64` com `W^X strict`, `0 XMM` e fix `zext` SoA) |
 | [`src/codegen_gpu.rs`](./src/codegen_gpu.rs) | Backend GPU Compute (`@gpu_kernel` / `@shader_shared`) para WebGPU (`--target=wgsl`) e Vulkan/DX12 SPIR-V 1.5 (`.spvasm` e binário `.spv`) |
 | [`src/codegen_wasi.rs`](./src/codegen_wasi.rs) | Backend Sandbox WASI determinístico (`.wat` e binário WebAssembly 1.0 `.wasm` com lowering real da AST) e *Fuel Metering* (`--fuel-limit`) |
 | [`src/codegen_unreal.rs`](./src/codegen_unreal.rs) | Emissor C++ UHT (`.h` / `.cpp`) para Unreal Engine 5 |

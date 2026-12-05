@@ -1,0 +1,131 @@
+module rts_core.arch.pic;
+
+// =============================================================================
+// rts-core v0.3.0 — Driver do Controlador Dual PIC Intel 8259A (0x20 / 0xA0)
+//
+// Papel no microkernel:
+//   Remapeia as IRQs legadas 0..15 para os vetores IDT 0x20..0x2F (evitando
+//   colisão com as exceções da CPU 0x00..0x1F) e mascara todas as linhas antes
+//   de habilitar interrupções (ou ao migrar para o modo APIC/IOAPIC). Também
+//   fornece leitura do registrador ISR (para detectar IRQs espúrias) e envio
+//   de EOI (End of Interrupt) ao PIC Master e Slave.
+// =============================================================================
+
+const PIC_ICW1_INIT: u8 = 0x11;
+const PIC_ICW4_8086: u8 = 0x01;
+const PIC_EOI: u8 = 0x20;
+const PIC_READ_ISR: u8 = 0x0B;
+const PIC1_OFFSET: u8 = 0x20;
+const PIC2_OFFSET: u8 = 0x28;
+
+// Introduz um pequeno atraso de barramento ISA escrevendo 0x00 na porta 0x80
+// (POST diagnostic port), garantindo tempo de assentamento entre comandos ICW.
+// Parâmetro: `io_delay` (capacidade de porta 0x80).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn pic_io_wait(io_delay: cap PortIO<0x80>) {
+    io_delay.out_u8(0, 0x00);
+}
+
+// Executa a sequência completa de inicialização ICW1..ICW4 nos PICs Master e
+// Slave, remapeando IRQs 0..7 para 0x20..0x27 e IRQs 8..15 para 0x28..0x2F,
+// e mascara todas as linhas (OCW1 = 0xFF) antes do `STI`.
+// Parâmetros: `pic1` (0x20), `pic2` (0xA0) e `io_delay` (0x80).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pic_remap_and_mask(
+    pic1: cap PortIO<0x20>,
+    pic2: cap PortIO<0xA0>,
+    io_delay: cap PortIO<0x80>
+) {
+    // ICW1: begin initialization sequence in cascade mode
+    pic1.out_u8(0, PIC_ICW1_INIT);
+    pic_io_wait(io_delay);
+    pic2.out_u8(0, PIC_ICW1_INIT);
+    pic_io_wait(io_delay);
+
+    // ICW2: vector offsets (0x20 master, 0x28 slave)
+    pic1.out_u8(1, PIC1_OFFSET);
+    pic_io_wait(io_delay);
+    pic2.out_u8(1, PIC2_OFFSET);
+    pic_io_wait(io_delay);
+
+    // ICW3: master has slave on IRQ2 (0x04), slave cascade identity is 2 (0x02)
+    pic1.out_u8(1, 0x04);
+    pic_io_wait(io_delay);
+    pic2.out_u8(1, 0x02);
+    pic_io_wait(io_delay);
+
+    // ICW4: 8086/88 mode
+    pic1.out_u8(1, PIC_ICW4_8086);
+    pic_io_wait(io_delay);
+    pic2.out_u8(1, PIC_ICW4_8086);
+    pic_io_wait(io_delay);
+
+    // OCW1: mask ALL hardware IRQs before enabling specific lines
+    pic1.out_u8(1, 0xFF);
+    pic2.out_u8(1, 0xFF);
+}
+
+// Mascara todas as 16 linhas de interrupção dos PICs Master e Slave (0xFF),
+// desativando o 8259A legado ao operar exclusivamente com Local APIC + IOAPIC.
+// Parâmetros: `pic1` (porta 0x20) e `pic2` (porta 0xA0).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pic_mask_all(pic1: cap PortIO<0x20>, pic2: cap PortIO<0xA0>) {
+    pic1.out_u8(1, 0xFF);
+    pic2.out_u8(1, 0xFF);
+}
+
+// Lê o In-Service Register (ISR) do PIC Master (OCW3 = 0x0B) para distinguir
+// uma IRQ real de uma IRQ7 espúria. Retorna a máscara de bits em serviço.
+// Parâmetro: `pic1` (porta 0x20).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pic_read_isr_master(pic1: cap PortIO<0x20>) -> u8 {
+    pic1.out_u8(0, PIC_READ_ISR);
+    return pic1.in_u8(0);
+}
+
+// Lê o In-Service Register (ISR) do PIC Slave (OCW3 = 0x0B) para detectar
+// IRQ15 espúria. Retorna a máscara de bits em serviço no Slave.
+// Parâmetro: `pic2` (porta 0xA0).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pic_read_isr_slave(pic2: cap PortIO<0xA0>) -> u8 {
+    pic2.out_u8(0, PIC_READ_ISR);
+    return pic2.in_u8(0);
+}
+
+// Envia sinal EOI (End of Interrupt, 0x20) ao PIC Master ao concluir o
+// tratamento de uma IRQ 0..7.
+// Parâmetro: `pic1` (porta 0x20).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pic_send_eoi_master(pic1: cap PortIO<0x20>) {
+    pic1.out_u8(0, PIC_EOI);
+}
+
+// Envia sinal EOI (0x20) ao PIC Slave e, em seguida, ao PIC Master (cascata
+// via IRQ2) ao concluir o tratamento de uma IRQ 8..15.
+// Parâmetros: `pic1` (porta 0x20) e `pic2` (porta 0xA0).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pic_send_eoi_slave(pic1: cap PortIO<0x20>, pic2: cap PortIO<0xA0>) {
+    pic2.out_u8(0, PIC_EOI);
+    pic1.out_u8(0, PIC_EOI);
+}

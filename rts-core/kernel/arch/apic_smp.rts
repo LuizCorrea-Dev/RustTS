@@ -1,0 +1,408 @@
+module rts_core.arch.apic_smp;
+
+import pmm;
+import mm.vmm;
+
+// =============================================================================
+// rts-core v1.4.0 — Local APIC, IOAPIC, Multi-Core SMP (-smp 2) e Spinlock
+//
+// Papel no microkernel:
+//   Gerencia o controlador de interrupções avançado (Local APIC + IOAPIC) e o
+//   multiprocessamento simétrico (SMP) em x86_64 100% em RustTS puro:
+//   1. Lê o MSR IA32_APIC_BASE (0x1B), mapeia os registradores MMIO do LAPIC e
+//      do IOAPIC, habilita o SVR (0x1FF) e calibra o LAPIC Timer (~100 Hz) via
+//      PIT Channel 2.
+//   2. Roteia IRQs de hardware (timer, teclado, mouse) no IOAPIC para o BSP.
+//   3. Inicializa o processador secundário AP #1 (Core 1) via resposta MP do
+//      Limine v8 e valida exclusão mútua por spinlock (`lock cmpxchg`) e IPIs
+//      de wakeup / TLB shootdown entre núcleos.
+// =============================================================================
+
+const IA32_APIC_BASE_MSR: u32 = 0x1B;
+const LAPIC_MMIO_VA: u64 = 0xFFFFFFFF90010000;
+const IOAPIC_PHYS: u64 = 0xFEC00000;
+const IOAPIC_MMIO_VA: u64 = 0xFFFFFFFF90020000;
+
+// @component: declara uma estrutura de dados ECS/SoA (Structure of Arrays)
+// alocável em colunas tipadas (`MutColumn<T>`) na `StaticArena` do kernel, com
+// layout alinhado em memória. Armazena telemetria e estado do subsistema SMP/APIC.
+@component
+pub struct SmpState {
+    pub lapic_phys: u64,
+    pub bsp_lapic_id: u32,
+    pub lapic_ver: u32,
+    pub lapic_timer_delta: u32,
+    pub lapic_cal_total: u32,
+    pub lapic_cal_window_ms: u32,
+    pub cpu_count: u32,
+    pub ap_lapic_id: u32,
+    pub ap_online: bool,
+    pub spinlock_total: u64,
+    pub core0_exit: u64,
+    pub core1_exit: u64,
+    pub ipi_shootdowns: u64,
+}
+
+// Envia sinal de EOI (End of Interrupt) ao Local APIC (offset MMIO 0xB0),
+// liberando o controlador para entregar a próxima interrupção pendente.
+// Parâmetro: `lapic` (capacidade MMIO do Local APIC).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn lapic_send_eoi(lapic: cap MmioRegion<0xFFFFFFFF90010000>) {
+    lapic.write_u32_volatile(0xB0, 0);
+}
+
+// Inicia o Local APIC Timer em modo periódico (~100 Hz calibrado via PIT Ch2)
+// disparando o vetor IDT 0x20. Segue a ordem estrita de registradores:
+// SVR (0xF0=0x1FF) -> TPR (0x80=0) -> DCR (0x3E0=0x3) -> LVT (0x320=0x20020) -> ICR (0x380=cnt).
+// Parâmetros: `lapic` (MMIO do LAPIC) e `initial_count` (contagem calibrada por tick).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn lapic_timer_start_periodic(lapic: cap MmioRegion<0xFFFFFFFF90010000>, initial_count: u32) {
+    let cnt: u32 = if initial_count < 50000 { 50000 } else { initial_count };
+    lapic.write_u32_volatile(0xF0, 0x1FF);      // 1. SVR software enable + spurious 0xFF
+    lapic.write_u32_volatile(0x80, 0);          // 2. Clear TPR (accept all IRQ vectors >= 0x10)
+    lapic.write_u32_volatile(0x3E0, 0x3);       // 3. DCR: Divide by 16 (same as calibration)
+    lapic.write_u32_volatile(0x320, 0x20020);   // 4. LVT Timer: Bit 17 (Periodic) | Vector 0x20 | Unmasked
+    lapic.write_u32_volatile(0x380, cnt);       // 5. ICR > 0 LAST: arms periodic timer in APIC backend
+}
+
+// Mascara o LVT Timer e zera o contador inicial (ICR) para interromper o Local APIC Timer.
+// Parâmetro: `lapic` (capacidade MMIO do Local APIC).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn lapic_timer_stop(lapic: cap MmioRegion<0xFFFFFFFF90010000>) {
+    lapic.write_u32_volatile(0x320, 0x10000);   // Masked
+    lapic.write_u32_volatile(0x380, 0);
+}
+
+// Escreve um valor de 32 bits em um registrador interno do IOAPIC usando o par
+// indireto IOREGSEL (offset 0x00) e IOWIN (offset 0x10).
+// Parâmetros: `ioapic` (MMIO do IOAPIC), `reg` (índice do registrador) e `val` (valor).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn ioapic_write(ioapic: cap MmioRegion<0xFFFFFFFF90020000>, reg: u32, val: u32) {
+    ioapic.write_u32_volatile(0x00, reg);
+    ioapic.write_u32_volatile(0x10, val);
+}
+
+// Configura uma entrada IOREDTBL (64 bits = par low/high) no IOAPIC mapeando a
+// linha GSI (ex.: 1=teclado, 12=mouse) para o vetor IDT `vector` entregue ao
+// núcleo `dest_apic_id` (0=BSP), opcionalmente mascarada (`masked`).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ioapic_route_irq(
+    ioapic: cap MmioRegion<0xFFFFFFFF90020000>,
+    gsi: u32,
+    vector: u32,
+    dest_apic_id: u32,
+    masked: bool
+) {
+    let reg_lo: u32 = 0x10 + gsi * 2;
+    let reg_hi: u32 = reg_lo + 1;
+    let lo_val: u32 = (vector & 0xFF) | (if masked { 0x10000 } else { 0 });
+    let hi_val: u32 = (dest_apic_id & 0xFF) << 24;
+    ioapic_write(ioapic, reg_hi, hi_val);
+    ioapic_write(ioapic, reg_lo, lo_val);
+}
+
+// Roteia o timer PIT IRQ0 tanto no GSI 0 (VirtualBox PIIX3) quanto no GSI 2
+// (QEMU q35 / ACPI Interrupt Source Override) para o vetor 0x20 no `dest_apic_id`,
+// garantindo wakeup imediato de `hlt` sob hipervisores como WHPX.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ioapic_set_timer_irq0(
+    ioapic: cap MmioRegion<0xFFFFFFFF90020000>,
+    dest_apic_id: u32,
+    masked: bool
+) {
+    ioapic_route_irq(ioapic, 0, 0x20, dest_apic_id, masked);
+    ioapic_route_irq(ioapic, 2, 0x20, dest_apic_id, masked);
+}
+
+// Adquire o spinlock global do kernel (alocado no mailbox SMP) via operação
+// atômica `cmpxchg` (0 -> 1) em busy-wait até obter exclusão mútua entre núcleos.
+// Parâmetro: `cpu` (capacidade de controle da CPU e instruções atômicas).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn kernel_spin_lock(cpu: cap CpuControl) {
+    let lock_va: u64 = cpu.smp_mailbox_addr();
+    while cpu.atomic_cmpxchg_u64(lock_va, 0, 1) == 0 {}
+}
+
+// Libera o spinlock global do kernel com barreiras de memória antes e depois
+// de zerar a palavra de lock no mailbox SMP.
+// Parâmetros: `mmu` (escrita em endereço virtual) e `cpu` (barreiras e endereço do mailbox).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn kernel_spin_unlock(mmu: cap PageTableRoot, cpu: cap CpuControl) {
+    let lock_va: u64 = cpu.smp_mailbox_addr();
+    cpu.barrier();
+    mmu.write_virt_u64(lock_va, 0);
+    cpu.barrier();
+}
+
+// Envia uma IPI (Inter-Processor Interrupt) no vetor 0xFE ao núcleo `target_lapic_id`
+// escrevendo nos registradores ICR High (0x310) e ICR Low (0x300) do Local APIC,
+// acordando o AP #1 do estado `sti; hlt`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn lapic_send_ipi_wake(
+    lapic: cap MmioRegion<0xFFFFFFFF90010000>,
+    target_lapic_id: u32
+) {
+    lapic.write_u32_volatile(0x310, target_lapic_id << 24);
+    lapic.write_u32_volatile(0x300, 0x000040FE);
+}
+
+// Envia uma IPI de TLB shootdown (vetor 0xFE) ao núcleo `target_lapic_id` e
+// aguarda o incremento do contador de ACK no bloco `smp_ring3_cfg` (offset +56)
+// com timeout de segurança. Retorna `true` se o núcleo remoto confirmou a invalidação.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn lapic_send_ipi_tlb_shootdown(
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    lapic: cap MmioRegion<0xFFFFFFFF90010000>,
+    target_lapic_id: u32
+) -> bool {
+    let cfg: u64 = cpu.smp_ring3_cfg_addr();
+    let before: u64 = mmu.read_virt_u64(cfg + 56);
+    cpu.barrier();
+    lapic.write_u32_volatile(0x310, target_lapic_id << 24);
+    lapic.write_u32_volatile(0x300, 0x000040FE);
+    let mut g: u64 = 0;
+    while mmu.read_virt_u64(cfg + 56) <= before && g < 2000000 {
+        cpu.barrier();
+        g += 1;
+    }
+    return mmu.read_virt_u64(cfg + 56) > before;
+}
+
+// Helper interno: adquire um spinlock arbitrário no endereço virtual `lock_va`
+// usando `atomic_cmpxchg_u64` (0 -> 1).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn spin_lock(cpu: cap CpuControl, lock_va: u64) {
+    while cpu.atomic_cmpxchg_u64(lock_va, 0, 1) == 0 {}
+}
+
+// Helper interno: libera um spinlock arbitrário no endereço virtual `lock_va`
+// cercando a escrita de zero com barreiras de memória.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn spin_unlock(mmu: cap PageTableRoot, cpu: cap CpuControl, lock_va: u64) {
+    cpu.barrier();
+    mmu.write_virt_u64(lock_va, 0);
+    cpu.barrier();
+}
+
+// Inicializa o Local APIC do BSP, mapeia LAPIC e IOAPIC em MMIO, calibra o
+// LAPIC Timer (~100 Hz) contra o PIT Channel 2 em uma janela de 50 ms, acorda
+// o AP #1 via tabela MP do Limine v8 e executa o teste de estresse concorrente
+// de spinlock (1000 incrementos no BSP + 1000 no AP #1 = 2000).
+// Preenche `smp[0]` com os resultados e retorna `true` se todas as verificações passarem.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn apic_smp_init_and_verify(
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    lapic: cap MmioRegion<0xFFFFFFFF90010000>,
+    pit: cap PortIO<0x40>,
+    kbd: cap PortIO<0x60>,
+    pml4_phys: u64,
+    hhdm: u64,
+    smp_resp_addr: u64,
+    smp_cpu_count: u32,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    smp: cap MutColumn<SmpState>
+) -> bool {
+    smp[0] = SmpState {
+        lapic_phys: 0,
+        bsp_lapic_id: 0,
+        lapic_ver: 0,
+        lapic_timer_delta: 0,
+        lapic_cal_total: 0,
+        lapic_cal_window_ms: 0,
+        cpu_count: smp_cpu_count,
+        ap_lapic_id: 0,
+        ap_online: false,
+        spinlock_total: 0,
+        core0_exit: 0,
+        core1_exit: 0,
+        ipi_shootdowns: 0,
+    };
+
+    // 1. BSP Local APIC initialization via IA32_APIC_BASE MSR (0x1B)
+    let apic_msr: u64 = cpu.read_msr(IA32_APIC_BASE_MSR);
+    let lapic_phys: u64 = apic_msr & 0x0000000FFFFFF000;
+    if lapic_phys == 0 {
+        return false;
+    }
+    if (apic_msr & 0x800) == 0 {
+        cpu.write_msr(IA32_APIC_BASE_MSR, apic_msr | 0x800);
+    }
+    if !vmm_map_page(mmu, pml4_phys, hhdm, LAPIC_MMIO_VA, lapic_phys, PAGE_PERM_RW, pmm_words, pmm_stats) {
+        return false;
+    }
+    if !vmm_map_page(mmu, pml4_phys, hhdm, IOAPIC_MMIO_VA, IOAPIC_PHYS, PAGE_PERM_RW, pmm_words, pmm_stats) {
+        return false;
+    }
+
+    // All LAPIC MMIO accesses strictly 32-bit volatile (required by VirtualBox/WHPX)
+    let bsp_id: u32 = lapic.read_u32_volatile(0x20) >> 24;
+    let ver: u32 = lapic.read_u32_volatile(0x30) & 0xFF;
+
+    // Enable LAPIC software bit (bit 8) + spurious vector 0xFF in SVR (0xF0)
+    lapic.write_u32_volatile(0xF0, 0x1FF);
+    // Clear Task Priority Register (TPR, 0x80) left non-zero by UEFI TPL on VirtualBox
+    lapic.write_u32_volatile(0x80, 0);
+    let tpr_after: u32 = lapic.read_u32_volatile(0x80);
+
+    // Calibrate LAPIC Timer (~100 Hz = 10 ms) against PIT Channel 2 (ports 0x61, 0x43, 0x42):
+    // 1. Wait for a clean starting edge (1 warm-up tick = 10 ms) so we never start mid-period.
+    // 2. Accumulate a 50 ms window (5 consecutive 10 ms PIT ticks = 5 * 11932) and divide by 5.
+    let p61_orig: u8 = kbd.in_u8(1);
+    kbd.out_u8(1, (p61_orig & 0xFC) | 0x01);    // Gate2 = 1, Speaker = 0
+    pit.out_u8(3, 0xB0);                         // Ch2, lobyte/hibyte, Mode 0
+    pit.out_u8(2, 0x9C);                         // 11932 & 0xFF (10 ms warm-up edge)
+    pit.out_u8(2, 0x2E);                         // 11932 >> 8
+    let mut warm_g: u32 = 0;
+    while (kbd.in_u8(1) & 0x20) == 0 && warm_g < 50000000 {
+        warm_g += 1;
+    }
+
+    // Start LAPIC Timer continuous countdown from 0xFFFFFFFF right on the clean edge
+    lapic.write_u32_volatile(0x3E0, 0x3);        // Divide by 16
+    lapic.write_u32_volatile(0x320, 0x10000);    // Masked one-shot
+    lapic.write_u32_volatile(0x380, 0xFFFFFFFF);
+
+    let cal_ticks: u32 = 5;                      // 5 * 10 ms = 50 ms window
+    let mut ct: u32 = 0;
+    while ct < cal_ticks {
+        pit.out_u8(3, 0xB0);
+        pit.out_u8(2, 0x9C);
+        pit.out_u8(2, 0x2E);
+        let mut pit_guard: u32 = 0;
+        while (kbd.in_u8(1) & 0x20) == 0 && pit_guard < 50000000 {
+            pit_guard += 1;
+        }
+        ct += 1;
+    }
+    let cur_cnt: u32 = lapic.read_u32_volatile(0x390);
+    lapic.write_u32_volatile(0x380, 0);          // Stop timer
+    let total_delta: u32 = if cur_cnt < 0xFFFFFFFF { 0xFFFFFFFF - cur_cnt } else { 0 };
+    let mut delta: u32 = total_delta / cal_ticks;
+    if delta < 50000 {
+        delta = 50000;
+    }
+
+    smp[0].lapic_phys = lapic_phys;
+    smp[0].bsp_lapic_id = bsp_id;
+    smp[0].lapic_ver = ver;
+    smp[0].lapic_timer_delta = delta;
+    smp[0].lapic_cal_total = total_delta;
+    smp[0].lapic_cal_window_ms = cal_ticks * 10;
+
+    // 2. Boot AP #1 (Core 1) via Limine v8 MP response & run concurrent spinlock test
+    if smp_resp_addr == 0 || smp_cpu_count < 2 {
+        return false;
+    }
+
+    let mbox: u64 = cpu.smp_mailbox_addr();
+    let lock_va: u64 = mbox + 0;
+    let cnt_va: u64 = mbox + 8;
+    let online_va: u64 = mbox + 16;
+    let apid_va: u64 = mbox + 24;
+
+    mmu.write_virt_u64(lock_va, 0);
+    mmu.write_virt_u64(cnt_va, 0);
+    mmu.write_virt_u64(online_va, 0);
+    mmu.write_virt_u64(apid_va, 0);
+    cpu.barrier();
+
+    // limine_mp_response: +24 = struct limine_mp_info **cpus
+    let cpus_arr: u64 = mmu.read_virt_u64(smp_resp_addr + 24);
+    if cpus_arr == 0 {
+        return false;
+    }
+
+    // Find first AP whose lapic_id != bsp_id
+    let mut target_ap_info: u64 = 0;
+    let mut ci: u64 = 0;
+    while ci < (smp_cpu_count as u64) {
+        let info_ptr: u64 = mmu.read_virt_u64(cpus_arr + ci * 8);
+        if info_ptr != 0 {
+            let id_pair: u64 = mmu.read_virt_u64(info_ptr);
+            let lapic_id: u32 = ((id_pair >> 32) & 0xFFFFFFFF) as u32;
+            if lapic_id != bsp_id {
+                target_ap_info = info_ptr;
+                break;
+            }
+        }
+        ci += 1;
+    }
+    if target_ap_info == 0 {
+        return false;
+    }
+
+    // Wake up AP #1 by writing @__rts_ap_trampoline to info->goto_address (+16)
+    let ap_entry: u64 = cpu.smp_ap_entry_addr();
+    cpu.barrier();
+    mmu.write_virt_u64(target_ap_info + 16, ap_entry);
+    cpu.barrier();
+
+    // Concurrently execute 1000 spinlock-protected increments on BSP while AP #1 does 1000
+    let mut bi: u64 = 0;
+    while bi < 1000 {
+        spin_lock(cpu, lock_va);
+        let cur: u64 = mmu.read_virt_u64(cnt_va);
+        mmu.write_virt_u64(cnt_va, cur + 1);
+        spin_unlock(mmu, cpu, lock_va);
+        bi += 1;
+    }
+
+    // Wait for AP #1 to finish its 1000 increments and signal ap_online == 1
+    let mut wg: u64 = 0;
+    while mmu.read_virt_u64(online_va) == 0 && wg < 5000000 {
+        cpu.barrier();
+        wg += 1;
+    }
+
+    let is_up: bool = mmu.read_virt_u64(online_va) == 1;
+    let total: u64 = mmu.read_virt_u64(cnt_va);
+    let ap_id: u32 = mmu.read_virt_u64(apid_va) as u32;
+
+    smp[0].ap_online = is_up;
+    smp[0].ap_lapic_id = ap_id;
+    smp[0].spinlock_total = total;
+
+    return tpr_after == 0 && delta >= 50000 && is_up && total == 2000 && ap_id != bsp_id;
+}

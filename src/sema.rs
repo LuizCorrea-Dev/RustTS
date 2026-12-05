@@ -140,6 +140,7 @@ pub struct SymbolTable {
     pub fn_param_types: HashMap<String, Vec<TypeExpr>>,
     pub fn_params: HashMap<String, Vec<FnParam>>,
     pub extern_fns: HashSet<String>,
+    pub fn_is_interrupt_handler: HashSet<String>,
     pub call_edges: HashMap<String, Vec<String>>,
     pub unflattened_imports: HashSet<String>,
 }
@@ -154,6 +155,7 @@ impl SymbolTable {
         let mut fn_return_types: HashMap<String, Option<TypeExpr>> = HashMap::new();
         let mut fn_param_types: HashMap<String, Vec<TypeExpr>> = HashMap::new();
         let mut fn_params: HashMap<String, Vec<FnParam>> = HashMap::new();
+        let mut fn_is_interrupt_handler: HashSet<String> = HashSet::new();
 
         // Intrínsecos matemáticos determinísticos do Prelude (`core.math` -> `<math.h>`)
         let f32_ty = TypeExpr::Primitive(PrimitiveType::F32);
@@ -191,12 +193,19 @@ impl SymbolTable {
             fn_param_types.insert(k_to, vec![f32_ty.clone()]);
         }
 
-        // Intrínsecos de I/O determinístico para CLI e telemetria (`io::println`, `io::print_f32`, `io::print_i32`, `io::print_u32`)
-        fn_return_types.insert("io::println".to_string(), None);
-        fn_param_types.insert(
-            "io::println".to_string(),
-            vec![TypeExpr::Primitive(PrimitiveType::Str)],
-        );
+        // Intrínsecos de I/O determinístico para CLI e telemetria (`io::*`)
+        let any_io_arg = TypeExpr::Named {
+            name: "_Any".to_string(),
+            generics: vec![],
+        };
+        for name in ["io::print", "io::println", "io::eprint", "io::eprintln"] {
+            fn_return_types.insert(name.to_string(), None);
+            fn_param_types.insert(name.to_string(), vec![any_io_arg.clone()]);
+        }
+        for name in ["io::flush_stdout", "io::flush_stderr"] {
+            fn_return_types.insert(name.to_string(), None);
+            fn_param_types.insert(name.to_string(), vec![]);
+        }
         fn_return_types.insert("io::print_f32".to_string(), None);
         fn_param_types.insert(
             "io::print_f32".to_string(),
@@ -221,6 +230,22 @@ impl SymbolTable {
                 TypeExpr::Primitive(PrimitiveType::U32),
             ],
         );
+        fn_return_types.insert("io::print_i64".to_string(), None);
+        fn_param_types.insert(
+            "io::print_i64".to_string(),
+            vec![
+                TypeExpr::Primitive(PrimitiveType::Str),
+                TypeExpr::Primitive(PrimitiveType::I64),
+            ],
+        );
+        fn_return_types.insert("io::print_u64".to_string(), None);
+        fn_param_types.insert(
+            "io::print_u64".to_string(),
+            vec![
+                TypeExpr::Primitive(PrimitiveType::Str),
+                TypeExpr::Primitive(PrimitiveType::U64),
+            ],
+        );
 
         for (ns, pty) in [
             ("str64", PrimitiveType::Str64),
@@ -236,6 +261,243 @@ impl SymbolTable {
             fn_return_types.insert(from_k.clone(), ret);
             fn_param_types.insert(from_k, vec![TypeExpr::Primitive(PrimitiveType::Str)]);
         }
+
+        // Fase 1: StrView (fatia zero-copy O(1)) e String (dinâmica crescível na heap)
+        let str_view_ty = TypeExpr::Primitive(PrimitiveType::StrView);
+        let dyn_string_ty = TypeExpr::Primitive(PrimitiveType::String);
+        let any_str_arg = TypeExpr::Named {
+            name: "_Any".to_string(),
+            generics: vec![],
+        };
+        fn_return_types.insert("StrView::empty".to_string(), Some(str_view_ty.clone()));
+        fn_param_types.insert("StrView::empty".to_string(), vec![]);
+        fn_return_types.insert("StrView::from".to_string(), Some(str_view_ty.clone()));
+        fn_param_types.insert("StrView::from".to_string(), vec![any_str_arg.clone()]);
+
+        fn_return_types.insert("String::new".to_string(), Some(dyn_string_ty.clone()));
+        fn_param_types.insert("String::new".to_string(), vec![]);
+        fn_return_types.insert(
+            "String::with_capacity".to_string(),
+            Some(dyn_string_ty.clone()),
+        );
+        fn_param_types.insert(
+            "String::with_capacity".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::Usize)],
+        );
+        fn_return_types.insert("String::from".to_string(), Some(dyn_string_ty));
+        fn_param_types.insert("String::from".to_string(), vec![any_str_arg.clone()]);
+
+        // Fase 1: Vec<T> dinâmico crescível na heap
+        let vec_any_ty = TypeExpr::Named {
+            name: "Vec".to_string(),
+            generics: vec![any_str_arg],
+        };
+        fn_return_types.insert("Vec::new".to_string(), Some(vec_any_ty.clone()));
+        fn_param_types.insert("Vec::new".to_string(), vec![]);
+        fn_return_types.insert("Vec::with_capacity".to_string(), Some(vec_any_ty));
+        fn_param_types.insert(
+            "Vec::with_capacity".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::Usize)],
+        );
+
+        // Fase 1 Caminho B: BumpArena nativa para AST do compilador + alocacao dinamica
+        let bump_arena_ty = TypeExpr::Named {
+            name: "BumpArena".to_string(),
+            generics: vec![],
+        };
+        fn_return_types.insert("BumpArena::new".to_string(), Some(bump_arena_ty));
+        fn_param_types.insert(
+            "BumpArena::new".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::Usize)],
+        );
+
+        // Fase 2: Runtime de Sistema (CLI env::*, arquivos dinamicos fs::*, processos process::* & Command)
+        let any_arg = TypeExpr::Named {
+            name: "_Any".to_string(),
+            generics: vec![],
+        };
+        let vec_str_ty = TypeExpr::Named {
+            name: "Vec".to_string(),
+            generics: vec![TypeExpr::Primitive(PrimitiveType::Str)],
+        };
+        let vec_u8_ty = TypeExpr::Named {
+            name: "Vec".to_string(),
+            generics: vec![TypeExpr::Primitive(PrimitiveType::U8)],
+        };
+        let command_ty = TypeExpr::Named {
+            name: "Command".to_string(),
+            generics: vec![],
+        };
+        fn_return_types.insert(
+            "env::args_count".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::Usize)),
+        );
+        fn_param_types.insert("env::args_count".to_string(), vec![]);
+        fn_return_types.insert(
+            "env::arg".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::Str)),
+        );
+        fn_param_types.insert(
+            "env::arg".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::Usize)],
+        );
+        fn_return_types.insert("env::args".to_string(), Some(vec_str_ty));
+        fn_param_types.insert("env::args".to_string(), vec![]);
+        fn_return_types.insert(
+            "env::get".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::String)),
+        );
+        fn_param_types.insert("env::get".to_string(), vec![any_arg.clone()]);
+        fn_return_types.insert(
+            "env::has".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::Bool)),
+        );
+        fn_param_types.insert("env::has".to_string(), vec![any_arg.clone()]);
+        fn_return_types.insert("env::exit".to_string(), None);
+        fn_param_types.insert(
+            "env::exit".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::I32)],
+        );
+
+        fn_return_types.insert(
+            "fs::exists".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::Bool)),
+        );
+        fn_param_types.insert("fs::exists".to_string(), vec![any_arg.clone()]);
+        fn_return_types.insert(
+            "fs::file_size".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::U64)),
+        );
+        fn_param_types.insert("fs::file_size".to_string(), vec![any_arg.clone()]);
+        fn_return_types.insert(
+            "fs::read_to_string".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::String)),
+        );
+        fn_param_types.insert("fs::read_to_string".to_string(), vec![any_arg.clone()]);
+        fn_return_types.insert("fs::read_to_bytes".to_string(), Some(vec_u8_ty.clone()));
+        fn_param_types.insert("fs::read_to_bytes".to_string(), vec![any_arg.clone()]);
+        fn_return_types.insert(
+            "fs::write_string".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::Bool)),
+        );
+        fn_param_types.insert(
+            "fs::write_string".to_string(),
+            vec![any_arg.clone(), any_arg.clone()],
+        );
+        fn_return_types.insert(
+            "fs::write_bytes".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::Bool)),
+        );
+        fn_param_types.insert(
+            "fs::write_bytes".to_string(),
+            vec![any_arg.clone(), vec_u8_ty],
+        );
+        fn_return_types.insert(
+            "fs::create_dir".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::Bool)),
+        );
+        fn_param_types.insert("fs::create_dir".to_string(), vec![any_arg.clone()]);
+        fn_return_types.insert(
+            "fs::remove_file".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::Bool)),
+        );
+        fn_param_types.insert("fs::remove_file".to_string(), vec![any_arg.clone()]);
+
+        fn_return_types.insert("process::exit".to_string(), None);
+        fn_param_types.insert(
+            "process::exit".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::I32)],
+        );
+        fn_return_types.insert("exit".to_string(), None);
+        fn_param_types.insert(
+            "exit".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::I32)],
+        );
+        fn_return_types.insert(
+            "process::run".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::I32)),
+        );
+        fn_param_types.insert("process::run".to_string(), vec![any_arg.clone()]);
+
+        fn_return_types.insert("Command::new".to_string(), Some(command_ty));
+        fn_param_types.insert("Command::new".to_string(), vec![any_arg.clone()]);
+
+        // Fase 3: Multithreading Generico (`thread::*`, `AtomicU32/U64/Bool`, `Mutex`, `Condvar`)
+        let thread_handle_ty = TypeExpr::Named {
+            name: "ThreadHandle".to_string(),
+            generics: vec![],
+        };
+        let atomic_u32_ty = TypeExpr::Named {
+            name: "AtomicU32".to_string(),
+            generics: vec![],
+        };
+        let atomic_u64_ty = TypeExpr::Named {
+            name: "AtomicU64".to_string(),
+            generics: vec![],
+        };
+        let atomic_bool_ty = TypeExpr::Named {
+            name: "AtomicBool".to_string(),
+            generics: vec![],
+        };
+        let mutex_ty = TypeExpr::Named {
+            name: "Mutex".to_string(),
+            generics: vec![],
+        };
+        let condvar_ty = TypeExpr::Named {
+            name: "Condvar".to_string(),
+            generics: vec![],
+        };
+
+        fn_return_types.insert("thread::spawn".to_string(), Some(thread_handle_ty.clone()));
+        fn_param_types.insert(
+            "thread::spawn".to_string(),
+            vec![any_arg.clone(), any_arg],
+        );
+        fn_return_types.insert(
+            "thread::join".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::Bool)),
+        );
+        fn_param_types.insert("thread::join".to_string(), vec![thread_handle_ty]);
+        fn_return_types.insert("thread::sleep_ms".to_string(), None);
+        fn_param_types.insert(
+            "thread::sleep_ms".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::U32)],
+        );
+        fn_return_types.insert("thread::yield_now".to_string(), None);
+        fn_param_types.insert("thread::yield_now".to_string(), vec![]);
+        fn_return_types.insert(
+            "thread::hardware_concurrency".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::U32)),
+        );
+        fn_param_types.insert("thread::hardware_concurrency".to_string(), vec![]);
+        fn_return_types.insert(
+            "thread::current_id".to_string(),
+            Some(TypeExpr::Primitive(PrimitiveType::U64)),
+        );
+        fn_param_types.insert("thread::current_id".to_string(), vec![]);
+
+        fn_return_types.insert("AtomicU32::new".to_string(), Some(atomic_u32_ty));
+        fn_param_types.insert(
+            "AtomicU32::new".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::U32)],
+        );
+        fn_return_types.insert("AtomicU64::new".to_string(), Some(atomic_u64_ty));
+        fn_param_types.insert(
+            "AtomicU64::new".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::U64)],
+        );
+        fn_return_types.insert("AtomicBool::new".to_string(), Some(atomic_bool_ty));
+        fn_param_types.insert(
+            "AtomicBool::new".to_string(),
+            vec![TypeExpr::Primitive(PrimitiveType::Bool)],
+        );
+        fn_return_types.insert("atomic::fence".to_string(), None);
+        fn_param_types.insert("atomic::fence".to_string(), vec![]);
+
+        fn_return_types.insert("Mutex::new".to_string(), Some(mutex_ty));
+        fn_param_types.insert("Mutex::new".to_string(), vec![]);
+        fn_return_types.insert("Condvar::new".to_string(), Some(condvar_ty));
+        fn_param_types.insert("Condvar::new".to_string(), vec![]);
 
         // 1. Prelude Intrínseco (`core.rts`): Assinaturas formais dos subsistemas de hardware/SO/rede
         let intrinsics: Vec<(&str, &str, Option<CapGenericArg>)> = vec![
@@ -304,6 +566,9 @@ impl SymbolTable {
                     enums.insert(e.name.clone(), variants);
                 }
                 Item::Function(f) => {
+                    if f.is_interrupt_handler() {
+                        fn_is_interrupt_handler.insert(f.name.clone());
+                    }
                     fn_return_types.insert(f.name.clone(), f.return_type.clone());
                     fn_param_types.insert(
                         f.name.clone(),
@@ -463,6 +728,7 @@ impl SymbolTable {
             fn_param_types,
             fn_params,
             extern_fns,
+            fn_is_interrupt_handler,
             call_edges,
             unflattened_imports,
         }
@@ -596,6 +862,7 @@ impl SymbolTable {
 pub struct SemanticAnalyzer {
     file_path: String,
     diagnostics: Vec<DiagnosticEntry>,
+    baremetal_mode: bool,
 }
 
 impl SemanticAnalyzer {
@@ -603,10 +870,34 @@ impl SemanticAnalyzer {
         Self {
             file_path: file_path.into(),
             diagnostics: Vec::new(),
+            baremetal_mode: false,
         }
     }
 
-    pub fn analyze_module(mut self, module: &Module) -> CompilerDiagnosticsReport {
+    pub fn module_has_baremetal_attrs(module: &Module) -> bool {
+        module.items.iter().any(|it| match it {
+            Item::Function(f) => {
+                f.is_kernel_entry() || f.is_interrupt_handler() || f.is_panic_handler()
+            }
+            _ => false,
+        })
+    }
+
+    pub fn analyze_module(self, module: &Module) -> CompilerDiagnosticsReport {
+        let is_bm = Self::module_has_baremetal_attrs(module);
+        self.analyze_module_with_mode(module, is_bm)
+    }
+
+    pub fn analyze_baremetal_module(self, module: &Module) -> CompilerDiagnosticsReport {
+        self.analyze_module_with_mode(module, true)
+    }
+
+    fn analyze_module_with_mode(
+        mut self,
+        module: &Module,
+        baremetal_mode: bool,
+    ) -> CompilerDiagnosticsReport {
+        self.baremetal_mode = baremetal_mode;
         let sym_table = SymbolTable::build_for_module(module);
         let is_wasi_sandbox_mod = module.path.iter().any(|seg| {
             matches!(
@@ -768,6 +1059,12 @@ impl SemanticAnalyzer {
                 | "AudioDevice"
                 | "AudioInput"
                 | "NetworkSocket"
+                | "PortIO"
+                | "MmioRegion"
+                | "CpuControl"
+                | "InterruptTable"
+                | "PageTableRoot"
+                | "Framebuffer"
         )
     }
 
@@ -1004,6 +1301,101 @@ impl SemanticAnalyzer {
         }
     }
 
+    fn check_baremetal_fn_constraints(&mut self, func: &FnDecl) {
+        // RTS-E0802: `@interrupt_handler` deve ter retorno `void` e manter contrato `@sealed_sig`
+        if func.is_interrupt_handler() {
+            if let Some(ret) = &func.return_type {
+                self.diagnostics.push(DiagnosticEntry {
+                    error_code: "RTS-E0802".to_string(),
+                    category: DiagnosticCategory::BaremetalContractViolation,
+                    file: self.file_path.clone(),
+                    span: func.span,
+                    ast_node: format!("InterruptHandlerReturn({})", func.name),
+                    message: format!(
+                        "Bare-metal '@interrupt_handler' function '{}' cannot return '{}' (interrupt handlers must return void and exit via iretq).",
+                        func.name, ret
+                    ),
+                    deterministic_fixes: vec![],
+                });
+            }
+            if !func.is_sealed_contract() {
+                self.diagnostics.push(DiagnosticEntry {
+                    error_code: "RTS-E0802".to_string(),
+                    category: DiagnosticCategory::BaremetalContractViolation,
+                    file: self.file_path.clone(),
+                    span: func.span,
+                    ast_node: format!("InterruptHandlerOpenSig({})", func.name),
+                    message: format!(
+                        "Bare-metal '@interrupt_handler' function '{}' cannot use '@open_sig'. Interrupt vectors must enforce '@sealed_sig'.",
+                        func.name
+                    ),
+                    deterministic_fixes: vec![],
+                });
+            }
+        }
+
+        // RTS-E0804: `@kernel_entry` e `@panic_handler` proíbem `@open_sig`
+        if (func.is_kernel_entry() || func.is_panic_handler()) && !func.is_sealed_contract() {
+            self.diagnostics.push(DiagnosticEntry {
+                error_code: "RTS-E0804".to_string(),
+                category: DiagnosticCategory::BaremetalContractViolation,
+                file: self.file_path.clone(),
+                span: func.span,
+                ast_node: format!("KernelBoundaryOpenSig({})", func.name),
+                message: format!(
+                    "Privileged bare-metal boundary '{}' cannot be marked '@open_sig'. Root kernel entry and panic handlers must enforce '@sealed_sig'.",
+                    func.name
+                ),
+                deterministic_fixes: vec![],
+            });
+        }
+
+        for param in &func.params {
+            if let Some(cap) = &param.capability {
+                // RTS-E0801: Proíbe capacidades dependentes de SO hospedeiro no perfil bare-metal
+                if matches!(
+                    cap.kind,
+                    CapabilityKind::WindowHost
+                        | CapabilityKind::InputDevice
+                        | CapabilityKind::FileSystem
+                        | CapabilityKind::AudioDevice
+                        | CapabilityKind::AudioInput
+                        | CapabilityKind::Network
+                ) {
+                    self.diagnostics.push(DiagnosticEntry {
+                        error_code: "RTS-E0801".to_string(),
+                        category: DiagnosticCategory::BaremetalContractViolation,
+                        file: self.file_path.clone(),
+                        span: param.span,
+                        ast_node: format!("BaremetalHostedCap({}: cap {})", param.name, cap),
+                        message: format!(
+                            "Bare-metal function '{}' cannot request hosted OS capability 'cap {}' (--target=baremetal is freestanding/no_std).",
+                            func.name, cap
+                        ),
+                        deterministic_fixes: vec![],
+                    });
+                }
+                // RTS-E0803: `PortIO` e `MmioRegion` exigem endereço/faixa hexadecimal explícita (`PortIO<0x3F8>`)
+                if matches!(cap.kind, CapabilityKind::PortIO | CapabilityKind::MmioRegion)
+                    && !matches!(cap.generic_arg, Some(CapGenericArg::HardwareAddress(_)))
+                {
+                    self.diagnostics.push(DiagnosticEntry {
+                        error_code: "RTS-E0803".to_string(),
+                        category: DiagnosticCategory::BaremetalContractViolation,
+                        file: self.file_path.clone(),
+                        span: param.span,
+                        ast_node: format!("BaremetalMissingHwAddr({}: cap {})", param.name, cap),
+                        message: format!(
+                            "Bare-metal capability 'cap {}' in '{}' requires an explicit hexadecimal base address (e.g., 'PortIO<0x3F8>' or 'MmioRegion<0xFEE00000>').",
+                            cap, func.name
+                        ),
+                        deterministic_fixes: vec![],
+                    });
+                }
+            }
+        }
+    }
+
     fn check_gpu_kernel_constraints(&mut self, func: &FnDecl, sym_table: &SymbolTable) {
         // 1. RTS-E0601: Bloqueia capacidades de CPU/IO/Hardware em `@gpu_kernel`
         for param in &func.params {
@@ -1115,6 +1507,10 @@ impl SemanticAnalyzer {
             )
         }) {
             self.check_gpu_kernel_constraints(func, sym_table);
+        }
+
+        if self.baremetal_mode {
+            self.check_baremetal_fn_constraints(func);
         }
 
         // 1. Verifica capacidades Tier 0 Banidas (DOM/HTML)
@@ -1232,15 +1628,21 @@ impl SemanticAnalyzer {
                     env.mutable_bindings.remove(name);
                 }
 
-                // RTS-E0404: Bloqueia declaração de variável local com tipo `cap ...` forjado fora do entrypoint `main`,
-                // exceto derivação autorizada `let buf: cap MutSlice<T> = arena.alloc_slice(N);`.
+                // RTS-E0404: Bloqueia declaração de variável local com tipo `cap ...` forjado fora do entrypoint `main`/`@kernel_entry`,
+                // exceto derivação autorizada `let buf: cap MutSlice<T> = arena.alloc_slice(N);` ou `alloc_column(N)`.
                 if let Some(TypeExpr::Capability(forged_cap)) = ty {
-                    let is_authorized_slice_alloc = forged_cap.kind == CapabilityKind::MutSlice
+                    let is_authorized_slice_alloc = (forged_cap.kind == CapabilityKind::MutSlice
                         && matches!(
                             value,
                             Expr::MethodCall { method, .. } if method == "alloc_slice"
-                        );
-                    if func.name != "main" && !is_authorized_slice_alloc {
+                        ))
+                        || (forged_cap.kind == CapabilityKind::MutColumn
+                            && matches!(
+                                value,
+                                Expr::MethodCall { method, .. } if method == "alloc_column"
+                            ));
+                    if func.name != "main" && !func.is_kernel_entry() && !is_authorized_slice_alloc
+                    {
                         self.diagnostics.push(DiagnosticEntry {
                             error_code: "RTS-E0404".to_string(),
                             category: DiagnosticCategory::CapabilityForgeryAttempt,
@@ -1290,7 +1692,7 @@ impl SemanticAnalyzer {
                 }
 
                 if let Some(var_ty) = ty.clone().or(inferred_ty) {
-                    if ty.is_none() && func.name == "main" {
+                    if ty.is_none() && (func.name == "main" || func.is_kernel_entry()) {
                         if let TypeExpr::Capability(cap_spec) = &var_ty {
                             if let Some(scope) = FunctionCapabilityEnv::capability_arena_scope(cap_spec)
                             {
@@ -1466,38 +1868,91 @@ impl SemanticAnalyzer {
                     if let MatchPattern::Variant {
                         enum_name: pat_en,
                         variant,
-                        binding: Some(bind_name),
+                        binding,
                     } = &arm.pattern
                     {
                         match &scrutinee_ty {
                             Some(TypeExpr::Result(ok_ty, err_ty)) => {
-                                if variant == "Ok" {
-                                    arm_env
-                                        .local_var_types
-                                        .insert(bind_name.clone(), (**ok_ty).clone());
-                                } else if variant == "Err" {
-                                    arm_env
-                                        .local_var_types
-                                        .insert(bind_name.clone(), (**err_ty).clone());
+                                if let Some(bind_name) = binding {
+                                    if bind_name != "_" {
+                                        if variant == "Ok" {
+                                            arm_env
+                                                .local_var_types
+                                                .insert(bind_name.clone(), (**ok_ty).clone());
+                                            arm_env.immutable_locals.insert(bind_name.clone());
+                                        } else if variant == "Err" {
+                                            arm_env
+                                                .local_var_types
+                                                .insert(bind_name.clone(), (**err_ty).clone());
+                                            arm_env.immutable_locals.insert(bind_name.clone());
+                                        }
+                                    }
                                 }
                             }
                             Some(TypeExpr::Option(inner_ty)) => {
-                                if variant == "Some" {
-                                    arm_env
-                                        .local_var_types
-                                        .insert(bind_name.clone(), (**inner_ty).clone());
+                                if let Some(bind_name) = binding {
+                                    if bind_name != "_" && variant == "Some" {
+                                        arm_env
+                                            .local_var_types
+                                            .insert(bind_name.clone(), (**inner_ty).clone());
+                                        arm_env.immutable_locals.insert(bind_name.clone());
+                                    }
                                 }
                             }
                             _ => {
                                 let resolved_en = pat_en.as_ref().or(enum_name_opt.as_ref());
                                 if let Some(en) = resolved_en {
                                     if let Some(variants) = sym_table.enums.get(en) {
-                                        if let Some((_, Some(payload_ty))) =
-                                            variants.iter().find(|(v, _)| v == variant)
-                                        {
-                                            arm_env
-                                                .local_var_types
-                                                .insert(bind_name.clone(), payload_ty.clone());
+                                        match variants.iter().find(|(v, _)| v == variant) {
+                                            Some((_, Some(payload_ty))) => {
+                                                if let Some(bind_name) = binding {
+                                                    if bind_name != "_" {
+                                                        arm_env.local_var_types.insert(
+                                                            bind_name.clone(),
+                                                            payload_ty.clone(),
+                                                        );
+                                                        arm_env
+                                                            .immutable_locals
+                                                            .insert(bind_name.clone());
+                                                    }
+                                                }
+                                            }
+                                            Some((_, None)) => {
+                                                if binding.is_some() {
+                                                    self.diagnostics.push(DiagnosticEntry {
+                                                        error_code: "RTS-E0301".to_string(),
+                                                        category: DiagnosticCategory::TypeMismatch,
+                                                        file: self.file_path.clone(),
+                                                        span: arm.span,
+                                                        ast_node: format!(
+                                                            "MatchPattern({}::{})",
+                                                            en, variant
+                                                        ),
+                                                        message: format!(
+                                                            "Match arm '{}::{}' in '{}' binds a payload, but variant '{}' has no payload.",
+                                                            en, variant, func.name, variant
+                                                        ),
+                                                        deterministic_fixes: vec![],
+                                                    });
+                                                }
+                                            }
+                                            None => {
+                                                self.diagnostics.push(DiagnosticEntry {
+                                                    error_code: "RTS-E0301".to_string(),
+                                                    category: DiagnosticCategory::TypeMismatch,
+                                                    file: self.file_path.clone(),
+                                                    span: arm.span,
+                                                    ast_node: format!(
+                                                        "MatchPattern({}::{})",
+                                                        en, variant
+                                                    ),
+                                                    message: format!(
+                                                        "Unknown enum variant '{}::{}' in match inside '{}'.",
+                                                        en, variant, func.name
+                                                    ),
+                                                    deterministic_fixes: vec![],
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -1705,6 +2160,53 @@ impl SemanticAnalyzer {
         target: &Expr,
         span: Span,
     ) {
+        // Verifica escrita atraves de ponteiro cru (`*ptr = v`, `ptr->campo = v`, `ptr[i] = v`):
+        // permitido quando o ponteiro e `*mut T`, bloqueado com RTS-E0405 quando e `*T` imutavel.
+        fn find_derefed_ptr(e: &Expr) -> Option<&Expr> {
+            match e {
+                Expr::Unary {
+                    op: UnaryOp::Deref,
+                    expr: inner,
+                    ..
+                } => Some(inner.as_ref()),
+                Expr::FieldAccess { receiver, .. } => find_derefed_ptr(receiver),
+                Expr::Index { receiver, .. } => find_derefed_ptr(receiver),
+                _ => None,
+            }
+        }
+        let ptr_write_expr = find_derefed_ptr(target).or_else(|| {
+            if let Expr::Index { receiver, .. } = target {
+                if matches!(
+                    self.infer_expr_type(env, sym_table, receiver),
+                    Some(TypeExpr::RawPtr { .. })
+                ) {
+                    return Some(receiver.as_ref());
+                }
+            }
+            None
+        });
+        if let Some(ptr_expr) = ptr_write_expr {
+            if let Some(TypeExpr::RawPtr { is_mut, .. }) =
+                self.infer_expr_type(env, sym_table, ptr_expr)
+            {
+                if !is_mut {
+                    self.diagnostics.push(DiagnosticEntry {
+                        error_code: "RTS-E0405".to_string(),
+                        category: DiagnosticCategory::AliasingViolation,
+                        file: self.file_path.clone(),
+                        span,
+                        ast_node: "RawPtrImmutableWrite".to_string(),
+                        message: format!(
+                            "Cannot mutate through immutable raw pointer '*T' in function '{}'. Use '*mut T' instead.",
+                            func.name
+                        ),
+                        deterministic_fixes: vec![],
+                    });
+                }
+                return;
+            }
+        }
+
         let index_recv_cap = if let Expr::Index { receiver, .. } = target {
             if let Some(TypeExpr::Capability(c)) = self.infer_expr_type(env, sym_table, receiver) {
                 Some(c)
@@ -1801,9 +2303,13 @@ impl SemanticAnalyzer {
                 struct_name,
                 fields,
                 span,
+                ..
             } => {
                 // RTS-E0404: Bloqueia tentativa de instanciar um Token de Capacidade via StructInit literal
-                if Self::is_unforgeable_capability_domain(struct_name) && func.name != "main" {
+                if Self::is_unforgeable_capability_domain(struct_name)
+                    && func.name != "main"
+                    && !func.is_kernel_entry()
+                {
                     self.diagnostics.push(DiagnosticEntry {
                         error_code: "RTS-E0404".to_string(),
                         category: DiagnosticCategory::CapabilityForgeryAttempt,
@@ -1882,6 +2388,7 @@ impl SemanticAnalyzer {
                 func: called_fn,
                 args,
                 span,
+                ..
             } => {
                 // 1. Verifica Tier 0 Banido (DOM/HTML)
                 if Self::is_tier_zero_forbidden(namespace) {
@@ -1907,6 +2414,7 @@ impl SemanticAnalyzer {
                         "new" | "create" | "forge" | "unsafe_acquire" | "open_ambient"
                     )
                     && func.name != "main"
+                    && !func.is_kernel_entry()
                 {
                     self.diagnostics.push(DiagnosticEntry {
                         error_code: "RTS-E0404".to_string(),
@@ -1928,9 +2436,14 @@ impl SemanticAnalyzer {
                         self.check_expr(func, env, sym_table, a);
                     }
                     let expected_arity = match called_fn.as_str() {
+                        "size_of" => Some(0usize),
                         "addr_of" | "slice_ptr" | "free_aligned" | "str_len" | "f32_from_bits"
-                        | "f32_to_bits" => Some(1usize),
-                        "zero" | "alloc_aligned" | "str_byte" => Some(2usize),
+                        | "f32_to_bits" | "alloc" | "alloc_bytes" | "free" | "is_null" => {
+                            Some(1usize)
+                        }
+                        "zero" | "alloc_aligned" | "str_byte" | "realloc" | "arena_alloc" => {
+                            Some(2usize)
+                        }
                         "copy" => Some(3usize),
                         _ => None,
                     };
@@ -2003,18 +2516,68 @@ impl SemanticAnalyzer {
                     let is_valid_builtin_call = (namespace == "self"
                         && matches!(
                             called_fn.as_str(),
-                            "vec2" | "vec3" | "vec4" | "quat" | "Some" | "Ok" | "Err"
+                            "vec2"
+                                | "vec3"
+                                | "vec4"
+                                | "quat"
+                                | "Some"
+                                | "Ok"
+                                | "Err"
+                                | "alloc"
+                                | "realloc"
+                                | "free"
+                                | "exit"
                         ))
                         || ((namespace == "Option" || namespace == "Result")
                             && matches!(called_fn.as_str(), "Some" | "None" | "Ok" | "Err"))
                         || (namespace == "Handle" && called_fn == "null")
                         || (matches!(namespace.as_str(), "str64" | "str128" | "str256")
                             && matches!(called_fn.as_str(), "new" | "from"))
+                        || (namespace == "StrView"
+                            && matches!(called_fn.as_str(), "empty" | "from"))
+                        || (namespace == "String"
+                            && matches!(called_fn.as_str(), "new" | "with_capacity" | "from"))
+                        || (namespace == "Vec"
+                            && matches!(called_fn.as_str(), "new" | "with_capacity"))
+                        || (namespace == "BumpArena" && called_fn == "new")
+                        || (namespace == "Command" && called_fn == "new")
                         || ((namespace == "io" || namespace == "core.io")
                             && matches!(
                                 called_fn.as_str(),
-                                "println" | "print_f32" | "print_i32" | "print_u32"
+                                "print"
+                                    | "println"
+                                    | "eprint"
+                                    | "eprintln"
+                                    | "flush_stdout"
+                                    | "flush_stderr"
+                                    | "print_f32"
+                                    | "print_i32"
+                                    | "print_u32"
+                                    | "print_i64"
+                                    | "print_u64"
                             ))
+                        || (namespace == "env"
+                            && matches!(
+                                called_fn.as_str(),
+                                "args_count" | "arg" | "args" | "get" | "has" | "exit"
+                            ))
+                        || (namespace == "process"
+                            && matches!(called_fn.as_str(), "exit" | "run"))
+                        || (namespace == "thread"
+                            && matches!(
+                                called_fn.as_str(),
+                                "spawn"
+                                    | "join"
+                                    | "sleep_ms"
+                                    | "yield_now"
+                                    | "hardware_concurrency"
+                                    | "current_id"
+                            ))
+                        || (namespace == "atomic" && called_fn == "fence")
+                        || (matches!(
+                            namespace.as_str(),
+                            "AtomicU32" | "AtomicU64" | "AtomicBool" | "Mutex" | "Condvar"
+                        ) && called_fn == "new")
                         || ((namespace == "math" || namespace == "core.math")
                             && sym_table
                                 .fn_return_types
@@ -2042,18 +2605,103 @@ impl SemanticAnalyzer {
                         || sym_table.enums.contains_key(namespace)
                         || sym_table.structs.contains_key(namespace);
 
-                    let is_defined_fn = sym_table.functions.contains_key(&lookup_key)
+                    let is_local_fn_ptr = namespace == "self"
+                        && matches!(
+                            env.local_var_types.get(called_fn),
+                            Some(TypeExpr::FnPtr { .. })
+                        );
+                    let is_defined_fn = is_local_fn_ptr
+                        || sym_table.functions.contains_key(&lookup_key)
                         || sym_table.fn_return_types.contains_key(&lookup_key)
                         || sym_table.functions.contains_key(called_fn)
                         || sym_table.fn_return_types.contains_key(called_fn)
                         || sym_table.extern_fns.contains(called_fn);
 
+                    if is_local_fn_ptr {
+                        if let Some(TypeExpr::FnPtr { params: fp_params, .. }) =
+                            env.local_var_types.get(called_fn).cloned()
+                        {
+                            if args.len() != fp_params.len() {
+                                self.diagnostics.push(DiagnosticEntry {
+                                    error_code: "RTS-E0301".to_string(),
+                                    category: DiagnosticCategory::TypeMismatch,
+                                    file: self.file_path.clone(),
+                                    span: *span,
+                                    ast_node: format!("FnPtrCallArity({})", called_fn),
+                                    message: format!(
+                                        "Function pointer '{}' in '{}' expects {} argument(s), got {}.",
+                                        called_fn, func.name, fp_params.len(), args.len()
+                                    ),
+                                    deterministic_fixes: vec![],
+                                });
+                            } else {
+                                for (idx, (a, exp)) in args.iter().zip(fp_params.iter()).enumerate() {
+                                    if let Some(actual) = self.infer_expr_type(env, sym_table, a) {
+                                        if !Self::types_compatible(exp, &actual) {
+                                            self.diagnostics.push(DiagnosticEntry {
+                                                error_code: "RTS-E0301".to_string(),
+                                                category: DiagnosticCategory::TypeMismatch,
+                                                file: self.file_path.clone(),
+                                                span: *span,
+                                                ast_node: format!("FnPtrCallArg({}[{}])", called_fn, idx),
+                                                message: format!(
+                                                    "Type mismatch calling function pointer '{}' in '{}': argument #{} expected '{}', found '{}'.",
+                                                    called_fn, func.name, idx + 1, exp, actual
+                                                ),
+                                                deterministic_fixes: vec![],
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let is_unflattened_ext_mod = namespace != "self"
                         && !matches!(
                             namespace.as_str(),
-                            "math" | "core.math" | "io" | "core.io" | "str64" | "str128" | "str256"
+                            "math" | "core.math" | "io" | "core.io" | "str64" | "str128" | "str256" | "StrView" | "String" | "Vec" | "BumpArena" | "env" | "fs" | "process" | "Command" | "thread" | "atomic" | "AtomicU32" | "AtomicU64" | "AtomicBool" | "Mutex" | "Condvar"
                         )
                         && sym_table.unflattened_imports.contains(namespace);
+
+                    if self.baremetal_mode
+                        && (matches!(
+                            namespace.as_str(),
+                            "io" | "core.io" | "env" | "fs" | "process" | "Command" | "thread" | "Mutex" | "Condvar"
+                        ) || (namespace == "self" && called_fn == "exit"))
+                    {
+                        self.diagnostics.push(DiagnosticEntry {
+                            error_code: "RTS-E0801".to_string(),
+                            category: DiagnosticCategory::BaremetalContractViolation,
+                            file: self.file_path.clone(),
+                            span: *span,
+                            ast_node: format!("BaremetalHostedIO({}::{})", namespace, called_fn),
+                            message: format!(
+                                "Bare-metal function '{}' cannot call hosted libc I/O '{}::{}' (--target=baremetal forbids stdlib/libc; write to UART via 'cap PortIO<0x3F8>' instead).",
+                                func.name, namespace, called_fn
+                            ),
+                            deterministic_fixes: vec![],
+                        });
+                    }
+
+                    let short_callee = called_fn
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(called_fn.as_str());
+                    if sym_table.fn_is_interrupt_handler.contains(short_callee) {
+                        self.diagnostics.push(DiagnosticEntry {
+                            error_code: "RTS-E0802".to_string(),
+                            category: DiagnosticCategory::BaremetalContractViolation,
+                            file: self.file_path.clone(),
+                            span: *span,
+                            ast_node: format!("DirectInterruptCall({})", called_fn),
+                            message: format!(
+                                "Function '{}' cannot directly call '@interrupt_handler' function '{}'. Register it via 'InterruptTable::register_handler(vec, {})'.",
+                                func.name, called_fn, short_callee
+                            ),
+                            deterministic_fixes: vec![],
+                        });
+                    }
 
                     if !is_valid_builtin_call && !is_defined_fn && !is_unflattened_ext_mod {
                         let disp_call = if namespace == "self" {
@@ -2190,34 +2838,48 @@ impl SemanticAnalyzer {
                 if let Some(TypeExpr::Primitive(rec_prim)) =
                     self.infer_expr_type(env, sym_table, receiver)
                 {
-                    if rec_prim == PrimitiveType::Str {
+                    if rec_prim == PrimitiveType::Str || rec_prim == PrimitiveType::StrView {
+                        let is_str_like = |t: &TypeExpr| {
+                            matches!(
+                                t,
+                                TypeExpr::Primitive(
+                                    PrimitiveType::Str
+                                        | PrimitiveType::StrView
+                                        | PrimitiveType::String
+                                )
+                            )
+                        };
                         match method.as_str() {
-                            "len" => {
+                            "len" | "is_empty" | "as_view" | "to_string" => {
                                 if !args.is_empty() {
                                     self.diagnostics.push(DiagnosticEntry {
                                         error_code: "RTS-E0301".to_string(),
                                         category: DiagnosticCategory::TypeMismatch,
                                         file: self.file_path.clone(),
                                         span: *span,
-                                        ast_node: "StrMethodArity(len)".to_string(),
+                                        ast_node: format!("StrMethodArity({})", method),
                                         message: format!(
-                                            "Method '.len()' on 'str' expects 0 arguments, got {}.",
+                                            "Method '.{}()' on '{}' expects 0 arguments, got {}.",
+                                            method,
+                                            TypeExpr::Primitive(rec_prim),
                                             args.len()
                                         ),
                                         deterministic_fixes: vec![],
                                     });
                                 }
                             }
-                            "byte_at" => {
+                            "byte_at" | "slice_from" => {
                                 if args.len() != 1 {
                                     self.diagnostics.push(DiagnosticEntry {
                                         error_code: "RTS-E0301".to_string(),
                                         category: DiagnosticCategory::TypeMismatch,
                                         file: self.file_path.clone(),
                                         span: *span,
-                                        ast_node: "StrMethodArity(byte_at)".to_string(),
+                                        ast_node: format!("StrMethodArity({})", method),
                                         message: format!(
-                                            "Method '.byte_at(idx)' on 'str' expects 1 integer argument, got {}.",
+                                            "Method '.{}(idx)' on '{}' expects 1 integer argument, got {}.",
+                                            method,
+                                            TypeExpr::Primitive(rec_prim),
                                             args.len()
                                         ),
                                         deterministic_fixes: vec![],
@@ -2232,10 +2894,81 @@ impl SemanticAnalyzer {
                                             category: DiagnosticCategory::TypeMismatch,
                                             file: self.file_path.clone(),
                                             span: *span,
-                                            ast_node: "StrMethodArg(byte_at[0])".to_string(),
+                                            ast_node: format!("StrMethodArg({}[0])", method),
                                             message: format!(
-                                                "Type mismatch in call to '.byte_at()' inside '{}': argument #1 expected 'usize' or integer, but found '{}'.",
-                                                func.name, actual
+                                                "Type mismatch in call to '.{}()' inside '{}': argument #1 expected 'usize' or integer, but found '{}'.",
+                                                method, func.name, actual
+                                            ),
+                                            deterministic_fixes: vec![],
+                                        });
+                                    }
+                                }
+                            }
+                            "slice" => {
+                                if args.len() != 2 {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0301".to_string(),
+                                        category: DiagnosticCategory::TypeMismatch,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: "StrMethodArity(slice)".to_string(),
+                                        message: format!(
+                                            "Method '.slice(start, end)' expects 2 integer arguments, got {}.",
+                                            args.len()
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                } else {
+                                    let exp_usize = TypeExpr::Primitive(PrimitiveType::Usize);
+                                    for (idx, a) in args.iter().enumerate() {
+                                        if let Some(actual) = self.infer_expr_type(env, sym_table, a)
+                                        {
+                                            if !Self::types_compatible(&exp_usize, &actual) {
+                                                self.diagnostics.push(DiagnosticEntry {
+                                                    error_code: "RTS-E0301".to_string(),
+                                                    category: DiagnosticCategory::TypeMismatch,
+                                                    file: self.file_path.clone(),
+                                                    span: *span,
+                                                    ast_node: format!("StrMethodArg(slice[{}])", idx),
+                                                    message: format!(
+                                                        "Type mismatch in call to '.slice()' inside '{}': argument #{} expected integer, but found '{}'.",
+                                                        func.name, idx + 1, actual
+                                                    ),
+                                                    deterministic_fixes: vec![],
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "starts_with" | "ends_with" | "eq" => {
+                                if args.len() != 1 {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0301".to_string(),
+                                        category: DiagnosticCategory::TypeMismatch,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: format!("StrMethodArity({})", method),
+                                        message: format!(
+                                            "Method '.{}()' expects 1 string argument, got {}.",
+                                            method,
+                                            args.len()
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                } else if let Some(actual) =
+                                    self.infer_expr_type(env, sym_table, &args[0])
+                                {
+                                    if !is_str_like(&actual) {
+                                        self.diagnostics.push(DiagnosticEntry {
+                                            error_code: "RTS-E0301".to_string(),
+                                            category: DiagnosticCategory::TypeMismatch,
+                                            file: self.file_path.clone(),
+                                            span: *span,
+                                            ast_node: format!("StrMethodArg({}[0])", method),
+                                            message: format!(
+                                                "Type mismatch in call to '.{}()' inside '{}': expected 'str', 'StrView', or 'String', but found '{}'.",
+                                                method, func.name, actual
                                             ),
                                             deterministic_fixes: vec![],
                                         });
@@ -2244,12 +2977,116 @@ impl SemanticAnalyzer {
                             }
                             _ => {}
                         }
+                    } else if rec_prim == PrimitiveType::String {
+                        let any_ty = TypeExpr::Named {
+                            name: "_Any".to_string(),
+                            generics: vec![],
+                        };
+                        let mut_expected_args: Option<Vec<TypeExpr>> = match method.as_str() {
+                            "clear" | "free" => Some(vec![]),
+                            "reserve" => Some(vec![TypeExpr::Primitive(PrimitiveType::Usize)]),
+                            "push_byte" => Some(vec![TypeExpr::Primitive(PrimitiveType::U8)]),
+                            "push_str" | "push_view" => Some(vec![any_ty]),
+                            "push_u32" | "push_hex" => {
+                                Some(vec![TypeExpr::Primitive(PrimitiveType::U32)])
+                            }
+                            "push_u64" => Some(vec![TypeExpr::Primitive(PrimitiveType::U64)]),
+                            "push_i32" => Some(vec![TypeExpr::Primitive(PrimitiveType::I32)]),
+                            "push_i64" => Some(vec![TypeExpr::Primitive(PrimitiveType::I64)]),
+                            "push_f32" => Some(vec![
+                                TypeExpr::Primitive(PrimitiveType::F32),
+                                TypeExpr::Primitive(PrimitiveType::U32),
+                            ]),
+                            _ => None,
+                        };
+                        if let Some(exp_tys) = mut_expected_args {
+                            if let Some(root_ident) = Self::extract_root_receiver(receiver) {
+                                if sym_table.consts.contains_key(&root_ident)
+                                    || env.immutable_locals.contains(&root_ident)
+                                    || !env.mutable_bindings.contains(&root_ident)
+                                {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0405".to_string(),
+                                        category: DiagnosticCategory::AliasingViolation,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: format!("StringMut({}.{})", root_ident, method),
+                                        message: format!(
+                                            "Cannot mutate String '{}' via '.{}()' in function '{}'. Declare it with 'let mut' or pass as 'inout'.",
+                                            root_ident, method, func.name
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                }
+                            }
+                            if args.len() != exp_tys.len() {
+                                self.diagnostics.push(DiagnosticEntry {
+                                    error_code: "RTS-E0301".to_string(),
+                                    category: DiagnosticCategory::TypeMismatch,
+                                    file: self.file_path.clone(),
+                                    span: *span,
+                                    ast_node: format!("StringMethodArity({})", method),
+                                    message: format!(
+                                        "String method '.{}()' expects {} argument(s), got {}.",
+                                        method,
+                                        exp_tys.len(),
+                                        args.len()
+                                    ),
+                                    deterministic_fixes: vec![],
+                                });
+                            } else {
+                                for (idx, (a, exp)) in args.iter().zip(exp_tys.iter()).enumerate() {
+                                    if let Some(actual) = self.infer_expr_type(env, sym_table, a) {
+                                        if method == "push_str" || method == "push_view" {
+                                            if !matches!(
+                                                actual,
+                                                TypeExpr::Primitive(
+                                                    PrimitiveType::Str
+                                                        | PrimitiveType::StrView
+                                                        | PrimitiveType::String
+                                                )
+                                            ) {
+                                                self.diagnostics.push(DiagnosticEntry {
+                                                    error_code: "RTS-E0301".to_string(),
+                                                    category: DiagnosticCategory::TypeMismatch,
+                                                    file: self.file_path.clone(),
+                                                    span: *span,
+                                                    ast_node: format!("StringArg({}[{}])", method, idx),
+                                                    message: format!(
+                                                        "Type mismatch in call to '.{}()' inside '{}': expected 'str', 'StrView', or 'String', but found '{}'.",
+                                                        method, func.name, actual
+                                                    ),
+                                                    deterministic_fixes: vec![],
+                                                });
+                                            }
+                                        } else if !Self::types_compatible(exp, &actual) {
+                                            self.diagnostics.push(DiagnosticEntry {
+                                                error_code: "RTS-E0301".to_string(),
+                                                category: DiagnosticCategory::TypeMismatch,
+                                                file: self.file_path.clone(),
+                                                span: *span,
+                                                ast_node: format!("StringArg({}[{}])", method, idx),
+                                                message: format!(
+                                                    "Type mismatch in call to '.{}()' inside '{}': argument #{} expected '{}', but found '{}'.",
+                                                    method, func.name, idx + 1, exp, actual
+                                                ),
+                                                deterministic_fixes: vec![],
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } else if rec_prim.fixed_str_capacity().is_some() {
                         let expected_args: Option<Vec<TypeExpr>> = match method.as_str() {
                             "clear" => Some(vec![]),
+                            "push_byte" => Some(vec![TypeExpr::Primitive(PrimitiveType::U8)]),
                             "push_str" => Some(vec![TypeExpr::Primitive(PrimitiveType::Str)]),
                             "push_u32" | "push_hex" => {
                                 Some(vec![TypeExpr::Primitive(PrimitiveType::U32)])
+                            }
+                            "push_u64" => {
+                                Some(vec![TypeExpr::Primitive(PrimitiveType::U64)])
                             }
                             "push_i32" => Some(vec![TypeExpr::Primitive(PrimitiveType::I32)]),
                             "push_f32" => Some(vec![
@@ -2323,6 +3160,136 @@ impl SemanticAnalyzer {
                     }
                 }
 
+                if let Some(TypeExpr::Named { name, generics }) =
+                    self.infer_expr_type(env, sym_table, receiver)
+                {
+                    if name == "Command" && generics.is_empty() {
+                        if matches!(method.as_str(), "arg" | "output" | "status" | "free") {
+                            if let Some(root_ident) = Self::extract_root_receiver(receiver) {
+                                if sym_table.consts.contains_key(&root_ident)
+                                    || env.immutable_locals.contains(&root_ident)
+                                    || !env.mutable_bindings.contains(&root_ident)
+                                {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0405".to_string(),
+                                        category: DiagnosticCategory::AliasingViolation,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: format!("CommandMut({}.{})", root_ident, method),
+                                        message: format!(
+                                            "Cannot mutate Command '{}' via '.{}()' in function '{}'. Declare it with 'let mut' or pass as 'inout'.",
+                                            root_ident, method, func.name
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if name == "BumpArena" && generics.is_empty() {
+                        if matches!(method.as_str(), "alloc_bytes" | "reset" | "free") {
+                            if let Some(root_ident) = Self::extract_root_receiver(receiver) {
+                                if sym_table.consts.contains_key(&root_ident)
+                                    || env.immutable_locals.contains(&root_ident)
+                                    || !env.mutable_bindings.contains(&root_ident)
+                                {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0405".to_string(),
+                                        category: DiagnosticCategory::AliasingViolation,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: format!("BumpArenaMut({}.{})", root_ident, method),
+                                        message: format!(
+                                            "Cannot mutate BumpArena '{}' via '.{}()' in function '{}'. Declare it with 'let mut' or pass as 'inout'.",
+                                            root_ident, method, func.name
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if name == "Vec" && generics.len() == 1 {
+                        let elem_ty = generics[0].clone();
+                        let is_mut_method = matches!(
+                            method.as_str(),
+                            "push" | "pop" | "set" | "clear" | "reserve" | "free"
+                        );
+                        if is_mut_method {
+                            if let Some(root_ident) = Self::extract_root_receiver(receiver) {
+                                if sym_table.consts.contains_key(&root_ident)
+                                    || env.immutable_locals.contains(&root_ident)
+                                    || !env.mutable_bindings.contains(&root_ident)
+                                {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0405".to_string(),
+                                        category: DiagnosticCategory::AliasingViolation,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: format!("VecMut({}.{})", root_ident, method),
+                                        message: format!(
+                                            "Cannot mutate Vec '{}' via '.{}()' in function '{}'. Declare it with 'let mut' or pass as 'inout'.",
+                                            root_ident, method, func.name
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                }
+                            }
+                        }
+                        let expected_args: Option<Vec<TypeExpr>> = match method.as_str() {
+                            "push" => Some(vec![elem_ty.clone()]),
+                            "pop" | "clear" | "free" | "len" | "capacity" | "is_empty" | "last" => {
+                                Some(vec![])
+                            }
+                            "get" | "reserve" => {
+                                Some(vec![TypeExpr::Primitive(PrimitiveType::Usize)])
+                            }
+                            "set" => Some(vec![
+                                TypeExpr::Primitive(PrimitiveType::Usize),
+                                elem_ty.clone(),
+                            ]),
+                            _ => None,
+                        };
+                        if let Some(exp_tys) = expected_args {
+                            if args.len() != exp_tys.len() {
+                                self.diagnostics.push(DiagnosticEntry {
+                                    error_code: "RTS-E0301".to_string(),
+                                    category: DiagnosticCategory::TypeMismatch,
+                                    file: self.file_path.clone(),
+                                    span: *span,
+                                    ast_node: format!("VecMethodArity({})", method),
+                                    message: format!(
+                                        "Vec method '.{}()' expects {} argument(s), got {}.",
+                                        method,
+                                        exp_tys.len(),
+                                        args.len()
+                                    ),
+                                    deterministic_fixes: vec![],
+                                });
+                            } else {
+                                for (idx, (a, exp)) in args.iter().zip(exp_tys.iter()).enumerate() {
+                                    if let Some(actual) = self.infer_expr_type(env, sym_table, a) {
+                                        if !Self::types_compatible(exp, &actual) {
+                                            self.diagnostics.push(DiagnosticEntry {
+                                                error_code: "RTS-E0301".to_string(),
+                                                category: DiagnosticCategory::TypeMismatch,
+                                                file: self.file_path.clone(),
+                                                span: *span,
+                                                ast_node: format!("VecArg({}[{}])", method, idx),
+                                                message: format!(
+                                                    "Type mismatch in call to '.{}()' on 'Vec<{}>' inside '{}': argument #{} expected '{}', but found '{}'.",
+                                                    method, elem_ty, func.name, idx + 1, exp, actual
+                                                ),
+                                                deterministic_fixes: vec![],
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if let Some(root_ident) = Self::extract_root_receiver(receiver) {
                     // Verifica RTS-E0501 (ArenaLifetimeEscape) em métodos `.push(...)`, `.store(...)`, `.insert(...)`
                     // quando uma Arena superior (`LevelArena` Rank=2 ou `StaticArena` Rank=3) recebe dados de uma Arena inferior (`FrameArena` Rank=1)
@@ -2384,6 +3351,13 @@ impl SemanticAnalyzer {
                                             | CapabilityKind::AudioDevice
                                             | CapabilityKind::Network
                                     );
+                                let read_cr3_ok = method == "read_cr3"
+                                    && matches!(
+                                        cap_spec.kind,
+                                        CapabilityKind::CpuControl | CapabilityKind::PageTableRoot
+                                    );
+                                let write_raw_ok = method == "write_raw"
+                                    && cap_spec.kind == CapabilityKind::UserSyscall;
                                 if cap_spec.kind == CapabilityKind::SqlRead
                                     && req_cap.kind == CapabilityKind::SqlWrite
                                 {
@@ -2408,6 +3382,8 @@ impl SemanticAnalyzer {
                                         ],
                                     });
                                 } else if !close_ok
+                                    && !read_cr3_ok
+                                    && !write_raw_ok
                                     && !Self::receiver_cap_matches_method(
                                         &cap_spec.kind,
                                         &req_cap.kind,
@@ -2434,24 +3410,51 @@ impl SemanticAnalyzer {
                                 }
                             }
                             None => {
-                                let fixes = Self::build_fixes_for_violation(
-                                    func,
-                                    &root_ident,
-                                    &req_cap,
-                                    span.line_start,
+                                let is_builtin_vec_or_arena_method = matches!(
+                                    self.infer_expr_type(env, sym_table, receiver),
+                                    Some(TypeExpr::Named { name, .. })
+                                        if name == "Vec" || name == "BumpArena"
                                 );
-                                self.diagnostics.push(DiagnosticEntry {
-                                    error_code: "RTS-E0402".to_string(),
-                                    category: DiagnosticCategory::CapabilityViolation,
-                                    file: self.file_path.clone(),
-                                    span: *span,
-                                    ast_node: format!("MethodCall({}.{})", root_ident, method),
-                                    message: format!(
-                                        "Function '{}' invoked privileged capability method '{}.{}()' on non-capability receiver '{}'. Hardware, Arena, Network, and SQL methods require an explicit 'cap {}' token parameter.",
-                                        func.name, root_ident, method, root_ident, req_cap
-                                    ),
-                                    deterministic_fixes: fixes,
-                                });
+                                if is_builtin_vec_or_arena_method {
+                                    // `Vec<T>.push(...)` e `BumpArena.*` são tipos dinâmicos da stdlib, não capabilities de FrameArena
+                                } else if matches!(
+                                    req_cap.kind,
+                                    CapabilityKind::CpuControl
+                                        | CapabilityKind::PageTableRoot
+                                        | CapabilityKind::InterruptTable
+                                ) {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0804".to_string(),
+                                        category: DiagnosticCategory::BaremetalContractViolation,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: format!("BaremetalUnprivilegedOp({}.{})", root_ident, method),
+                                        message: format!(
+                                            "Privileged CPU/MMU/IDT operation '{}.{}()' inside '{}' requires an explicit 'cap {}' token.",
+                                            root_ident, method, func.name, req_cap
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                } else {
+                                    let fixes = Self::build_fixes_for_violation(
+                                        func,
+                                        &root_ident,
+                                        &req_cap,
+                                        span.line_start,
+                                    );
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0402".to_string(),
+                                        category: DiagnosticCategory::CapabilityViolation,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: format!("MethodCall({}.{})", root_ident, method),
+                                        message: format!(
+                                            "Function '{}' invoked privileged capability method '{}.{}()' on non-capability receiver '{}'. Hardware, Arena, Network, and SQL methods require an explicit 'cap {}' token parameter.",
+                                            func.name, root_ident, method, root_ident, req_cap
+                                        ),
+                                        deterministic_fixes: fixes,
+                                    });
+                                }
                             }
                         }
                     }
@@ -2523,9 +3526,89 @@ impl SemanticAnalyzer {
                 self.check_expr(func, env, sym_table, receiver);
                 self.check_expr(func, env, sym_table, index);
             }
-            Expr::EnumConstructor { payload, .. } => {
+            Expr::EnumConstructor {
+                enum_name,
+                variant,
+                payload,
+                span,
+            } => {
                 if let Some(inner) = payload {
                     self.check_expr(func, env, sym_table, inner);
+                }
+                if let Some(en) = enum_name {
+                    if let Some(variants) = sym_table.enums.get(en) {
+                        match variants.iter().find(|(v, _)| v == variant) {
+                            Some((_, Some(expected_payload))) => match payload {
+                                Some(actual_expr) => {
+                                    if let Some(actual_ty) =
+                                        self.infer_expr_type(env, sym_table, actual_expr)
+                                    {
+                                        if !Self::types_compatible(expected_payload, &actual_ty) {
+                                            self.diagnostics.push(DiagnosticEntry {
+                                                error_code: "RTS-E0301".to_string(),
+                                                category: DiagnosticCategory::TypeMismatch,
+                                                file: self.file_path.clone(),
+                                                span: *span,
+                                                ast_node: format!(
+                                                    "EnumConstructor({}::{})",
+                                                    en, variant
+                                                ),
+                                                message: format!(
+                                                    "Payload type mismatch in '{}::{}' inside '{}': expected '{}', but found '{}'.",
+                                                    en, variant, func.name, expected_payload, actual_ty
+                                                ),
+                                                deterministic_fixes: vec![],
+                                            });
+                                        }
+                                    }
+                                }
+                                None => {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0301".to_string(),
+                                        category: DiagnosticCategory::TypeMismatch,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: format!("EnumConstructor({}::{})", en, variant),
+                                        message: format!(
+                                            "Enum variant '{}::{}' in '{}' requires a payload of type '{}'.",
+                                            en, variant, func.name, expected_payload
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                }
+                            },
+                            Some((_, None)) => {
+                                if payload.is_some() {
+                                    self.diagnostics.push(DiagnosticEntry {
+                                        error_code: "RTS-E0301".to_string(),
+                                        category: DiagnosticCategory::TypeMismatch,
+                                        file: self.file_path.clone(),
+                                        span: *span,
+                                        ast_node: format!("EnumConstructor({}::{})", en, variant),
+                                        message: format!(
+                                            "Enum variant '{}::{}' in '{}' takes no payload.",
+                                            en, variant, func.name
+                                        ),
+                                        deterministic_fixes: vec![],
+                                    });
+                                }
+                            }
+                            None => {
+                                self.diagnostics.push(DiagnosticEntry {
+                                    error_code: "RTS-E0301".to_string(),
+                                    category: DiagnosticCategory::TypeMismatch,
+                                    file: self.file_path.clone(),
+                                    span: *span,
+                                    ast_node: format!("EnumConstructor({}::{})", en, variant),
+                                    message: format!(
+                                        "Unknown enum variant '{}::{}' in '{}'.",
+                                        en, variant, func.name
+                                    ),
+                                    deterministic_fixes: vec![],
+                                });
+                            }
+                        }
+                    }
                 }
             }
             Expr::Binary {
@@ -2663,6 +3746,7 @@ impl SemanticAnalyzer {
             | Expr::FloatLit(_, _)
             | Expr::BoolLit(_, _)
             | Expr::StringLit(_, _)
+            | Expr::NullLit(_)
             | Expr::Ident(_, _) => {}
         }
     }
@@ -2733,6 +3817,58 @@ impl SemanticAnalyzer {
             (TypeExpr::Result(ok1, err1), TypeExpr::Result(ok2, err2)) => {
                 Self::types_compatible(ok1, ok2) && Self::types_compatible(err1, err2)
             }
+            (
+                TypeExpr::RawPtr {
+                    is_mut: exp_mut,
+                    inner: exp_inner,
+                },
+                TypeExpr::RawPtr {
+                    is_mut: act_mut,
+                    inner: act_inner,
+                },
+            ) => {
+                // `null` (`*mut _Any`) e compativel com qualquer ponteiro; `*mut T` coage para `*T`
+                let is_null_any = matches!(
+                    act_inner.as_ref(),
+                    TypeExpr::Named { name, .. } if name == "_Any"
+                ) || matches!(
+                    exp_inner.as_ref(),
+                    TypeExpr::Named { name, .. } if name == "_Any"
+                );
+                let mut_ok = !*exp_mut || *act_mut || is_null_any;
+                mut_ok && Self::types_compatible(exp_inner, act_inner)
+            }
+            (
+                TypeExpr::Named {
+                    name: n1,
+                    generics: g1,
+                },
+                TypeExpr::Named {
+                    name: n2,
+                    generics: g2,
+                },
+            ) if n1 == n2 && g1.len() == g2.len() => g1
+                .iter()
+                .zip(g2.iter())
+                .all(|(a, b)| Self::types_compatible(a, b)),
+            (
+                TypeExpr::FnPtr {
+                    params: p1,
+                    return_type: r1,
+                },
+                TypeExpr::FnPtr {
+                    params: p2,
+                    return_type: r2,
+                },
+            ) => {
+                p1.len() == p2.len()
+                    && p1.iter().zip(p2.iter()).all(|(a, b)| Self::types_compatible(a, b))
+                    && match (r1, r2) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Self::types_compatible(a, b),
+                        _ => false,
+                    }
+            }
             (TypeExpr::Capability(c1), TypeExpr::Capability(c2)) => {
                 let kinds_ok = c1.kind == c2.kind
                     || (c1.kind == CapabilityKind::ReadSlice
@@ -2788,9 +3924,21 @@ impl SemanticAnalyzer {
                     )
                 )
             }
-            BinaryOp::Eq
-            | BinaryOp::NotEq
-            | BinaryOp::Lt
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                let is_str_family = |t: &TypeExpr| {
+                    matches!(
+                        t,
+                        TypeExpr::Primitive(
+                            PrimitiveType::Str | PrimitiveType::StrView | PrimitiveType::String
+                        )
+                    )
+                };
+                if is_str_family(lt) && is_str_family(rt) {
+                    return true;
+                }
+                Self::types_compatible(lt, rt)
+            }
+            BinaryOp::Lt
             | BinaryOp::LtEq
             | BinaryOp::Gt
             | BinaryOp::GtEq => Self::types_compatible(lt, rt),
@@ -2808,11 +3956,41 @@ impl SemanticAnalyzer {
             Expr::FloatLit(_, _) => Some(TypeExpr::Primitive(PrimitiveType::F32)),
             Expr::BoolLit(_, _) => Some(TypeExpr::Primitive(PrimitiveType::Bool)),
             Expr::StringLit(_, _) => Some(TypeExpr::Primitive(PrimitiveType::Str)),
+            Expr::NullLit(_) => Some(TypeExpr::RawPtr {
+                is_mut: true,
+                inner: Box::new(TypeExpr::Named {
+                    name: "_Any".to_string(),
+                    generics: vec![],
+                }),
+            }),
             Expr::Ident(name, _) => env
                 .local_var_types
                 .get(name)
                 .cloned()
-                .or_else(|| sym_table.consts.get(name).cloned()),
+                .or_else(|| sym_table.consts.get(name).cloned())
+                .or_else(|| {
+                    if sym_table.functions.contains_key(name)
+                        || sym_table.fn_param_types.contains_key(name)
+                    {
+                        let params = sym_table
+                            .fn_param_types
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_default();
+                        let ret = sym_table
+                            .fn_return_types
+                            .get(name)
+                            .cloned()
+                            .flatten()
+                            .map(Box::new);
+                        Some(TypeExpr::FnPtr {
+                            params,
+                            return_type: ret,
+                        })
+                    } else {
+                        None
+                    }
+                }),
             Expr::Cast { target_type, .. } => Some(target_type.clone()),
             Expr::Unary { op, expr: inner, .. } => match op {
                 UnaryOp::Not => Some(TypeExpr::Primitive(PrimitiveType::Bool)),
@@ -2823,6 +4001,23 @@ impl SemanticAnalyzer {
                     } else {
                         self.infer_expr_type(env, sym_table, inner)
                     }
+                }
+                UnaryOp::Deref => match self.infer_expr_type(env, sym_table, inner) {
+                    Some(TypeExpr::RawPtr { inner: pointee, .. }) => Some(*pointee),
+                    _ => None,
+                },
+                UnaryOp::AddrOf => self
+                    .infer_expr_type(env, sym_table, inner)
+                    .map(|t| TypeExpr::RawPtr {
+                        is_mut: false,
+                        inner: Box::new(t),
+                    }),
+                UnaryOp::AddrOfMut => {
+                    self.infer_expr_type(env, sym_table, inner)
+                        .map(|t| TypeExpr::RawPtr {
+                            is_mut: true,
+                            inner: Box::new(t),
+                        })
                 }
             },
             Expr::TryOp { expr: inner, .. } => {
@@ -2840,6 +4035,15 @@ impl SemanticAnalyzer {
             Expr::Index { receiver, .. } => {
                 match self.infer_expr_type(env, sym_table, receiver) {
                     Some(TypeExpr::Array(inner, _)) => return Some(*inner),
+                    Some(TypeExpr::RawPtr { inner, .. }) => return Some(*inner),
+                    Some(TypeExpr::Named { name, generics })
+                        if name == "Vec" && generics.len() == 1 =>
+                    {
+                        return Some(generics[0].clone());
+                    }
+                    Some(TypeExpr::Primitive(
+                        PrimitiveType::Str | PrimitiveType::StrView | PrimitiveType::String,
+                    )) => return Some(TypeExpr::Primitive(PrimitiveType::U8)),
                     Some(TypeExpr::Capability(cap)) => {
                         if let Some(elem_ty) = cap.slice_element_type() {
                             return Some(elem_ty);
@@ -2888,14 +4092,45 @@ impl SemanticAnalyzer {
                 if let Some(TypeExpr::Primitive(rec_prim)) =
                     self.infer_expr_type(env, sym_table, receiver)
                 {
-                    if rec_prim == PrimitiveType::Str {
+                    if rec_prim == PrimitiveType::Str || rec_prim == PrimitiveType::StrView {
                         match method.as_str() {
                             "len" => {
                                 return Some(TypeExpr::Primitive(PrimitiveType::Usize));
                             }
+                            "is_empty" | "starts_with" | "ends_with" | "eq" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Bool));
+                            }
                             "byte_at" => {
                                 return Some(TypeExpr::Primitive(PrimitiveType::U8));
                             }
+                            "slice" | "slice_from" | "as_view" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::StrView));
+                            }
+                            "to_string" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::String));
+                            }
+                            _ => {}
+                        }
+                    } else if rec_prim == PrimitiveType::String {
+                        match method.as_str() {
+                            "len" | "capacity" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Usize));
+                            }
+                            "is_empty" | "starts_with" | "ends_with" | "eq" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Bool));
+                            }
+                            "byte_at" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::U8));
+                            }
+                            "as_str" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Str));
+                            }
+                            "as_view" | "slice" | "slice_from" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::StrView));
+                            }
+                            "clear" | "free" | "reserve" | "push_byte" | "push_str"
+                            | "push_view" | "push_u32" | "push_u64" | "push_i32" | "push_i64"
+                            | "push_hex" | "push_f32" => return None,
                             _ => {}
                         }
                     } else if rec_prim.fixed_str_capacity().is_some() {
@@ -2906,8 +4141,110 @@ impl SemanticAnalyzer {
                             "as_str" => {
                                 return Some(TypeExpr::Primitive(PrimitiveType::Str));
                             }
-                            "clear" | "push_str" | "push_u32" | "push_i32" | "push_hex"
-                            | "push_f32" => return None,
+                            "clear" | "push_byte" | "push_str" | "push_u32" | "push_u64"
+                            | "push_i32" | "push_hex" | "push_f32" => return None,
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(TypeExpr::Named { name, generics }) =
+                    self.infer_expr_type(env, sym_table, receiver)
+                {
+                    if name == "ThreadHandle" && generics.is_empty() {
+                        if method == "join" {
+                            return Some(TypeExpr::Primitive(PrimitiveType::Bool));
+                        }
+                    }
+                    if name == "AtomicU32" && generics.is_empty() {
+                        match method.as_str() {
+                            "load" | "fetch_add" | "fetch_sub" | "swap" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::U32));
+                            }
+                            "compare_exchange" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Bool));
+                            }
+                            "store" => return None,
+                            _ => {}
+                        }
+                    }
+                    if name == "AtomicU64" && generics.is_empty() {
+                        match method.as_str() {
+                            "load" | "fetch_add" | "fetch_sub" | "swap" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::U64));
+                            }
+                            "compare_exchange" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Bool));
+                            }
+                            "store" => return None,
+                            _ => {}
+                        }
+                    }
+                    if name == "AtomicBool" && generics.is_empty() {
+                        match method.as_str() {
+                            "load" | "swap" | "compare_exchange" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Bool));
+                            }
+                            "store" => return None,
+                            _ => {}
+                        }
+                    }
+                    if name == "Mutex" && generics.is_empty() {
+                        match method.as_str() {
+                            "try_lock" => return Some(TypeExpr::Primitive(PrimitiveType::Bool)),
+                            "init" | "lock" | "unlock" | "destroy" => return None,
+                            _ => {}
+                        }
+                    }
+                    if name == "Condvar" && generics.is_empty() {
+                        match method.as_str() {
+                            "init" | "wait" | "notify_one" | "notify_all" | "destroy" => {
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if name == "Command" && generics.is_empty() {
+                        match method.as_str() {
+                            "status" | "last_exit_code" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::I32));
+                            }
+                            "output" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::String));
+                            }
+                            "arg" | "free" => return None,
+                            _ => {}
+                        }
+                    }
+                    if name == "BumpArena" && generics.is_empty() {
+                        match method.as_str() {
+                            "alloc_bytes" => {
+                                return Some(TypeExpr::RawPtr {
+                                    is_mut: true,
+                                    inner: Box::new(TypeExpr::Primitive(PrimitiveType::U8)),
+                                });
+                            }
+                            "used" | "capacity" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Usize));
+                            }
+                            "reset" | "free" => return None,
+                            _ => {}
+                        }
+                    }
+                    if name == "Vec" && generics.len() == 1 {
+                        let elem_ty = generics[0].clone();
+                        match method.as_str() {
+                            "len" | "capacity" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Usize));
+                            }
+                            "is_empty" => {
+                                return Some(TypeExpr::Primitive(PrimitiveType::Bool));
+                            }
+                            "get" | "pop" | "last" => {
+                                return Some(elem_ty);
+                            }
+                            "push" | "set" | "clear" | "reserve" | "free" => {
+                                return None;
+                            }
                             _ => {}
                         }
                     }
@@ -2941,6 +4278,7 @@ impl SemanticAnalyzer {
             Expr::StaticCall {
                 namespace,
                 func: called_fn,
+                type_args,
                 args,
                 ..
             } => {
@@ -2968,11 +4306,27 @@ impl SemanticAnalyzer {
                     })));
                 }
                 if namespace == "self" {
+                    if let Some(TypeExpr::FnPtr { return_type, .. }) =
+                        env.local_var_types.get(called_fn)
+                    {
+                        return return_type.as_deref().cloned();
+                    }
                     match called_fn.as_str() {
                         "vec2" => return Some(TypeExpr::Math(MathType::Vec2)),
                         "vec3" => return Some(TypeExpr::Math(MathType::Vec3)),
                         "vec4" => return Some(TypeExpr::Math(MathType::Vec4)),
                         "quat" => return Some(TypeExpr::Math(MathType::Quat)),
+                        "alloc" | "realloc" => {
+                            let inner = type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(TypeExpr::Primitive(PrimitiveType::U8));
+                            return Some(TypeExpr::RawPtr {
+                                is_mut: true,
+                                inner: Box::new(inner),
+                            });
+                        }
+                        "free" => return None,
                         _ => {}
                     }
                 }
@@ -2981,6 +4335,23 @@ impl SemanticAnalyzer {
                         "addr_of" | "slice_ptr" | "alloc_aligned" => {
                             Some(TypeExpr::Primitive(PrimitiveType::U64))
                         }
+                        "alloc" | "realloc" | "arena_alloc" => {
+                            let inner = type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(TypeExpr::Primitive(PrimitiveType::U8));
+                            Some(TypeExpr::RawPtr {
+                                is_mut: true,
+                                inner: Box::new(inner),
+                            })
+                        }
+                        "alloc_bytes" => Some(TypeExpr::RawPtr {
+                            is_mut: true,
+                            inner: Box::new(TypeExpr::Primitive(PrimitiveType::U8)),
+                        }),
+                        "size_of" => Some(TypeExpr::Primitive(PrimitiveType::Usize)),
+                        "is_null" => Some(TypeExpr::Primitive(PrimitiveType::Bool)),
+                        "free" => None,
                         "f32_from_bits" => Some(TypeExpr::Primitive(PrimitiveType::F32)),
                         "f32_to_bits" => Some(TypeExpr::Primitive(PrimitiveType::U32)),
                         "str_len" => Some(TypeExpr::Primitive(PrimitiveType::Usize)),
@@ -2995,7 +4366,7 @@ impl SemanticAnalyzer {
                 };
                 let is_builtin_ns = matches!(
                     namespace.as_str(),
-                    "io" | "math" | "core" | "mem" | "time" | "physics" | "net" | "fs"
+                    "io" | "math" | "core" | "mem" | "time" | "physics" | "net" | "fs" | "env" | "process" | "Command" | "thread" | "atomic" | "AtomicU32" | "AtomicU64" | "AtomicBool" | "Mutex" | "Condvar"
                 );
                 let lookup_key = if sym_table.fn_return_types.contains_key(&qualified_key)
                     || is_builtin_ns
@@ -3125,7 +4496,8 @@ impl SemanticAnalyzer {
                 "PWMPin",
                 Some(CapGenericArg::HardwareAddress(4)),
             )),
-            "push" | "alloc" | "alloc_handle" | "push_handle" | "spawn_temp" | "alloc_slice" => {
+            "push" | "alloc" | "alloc_handle" | "push_handle" | "spawn_temp" | "alloc_slice"
+            | "alloc_column" => {
                 Some(CapabilitySpec::from_name_and_arg(
                     "FrameArena",
                     Some(CapGenericArg::TypeName("Event".to_string())),
@@ -3235,6 +4607,45 @@ impl SemanticAnalyzer {
             }
             "tick_frame_fps" | "last_frame_ms" => {
                 Some(CapabilitySpec::from_name_and_arg("MonotonicClock", None))
+            }
+            "out_u8" | "in_u8" | "out_u16" | "in_u16" | "out_u32" | "in_u32" => {
+                Some(CapabilitySpec::from_name_and_arg(
+                    "PortIO",
+                    Some(CapGenericArg::HardwareAddress(0x3F8)),
+                ))
+            }
+            "read_u8_volatile"
+            | "write_u8_volatile"
+            | "read_u32_volatile"
+            | "write_u32_volatile"
+            | "read_u64_volatile"
+            | "write_u64_volatile" => Some(CapabilitySpec::from_name_and_arg(
+                "MmioRegion",
+                Some(CapGenericArg::HardwareAddress(0xFEE00000)),
+            )),
+            "cli" | "sti" | "hlt" | "breakpoint" | "barrier" | "prepare_task_stack"
+            | "switch_task" | "init_syscall" | "enter_user_mode" | "finish_user_mode"
+            | "set_kernel_stack" | "proc_kstack_top" | "prepare_user_frame"
+            | "run_user_frame" | "resume_user_frame" | "syscall_frame_rsp"
+            | "read_cr2" | "read_cr3" | "rdtsc"
+            | "read_msr" | "write_msr"
+            | "atomic_cmpxchg_u64" | "smp_mailbox_addr" | "smp_ap_entry_addr"
+            | "current_cpu_id" | "smp_ring3_cfg_addr" => {
+                Some(CapabilitySpec::from_name_and_arg("CpuControl", None))
+            }
+            "register_handler" | "register_preempt_handler" | "load" => {
+                Some(CapabilitySpec::from_name_and_arg("InterruptTable", None))
+            }
+            "current_root_phys" | "switch_root_phys" | "invlpg" | "read_phys_u64"
+            | "write_phys_u64" | "zero_phys_page" | "read_virt_u64" | "write_virt_u64"
+            | "read_virt_u8" | "read_phys_u8" | "write_phys_u8" => {
+                Some(CapabilitySpec::from_name_and_arg("PageTableRoot", None))
+            }
+            "put_pixel" | "fill_rect" => {
+                Some(CapabilitySpec::from_name_and_arg("Framebuffer", None))
+            }
+            "write" | "get_ticks" | "get_pid" | "exit" | "call" | "call_str" => {
+                Some(CapabilitySpec::from_name_and_arg("UserSyscall", None))
             }
             _ => None,
         }
@@ -3396,7 +4807,9 @@ impl SemanticAnalyzer {
     ) -> Option<Option<TypeExpr>> {
         let b = Some(Some(TypeExpr::Primitive(PrimitiveType::Bool)));
         let i = Some(Some(TypeExpr::Primitive(PrimitiveType::I32)));
+        let u8_t = Some(Some(TypeExpr::Primitive(PrimitiveType::U8)));
         let u16_t = Some(Some(TypeExpr::Primitive(PrimitiveType::U16)));
+        let u32_t = Some(Some(TypeExpr::Primitive(PrimitiveType::U32)));
         let u64_t = Some(Some(TypeExpr::Primitive(PrimitiveType::U64)));
         let usize_t = Some(Some(TypeExpr::Primitive(PrimitiveType::Usize)));
         let f = Some(Some(TypeExpr::Primitive(PrimitiveType::F32)));
@@ -3472,8 +4885,18 @@ impl SemanticAnalyzer {
                 | "exists"
                 | "write_raw_slice"
                 | "write_raw_len"
-                | "load_image_rgba",
+                | "load_image_rgba"
+                | "write_string"
+                | "write_bytes"
+                | "remove_file",
             ) => b,
+            (CapabilityKind::FileSystem, "read_to_string") => {
+                Some(Some(TypeExpr::Primitive(PrimitiveType::String)))
+            }
+            (CapabilityKind::FileSystem, "read_to_bytes") => Some(Some(TypeExpr::Named {
+                name: "Vec".to_string(),
+                generics: vec![TypeExpr::Primitive(PrimitiveType::U8)],
+            })),
             (CapabilityKind::FileSystem, "read_raw" | "file_size") => u64_t,
             (CapabilityKind::FileSystem, "read_text" | "read_raw_slice" | "list_dir") => usize_t,
             (
@@ -3506,6 +4929,55 @@ impl SemanticAnalyzer {
             (CapabilityKind::Network, "local_port" | "udp_last_peer_port") => u16_t,
             (CapabilityKind::Network, "close_socket") => v,
             (CapabilityKind::Clock, "tick_frame_fps" | "last_frame_ms") => f,
+            (CapabilityKind::PortIO, "in_u8") => u8_t,
+            (CapabilityKind::PortIO, "in_u16") => u16_t,
+            (CapabilityKind::PortIO, "in_u32") => u32_t,
+            (CapabilityKind::PortIO, "out_u8" | "out_u16" | "out_u32") => v,
+            (CapabilityKind::MmioRegion, "read_u8_volatile") => u8_t,
+            (CapabilityKind::MmioRegion, "read_u32_volatile") => u32_t,
+            (CapabilityKind::MmioRegion, "read_u64_volatile") => u64_t,
+            (
+                CapabilityKind::MmioRegion,
+                "write_u8_volatile" | "write_u32_volatile" | "write_u64_volatile",
+            ) => v,
+            (
+                CapabilityKind::CpuControl,
+                "read_cr2" | "read_cr3" | "rdtsc" | "read_msr" | "prepare_task_stack"
+                | "enter_user_mode" | "proc_kstack_top" | "prepare_user_frame"
+                | "run_user_frame" | "syscall_frame_rsp"
+                | "atomic_cmpxchg_u64" | "smp_mailbox_addr" | "smp_ap_entry_addr"
+                | "current_cpu_id" | "smp_ring3_cfg_addr",
+            ) => u64_t,
+            (
+                CapabilityKind::CpuControl,
+                "cli" | "sti" | "hlt" | "breakpoint" | "barrier" | "write_msr" | "switch_task"
+                | "init_syscall" | "finish_user_mode" | "set_kernel_stack"
+                | "resume_user_frame",
+            ) => v,
+            (
+                CapabilityKind::PageTableRoot,
+                "current_root_phys" | "read_cr3" | "read_phys_u64" | "read_virt_u64",
+            ) => u64_t,
+            (CapabilityKind::PageTableRoot, "read_virt_u8" | "read_phys_u8") => u8_t,
+            (
+                CapabilityKind::PageTableRoot,
+                "switch_root_phys"
+                | "invlpg"
+                | "write_phys_u64"
+                | "zero_phys_page"
+                | "write_virt_u64"
+                | "write_phys_u8",
+            ) => v,
+            (
+                CapabilityKind::InterruptTable,
+                "register_handler" | "register_preempt_handler" | "load",
+            ) => v,
+            (CapabilityKind::Framebuffer, "put_pixel" | "fill_rect") => v,
+            (
+                CapabilityKind::UserSyscall,
+                "write" | "write_raw" | "get_ticks" | "get_pid" | "call" | "call_str",
+            ) => u64_t,
+            (CapabilityKind::UserSyscall, "exit") => v,
             _ => None,
         }
     }
@@ -3531,8 +5003,260 @@ impl SemanticAnalyzer {
         let u8_ty = TypeExpr::Primitive(PrimitiveType::U8);
         let u16_ty = TypeExpr::Primitive(PrimitiveType::U16);
         let u32_ty = TypeExpr::Primitive(PrimitiveType::U32);
+        let u64_ty = TypeExpr::Primitive(PrimitiveType::U64);
         let usize_ty = TypeExpr::Primitive(PrimitiveType::Usize);
         let f32_ty = TypeExpr::Primitive(PrimitiveType::F32);
+
+        if rec_cap.kind == CapabilityKind::InterruptTable {
+            match method {
+                "register_handler" => {
+                    if args.len() != 2 {
+                        self.diagnostics.push(DiagnosticEntry {
+                            error_code: "RTS-E0301".to_string(),
+                            category: DiagnosticCategory::TypeMismatch,
+                            file: self.file_path.clone(),
+                            span,
+                            ast_node: "HalArity(register_handler)".to_string(),
+                            message: format!(
+                                "Method 'InterruptTable::register_handler()' in '{}' expected 2 arguments (vector, @interrupt_handler fn), found {}.",
+                                func.name, args.len()
+                            ),
+                            deterministic_fixes: vec![],
+                        });
+                        return;
+                    }
+                    if let Some(vec_ty) = self.infer_expr_type(env, sym_table, &args[0]) {
+                        if !Self::types_compatible(&u8_ty, &vec_ty) {
+                            self.diagnostics.push(DiagnosticEntry {
+                                error_code: "RTS-E0301".to_string(),
+                                category: DiagnosticCategory::TypeMismatch,
+                                file: self.file_path.clone(),
+                                span,
+                                ast_node: "HalArg(register_handler[0])".to_string(),
+                                message: format!(
+                                    "Interrupt vector #1 in '{}' expected integer 'u8', found '{}'.",
+                                    func.name, vec_ty
+                                ),
+                                deterministic_fixes: vec![],
+                            });
+                        }
+                    }
+                    let is_valid_handler = matches!(
+                        &args[1],
+                        Expr::Ident(hname, _) if sym_table.fn_is_interrupt_handler.contains(hname)
+                    );
+                    if !is_valid_handler {
+                        self.diagnostics.push(DiagnosticEntry {
+                            error_code: "RTS-E0802".to_string(),
+                            category: DiagnosticCategory::BaremetalContractViolation,
+                            file: self.file_path.clone(),
+                            span,
+                            ast_node: "IdtRegisterHandlerArg".to_string(),
+                            message: format!(
+                                "Argument #2 to 'InterruptTable::register_handler()' inside '{}' must be a function annotated with '@interrupt_handler'.",
+                                func.name
+                            ),
+                            deterministic_fixes: vec![],
+                        });
+                    }
+                    return;
+                }
+                "register_preempt_handler" => {
+                    if args.len() != 2 {
+                        self.diagnostics.push(DiagnosticEntry {
+                            error_code: "RTS-E0301".to_string(),
+                            category: DiagnosticCategory::TypeMismatch,
+                            file: self.file_path.clone(),
+                            span,
+                            ast_node: "HalArity(register_preempt_handler)".to_string(),
+                            message: format!(
+                                "Method 'InterruptTable::register_preempt_handler()' in '{}' expected 2 arguments (vector, fn(u64, ...)->u64), found {}.",
+                                func.name, args.len()
+                            ),
+                            deterministic_fixes: vec![],
+                        });
+                        return;
+                    }
+                    if let Some(vec_ty) = self.infer_expr_type(env, sym_table, &args[0]) {
+                        if !Self::types_compatible(&u8_ty, &vec_ty) {
+                            self.diagnostics.push(DiagnosticEntry {
+                                error_code: "RTS-E0301".to_string(),
+                                category: DiagnosticCategory::TypeMismatch,
+                                file: self.file_path.clone(),
+                                span,
+                                ast_node: "HalArg(register_preempt_handler[0])".to_string(),
+                                message: format!(
+                                    "Interrupt vector #1 in '{}' expected integer 'u8', found '{}'.",
+                                    func.name, vec_ty
+                                ),
+                                deterministic_fixes: vec![],
+                            });
+                        }
+                    }
+                    let is_valid_fn = matches!(
+                        &args[1],
+                        Expr::Ident(hname, _) if sym_table.fn_return_types.contains_key(hname) || sym_table.functions.contains_key(hname)
+                    );
+                    if !is_valid_fn {
+                        self.diagnostics.push(DiagnosticEntry {
+                            error_code: "RTS-E0804".to_string(),
+                            category: DiagnosticCategory::BaremetalContractViolation,
+                            file: self.file_path.clone(),
+                            span,
+                            ast_node: "IdtPreemptHandlerArg".to_string(),
+                            message: format!(
+                                "Argument #2 to 'InterruptTable::register_preempt_handler()' inside '{}' must be a declared function identifier.",
+                                func.name
+                            ),
+                            deterministic_fixes: vec![],
+                        });
+                    }
+                    return;
+                }
+                "load" => {
+                    if args.len() != 1 {
+                        self.diagnostics.push(DiagnosticEntry {
+                            error_code: "RTS-E0301".to_string(),
+                            category: DiagnosticCategory::TypeMismatch,
+                            file: self.file_path.clone(),
+                            span,
+                            ast_node: "HalArity(load)".to_string(),
+                            message: format!(
+                                "Method 'InterruptTable::load()' in '{}' expected 1 argument (cap CpuControl), found {}.",
+                                func.name, args.len()
+                            ),
+                            deterministic_fixes: vec![],
+                        });
+                        return;
+                    }
+                    let is_cpu_cap = matches!(
+                        self.infer_expr_type(env, sym_table, &args[0]),
+                        Some(TypeExpr::Capability(c)) if c.kind == CapabilityKind::CpuControl
+                    );
+                    if !is_cpu_cap {
+                        self.diagnostics.push(DiagnosticEntry {
+                            error_code: "RTS-E0804".to_string(),
+                            category: DiagnosticCategory::BaremetalContractViolation,
+                            file: self.file_path.clone(),
+                            span,
+                            ast_node: "IdtLoadRequiresCpuControl".to_string(),
+                            message: format!(
+                                "Loading IDT via 'InterruptTable::load()' inside '{}' requires 'cap CpuControl'.",
+                                func.name
+                            ),
+                            deterministic_fixes: vec![],
+                        });
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if rec_cap.kind == CapabilityKind::CpuControl && method == "prepare_task_stack" {
+            if args.len() != 3 {
+                self.diagnostics.push(DiagnosticEntry {
+                    error_code: "RTS-E0301".to_string(),
+                    category: DiagnosticCategory::TypeMismatch,
+                    file: self.file_path.clone(),
+                    span,
+                    ast_node: "HalArity(prepare_task_stack)".to_string(),
+                    message: format!(
+                        "Method 'CpuControl::prepare_task_stack()' in '{}' expected 3 arguments (slot: u32, stack_top: u64, entry_fn), found {}.",
+                        func.name, args.len()
+                    ),
+                    deterministic_fixes: vec![],
+                });
+                return;
+            }
+            if let Some(slot_ty) = self.infer_expr_type(env, sym_table, &args[0]) {
+                if !Self::types_compatible(&u32_ty, &slot_ty) {
+                    self.diagnostics.push(DiagnosticEntry {
+                        error_code: "RTS-E0301".to_string(),
+                        category: DiagnosticCategory::TypeMismatch,
+                        file: self.file_path.clone(),
+                        span,
+                        ast_node: "HalArg(prepare_task_stack[0])".to_string(),
+                        message: format!(
+                            "Task slot argument #1 in '{}' expected integer 'u32', found '{}'.",
+                            func.name, slot_ty
+                        ),
+                        deterministic_fixes: vec![],
+                    });
+                }
+            }
+            if let Some(top_ty) = self.infer_expr_type(env, sym_table, &args[1]) {
+                if !Self::types_compatible(&u64_ty, &top_ty) {
+                    self.diagnostics.push(DiagnosticEntry {
+                        error_code: "RTS-E0301".to_string(),
+                        category: DiagnosticCategory::TypeMismatch,
+                        file: self.file_path.clone(),
+                        span,
+                        ast_node: "HalArg(prepare_task_stack[1])".to_string(),
+                        message: format!(
+                            "Task stack_top argument #2 in '{}' expected 'u64', found '{}'.",
+                            func.name, top_ty
+                        ),
+                        deterministic_fixes: vec![],
+                    });
+                }
+            }
+            let valid_fn = matches!(
+                &args[2],
+                Expr::Ident(fname, _) if sym_table.fn_return_types.contains_key(fname) || sym_table.functions.contains_key(fname)
+            );
+            if !valid_fn {
+                self.diagnostics.push(DiagnosticEntry {
+                    error_code: "RTS-E0804".to_string(),
+                    category: DiagnosticCategory::BaremetalContractViolation,
+                    file: self.file_path.clone(),
+                    span,
+                    ast_node: "TaskEntryFnArg".to_string(),
+                    message: format!(
+                        "Argument #3 to 'CpuControl::prepare_task_stack()' inside '{}' must be a declared function identifier.",
+                        func.name
+                    ),
+                    deterministic_fixes: vec![],
+                });
+            }
+            return;
+        }
+        if rec_cap.kind == CapabilityKind::CpuControl && method == "init_syscall" {
+            if args.len() != 1 {
+                self.diagnostics.push(DiagnosticEntry {
+                    error_code: "RTS-E0301".to_string(),
+                    category: DiagnosticCategory::TypeMismatch,
+                    file: self.file_path.clone(),
+                    span,
+                    ast_node: "HalMethodCall".to_string(),
+                    message: format!(
+                        "HAL method 'CpuControl::init_syscall' in '{}' expects 1 argument, found {}.",
+                        func.name,
+                        args.len()
+                    ),
+                    deterministic_fixes: vec![],
+                });
+                return;
+            }
+            let valid_fn = matches!(
+                &args[0],
+                Expr::Ident(fname, _) if sym_table.fn_return_types.contains_key(fname) || sym_table.functions.contains_key(fname)
+            );
+            if !valid_fn {
+                self.diagnostics.push(DiagnosticEntry {
+                    error_code: "RTS-E0804".to_string(),
+                    category: DiagnosticCategory::BaremetalContractViolation,
+                    file: self.file_path.clone(),
+                    span,
+                    ast_node: "SyscallDispatchFnArg".to_string(),
+                    message: format!(
+                        "Argument #1 to 'CpuControl::init_syscall()' inside '{}' must be a declared function identifier.",
+                        func.name
+                    ),
+                    deterministic_fixes: vec![],
+                });
+            }
+            return;
+        }
         let slice_u32_ty = TypeExpr::Capability(CapabilitySpec::from_name_and_arg(
             "ReadSlice",
             Some(CapGenericArg::ElementType(Box::new(u32_ty.clone()))),
@@ -3547,7 +5271,7 @@ impl SemanticAnalyzer {
         ));
         let mut_slice_u8_ty = TypeExpr::Capability(CapabilitySpec::from_name_and_arg(
             "MutSlice",
-            Some(CapGenericArg::ElementType(Box::new(u8_ty))),
+            Some(CapGenericArg::ElementType(Box::new(u8_ty.clone()))),
         ));
         let mut_slice_u16_ty = TypeExpr::Capability(CapabilitySpec::from_name_and_arg(
             "MutSlice",
@@ -3567,6 +5291,89 @@ impl SemanticAnalyzer {
                 CapabilityKind::ScopedArena(_) | CapabilityKind::ReadScopedArena(_),
                 "used_bytes" | "capacity_bytes",
             ) => Some(vec![]),
+            (CapabilityKind::ScopedArena(_), "alloc_column") => Some(vec![usize_ty.clone()]),
+            (CapabilityKind::PortIO, "out_u8") => Some(vec![u16_ty.clone(), u8_ty.clone()]),
+            (CapabilityKind::PortIO, "in_u8" | "in_u16" | "in_u32") => Some(vec![u16_ty.clone()]),
+            (CapabilityKind::PortIO, "out_u16") => Some(vec![u16_ty.clone(), u16_ty.clone()]),
+            (CapabilityKind::PortIO, "out_u32") => Some(vec![u16_ty.clone(), u32_ty.clone()]),
+            (
+                CapabilityKind::MmioRegion,
+                "read_u8_volatile" | "read_u32_volatile" | "read_u64_volatile",
+            ) => Some(vec![u32_ty.clone()]),
+            (CapabilityKind::MmioRegion, "write_u8_volatile") => {
+                Some(vec![u32_ty.clone(), u8_ty.clone()])
+            }
+            (CapabilityKind::MmioRegion, "write_u32_volatile") => {
+                Some(vec![u32_ty.clone(), u32_ty.clone()])
+            }
+            (CapabilityKind::MmioRegion, "write_u64_volatile") => {
+                Some(vec![u32_ty.clone(), u64_ty.clone()])
+            }
+            (
+                CapabilityKind::CpuControl,
+                "cli" | "sti" | "hlt" | "breakpoint" | "barrier" | "read_cr2" | "read_cr3" | "rdtsc",
+            ) => Some(vec![]),
+            (CapabilityKind::CpuControl, "read_msr") => Some(vec![u32_ty.clone()]),
+            (CapabilityKind::CpuControl, "write_msr") => {
+                Some(vec![u32_ty.clone(), u64_ty.clone()])
+            }
+            (CapabilityKind::CpuControl, "switch_task") => {
+                Some(vec![u32_ty.clone(), u32_ty.clone()])
+            }
+            (CapabilityKind::CpuControl, "enter_user_mode") => {
+                Some(vec![u64_ty.clone(), u64_ty.clone()])
+            }
+            (CapabilityKind::CpuControl, "finish_user_mode" | "syscall_frame_rsp" | "smp_mailbox_addr" | "smp_ap_entry_addr" | "current_cpu_id" | "smp_ring3_cfg_addr") => Some(vec![]),
+            (CapabilityKind::CpuControl, "atomic_cmpxchg_u64") => {
+                Some(vec![u64_ty.clone(), u64_ty.clone(), u64_ty.clone()])
+            }
+            (CapabilityKind::CpuControl, "set_kernel_stack" | "run_user_frame" | "resume_user_frame") => {
+                Some(vec![u64_ty.clone()])
+            }
+            (CapabilityKind::CpuControl, "proc_kstack_top") => Some(vec![u32_ty.clone()]),
+            (CapabilityKind::CpuControl, "prepare_user_frame") => {
+                Some(vec![u32_ty.clone(), u64_ty.clone(), u64_ty.clone()])
+            }
+            (CapabilityKind::PageTableRoot, "current_root_phys" | "read_cr3") => Some(vec![]),
+            (
+                CapabilityKind::PageTableRoot,
+                "switch_root_phys" | "invlpg" | "read_virt_u64" | "read_virt_u8",
+            ) => Some(vec![u64_ty.clone()]),
+            (
+                CapabilityKind::PageTableRoot,
+                "read_phys_u64" | "zero_phys_page" | "write_virt_u64" | "read_phys_u8",
+            ) => Some(vec![u64_ty.clone(), u64_ty.clone()]),
+            (CapabilityKind::PageTableRoot, "write_phys_u64") => {
+                Some(vec![u64_ty.clone(), u64_ty.clone(), u64_ty.clone()])
+            }
+            (CapabilityKind::PageTableRoot, "write_phys_u8") => {
+                Some(vec![u64_ty.clone(), u64_ty.clone(), u8_ty.clone()])
+            }
+            (CapabilityKind::UserSyscall, "write") => Some(vec![str_ty.clone()]),
+            (CapabilityKind::UserSyscall, "write_raw") => {
+                Some(vec![u64_ty.clone(), u64_ty.clone()])
+            }
+            (CapabilityKind::UserSyscall, "get_ticks" | "get_pid") => Some(vec![]),
+            (CapabilityKind::UserSyscall, "exit") => Some(vec![u64_ty.clone()]),
+            (CapabilityKind::UserSyscall, "call") => Some(vec![
+                u64_ty.clone(),
+                u64_ty.clone(),
+                u64_ty.clone(),
+                u64_ty.clone(),
+            ]),
+            (CapabilityKind::UserSyscall, "call_str") => {
+                Some(vec![u64_ty.clone(), str_ty.clone(), u64_ty.clone()])
+            }
+            (CapabilityKind::Framebuffer, "put_pixel") => {
+                Some(vec![u32_ty.clone(), u32_ty.clone(), u32_ty.clone()])
+            }
+            (CapabilityKind::Framebuffer, "fill_rect") => Some(vec![
+                u32_ty.clone(),
+                u32_ty.clone(),
+                u32_ty.clone(),
+                u32_ty.clone(),
+                u32_ty.clone(),
+            ]),
             (CapabilityKind::WindowHost, "open_fullscreen" | "open_windowed") => {
                 Some(vec![str_ty.clone(), i32_ty.clone(), i32_ty.clone()])
             }
@@ -3638,9 +5445,34 @@ impl SemanticAnalyzer {
                 "is_key_down" | "was_key_pressed" | "was_gamepad_pressed",
             ) => Some(vec![u32_ty.clone()]),
             (CapabilityKind::InputDevice, "set_vibration") => Some(vec![f32_ty.clone()]),
-            (CapabilityKind::FileSystem, "create_dir" | "exists" | "file_size") => {
-                Some(vec![str_ty.clone()])
-            }
+            (
+                CapabilityKind::FileSystem,
+                "create_dir" | "exists" | "file_size" | "read_to_string" | "read_to_bytes"
+                | "remove_file",
+            ) => Some(vec![TypeExpr::Named {
+                name: "_Any".to_string(),
+                generics: vec![],
+            }]),
+            (CapabilityKind::FileSystem, "write_string") => Some(vec![
+                TypeExpr::Named {
+                    name: "_Any".to_string(),
+                    generics: vec![],
+                },
+                TypeExpr::Named {
+                    name: "_Any".to_string(),
+                    generics: vec![],
+                },
+            ]),
+            (CapabilityKind::FileSystem, "write_bytes") => Some(vec![
+                TypeExpr::Named {
+                    name: "_Any".to_string(),
+                    generics: vec![],
+                },
+                TypeExpr::Named {
+                    name: "Vec".to_string(),
+                    generics: vec![TypeExpr::Primitive(PrimitiveType::U8)],
+                },
+            ]),
             (CapabilityKind::FileSystem, "write_text") => {
                 Some(vec![str_ty.clone(), str_ty.clone()])
             }

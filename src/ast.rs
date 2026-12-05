@@ -74,12 +74,24 @@ pub enum Attribute {
     SealedSig,
     /// `@open_sig`: Permite que o diagnóstico sugira adição de `cap` na assinatura durante prototipação arquitetural
     OpenSig,
+    /// `@kernel_entry`: Entrypoint bare-metal (`rts-core`) que recebe os tokens raiz do bootloader
+    KernelEntry,
+    /// `@link_section(".text.boot")`: Coloca símbolo em seção específica do linker script ELF/COFF
+    LinkSection { section: String },
+    /// `@interrupt_handler(vector = 0x20)`: Handler de interrupção/exceção (`x86_intrcc`)
+    InterruptHandler { vector: Option<u8> },
+    /// `@panic_handler`: Handler freestanding de pânico do kernel
+    PanicHandler,
+    /// `@align(4096)`: Alinhamento explícito em bytes para função/símbolo bare-metal
+    Align { bytes: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructDecl {
     pub attributes: Vec<Attribute>,
     pub name: String,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub fields: Vec<StructField>,
     pub span: Span,
 }
@@ -107,6 +119,8 @@ pub struct StructField {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnumDecl {
     pub name: String,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub variants: Vec<EnumVariant>,
     pub span: Span,
 }
@@ -123,6 +137,8 @@ pub struct FnDecl {
     pub attributes: Vec<Attribute>,
     pub is_pub: bool,
     pub name: String,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub params: Vec<FnParam>,
     pub return_type: Option<TypeExpr>,
     pub body: Vec<Stmt>,
@@ -152,6 +168,45 @@ impl FnDecl {
             .attributes
             .iter()
             .any(|attr| matches!(attr, Attribute::OpenSig))
+    }
+
+    pub fn is_kernel_entry(&self) -> bool {
+        self.attributes
+            .iter()
+            .any(|attr| matches!(attr, Attribute::KernelEntry))
+    }
+
+    pub fn is_interrupt_handler(&self) -> bool {
+        self.attributes
+            .iter()
+            .any(|attr| matches!(attr, Attribute::InterruptHandler { .. }))
+    }
+
+    pub fn interrupt_vector(&self) -> Option<u8> {
+        self.attributes.iter().find_map(|attr| match attr {
+            Attribute::InterruptHandler { vector } => *vector,
+            _ => None,
+        })
+    }
+
+    pub fn is_panic_handler(&self) -> bool {
+        self.attributes
+            .iter()
+            .any(|attr| matches!(attr, Attribute::PanicHandler))
+    }
+
+    pub fn link_section(&self) -> Option<&str> {
+        self.attributes.iter().find_map(|attr| match attr {
+            Attribute::LinkSection { section } => Some(section.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn align_bytes(&self) -> Option<u32> {
+        self.attributes.iter().find_map(|attr| match attr {
+            Attribute::Align { bytes } => Some(*bytes),
+            _ => None,
+        })
     }
 
     /// Renderiza a assinatura canônica da função (usada apenas quando `@open_sig` está ativo)
@@ -261,6 +316,20 @@ pub enum CapabilityKind {
     AudioDevice,
     /// Captura de microfone PCM com mute determinístico (`AudioInput`)
     AudioInput,
+    /// Porta de I/O x86 (`PortIO<0x3F8>`) para acesso encapsulado via `inb`/`outb`
+    PortIO,
+    /// Região de registradores MMIO mapeados em memória (`MmioRegion<0xFEE00000>`)
+    MmioRegion,
+    /// Controle privilegiado de CPU (`CpuControl`: `cli`, `sti`, `hlt`, `read_cr2`, `rdtsc`)
+    CpuControl,
+    /// Tabela de Vetores de Interrupção (`InterruptTable`: `register_handler`, `load`)
+    InterruptTable,
+    /// Raiz da tabela de paginação MMU (`PageTableRoot`: `current_root_phys`, `switch_root_phys`, `invlpg`)
+    PageTableRoot,
+    /// Framebuffer gráfico linear bare-metal GOP/VESA (`Framebuffer`)
+    Framebuffer,
+    /// Syscall de espaço de usuário Ring 3 (`UserSyscall`: `write`, `write_raw`, `get_ticks`, `exit`)
+    UserSyscall,
     /// Capacidade customizada definida pelo domínio
     Custom,
 }
@@ -353,6 +422,13 @@ impl CapabilitySpec {
             "FileSystem" => CapabilityKind::FileSystem,
             "AudioDevice" => CapabilityKind::AudioDevice,
             "AudioInput" => CapabilityKind::AudioInput,
+            "PortIO" => CapabilityKind::PortIO,
+            "MmioRegion" => CapabilityKind::MmioRegion,
+            "CpuControl" => CapabilityKind::CpuControl,
+            "InterruptTable" => CapabilityKind::InterruptTable,
+            "PageTableRoot" => CapabilityKind::PageTableRoot,
+            "Framebuffer" => CapabilityKind::Framebuffer,
+            "UserSyscall" => CapabilityKind::UserSyscall,
             _ => CapabilityKind::Custom,
         };
         Self {
@@ -371,6 +447,11 @@ impl fmt::Display for CapabilitySpec {
             Some(CapGenericArg::HardwareAddress(addr)) => {
                 if self.domain_name.starts_with("I2C") {
                     write!(f, "{}<0x{:02X}>", self.domain_name, addr)
+                } else if matches!(
+                    self.domain_name.as_str(),
+                    "PortIO" | "MmioRegion" | "Interrupt"
+                ) {
+                    write!(f, "{}<0x{:X}>", self.domain_name, addr)
                 } else {
                     write!(f, "{}<{}>", self.domain_name, addr)
                 }
@@ -397,6 +478,8 @@ pub enum PrimitiveType {
     Fix32,
     Bool,
     Str,
+    StrView,
+    String,
     Str64,
     Str128,
     Str256,
@@ -435,6 +518,16 @@ pub enum TypeExpr {
     Result(Box<TypeExpr>, Box<TypeExpr>),
     /// `Handle<T>` — Índice de 32 bits + contador geracional de 32 bits (substitui ponteiros e `'a`)
     Handle(Box<TypeExpr>),
+    /// `*T` / `*mut T` — Ponteiro cru explícito para heap dinâmica, FFI e bare-metal (Fase 1 Caminho B)
+    RawPtr {
+        is_mut: bool,
+        inner: Box<TypeExpr>,
+    },
+    /// `fn(T1, T2) -> Ret` — Ponteiro de função tipado para callbacks e threads (Fase 3)
+    FnPtr {
+        params: Vec<TypeExpr>,
+        return_type: Option<Box<TypeExpr>>,
+    },
     /// Tipo de capacidade `cap ...`
     Capability(CapabilitySpec),
     /// Tipo nominal (`SensorConfig`, `Transform`, `Json<UserProfileDTO>`)
@@ -476,6 +569,8 @@ impl fmt::Display for TypeExpr {
                     PrimitiveType::Fix32 => "fix32",
                     PrimitiveType::Bool => "bool",
                     PrimitiveType::Str => "str",
+                    PrimitiveType::StrView => "StrView",
+                    PrimitiveType::String => "String",
                     PrimitiveType::Str64 => "str64",
                     PrimitiveType::Str128 => "str128",
                     PrimitiveType::Str256 => "str256",
@@ -497,6 +592,23 @@ impl fmt::Display for TypeExpr {
             TypeExpr::Option(inner) => write!(f, "Option<{}>", inner),
             TypeExpr::Result(ok, err) => write!(f, "Result<{}, {}>", ok, err),
             TypeExpr::Handle(inner) => write!(f, "Handle<{}>", inner),
+            TypeExpr::RawPtr { is_mut, inner } => {
+                if *is_mut {
+                    write!(f, "*mut {}", inner)
+                } else {
+                    write!(f, "*{}", inner)
+                }
+            }
+            TypeExpr::FnPtr {
+                params,
+                return_type,
+            } => {
+                let ps: Vec<String> = params.iter().map(|t| t.to_string()).collect();
+                match return_type {
+                    Some(rt) => write!(f, "fn({}) -> {}", ps.join(", "), rt),
+                    None => write!(f, "fn({})", ps.join(", ")),
+                }
+            }
             TypeExpr::Capability(cap) => write!(f, "cap {}", cap),
             TypeExpr::Named { name, generics } => {
                 if generics.is_empty() {
@@ -605,6 +717,9 @@ pub enum UnaryOp {
     Neg,
     Not,
     BitNot,
+    Deref,
+    AddrOf,
+    AddrOfMut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -636,6 +751,7 @@ pub enum Expr {
     FloatLit(f64, Span),
     BoolLit(bool, Span),
     StringLit(String, Span),
+    NullLit(Span),
     Ident(String, Span),
     /// Operação Unária (`-expr`, `!expr`)
     Unary {
@@ -643,10 +759,12 @@ pub enum Expr {
         expr: Box<Expr>,
         span: Span,
     },
-    /// Chamada estática / qualificada: ex: `NetworkSocket::send(...)`, `math::clamp(...)`, `Handle::null()`
+    /// Chamada estática / qualificada: ex: `NetworkSocket::send(...)`, `math::clamp(...)`, `Handle::null()`, `identity::<i32>(x)`
     StaticCall {
         namespace: String,
         func: String,
+        #[serde(default)]
+        type_args: Vec<TypeExpr>,
         args: Vec<Expr>,
         span: Span,
     },
@@ -672,6 +790,8 @@ pub enum Expr {
     /// Inicialização literal de Struct: ex: `CollisionEvent { entity_a: ..., entity_b: ..., impact_point: ... }`
     StructInit {
         struct_name: String,
+        #[serde(default)]
+        type_args: Vec<TypeExpr>,
         fields: Vec<(String, Expr)>,
         span: Span,
     },
@@ -726,6 +846,7 @@ impl Expr {
             | Expr::FloatLit(_, s)
             | Expr::BoolLit(_, s)
             | Expr::StringLit(_, s)
+            | Expr::NullLit(s)
             | Expr::Ident(_, s)
             | Expr::Unary { span: s, .. }
             | Expr::StaticCall { span: s, .. }

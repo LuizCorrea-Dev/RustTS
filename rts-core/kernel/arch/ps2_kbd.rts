@@ -1,0 +1,319 @@
+module rts_core.arch.ps2_kbd;
+
+// =============================================================================
+// rts-core v0.4.0 — Driver de Teclado PS/2 (PortIO<0x60>, Scan Code Set 1)
+//
+// Papel no microkernel:
+//   Traduz scancodes PS/2 (layouts US ANSI e PT-PT ISO 105 teclas, com suporte
+//   a Shift, Ctrl, AltGr, ESC e setas via prefixo 0xE0) em bytes ASCII/controle
+//   e os enfileira em um ring buffer SPSC lock-free de 1024 bytes sincronizado
+//   por `cpu.barrier()`, consumido pelo shell de kernel e pela syscall SYS_READ_CHAR.
+// =============================================================================
+
+const KBD_RING_SIZE: u32 = 1024;
+const KBD_RING_MASK: u32 = 1023;
+
+const SCANCODE_NORMAL: [u8; 128] = [
+     0,  0, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 45, 61,  8,  0, // 0x00..0x0F
+   113,119,101,114,116,121,117,105,111,112, 91, 93, 10,  0, 97,115, // 0x10..0x1F (qwertyuiop[]\n a s)
+   100,102,103,104,106,107,108, 59, 39, 96,  0, 92,122,120, 99,118, // 0x20..0x2F (dfghjkl;'`\zxcv)
+    98,110,109, 44, 46, 47,  0, 42,  0, 32,  0,  0,  0,  0,  0,  0, // 0x30..0x3F (bnm,./ * ' ')
+     0,  0,  0,  0,  0,  0,  0, 55, 56, 57, 45, 52, 53, 54, 43, 49, // 0x40..0x4F
+    50, 51, 48, 46,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x50..0x5F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x60..0x6F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0  // 0x70..0x7F
+];
+
+const SCANCODE_SHIFT: [u8; 128] = [
+     0,  0, 33, 64, 35, 36, 37, 94, 38, 42, 40, 41, 95, 43,  8,  0, // 0x00..0x0F (!@#$%^&*()_+)
+    81, 87, 69, 82, 84, 89, 85, 73, 79, 80,123,125, 10,  0, 65, 83, // 0x10..0x1F (QWERTYUIOP{}\n A S)
+    68, 70, 71, 72, 74, 75, 76, 58, 34,126,  0,124, 90, 88, 67, 86, // 0x20..0x2F (DFGHJKL:"~|ZXCV)
+    66, 78, 77, 60, 62, 63,  0, 42,  0, 32,  0,  0,  0,  0,  0,  0, // 0x30..0x3F (BNM<>? * ' ')
+     0,  0,  0,  0,  0,  0,  0, 55, 56, 57, 45, 52, 53, 54, 43, 49, // 0x40..0x4F
+    50, 51, 48, 46,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x50..0x5F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x60..0x6F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0  // 0x70..0x7F
+];
+
+// PT-PT ISO 105-key (Scancode Set 1) — não-ASCII (ç, º, ª, «, », ´, `) mapeados para 0
+const SCANCODE_PT_NORMAL: [u8; 128] = [
+     0,  0, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 39,  0,  8,  0, // 0x00..0x0F (1234567890'«)
+   113,119,101,114,116,121,117,105,111,112, 43,  0, 10,  0, 97,115, // 0x10..0x1F (qwertyuiop+´\n a s)
+   100,102,103,104,106,107,108,  0,  0, 92,  0,126,122,120, 99,118, // 0x20..0x2F (dfghjklçº\ ~zxcv)
+    98,110,109, 44, 46, 45,  0, 42,  0, 32,  0,  0,  0,  0,  0,  0, // 0x30..0x3F (bnm,.- * ' ')
+     0,  0,  0,  0,  0,  0,  0, 55, 56, 57, 45, 52, 53, 54, 43, 49, // 0x40..0x4F
+    50, 51, 48, 46,  0,  0, 60,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x50..0x5F (0x56='<')
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x60..0x6F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0  // 0x70..0x7F
+];
+
+const SCANCODE_PT_SHIFT: [u8; 128] = [
+     0,  0, 33, 34, 35, 36, 37, 38, 47, 40, 41, 61, 63,  0,  8,  0, // 0x00..0x0F (!"#$%&/()=?»)
+    81, 87, 69, 82, 84, 89, 85, 73, 79, 80, 42,  0, 10,  0, 65, 83, // 0x10..0x1F (QWERTYUIOP*`\n A S)
+    68, 70, 71, 72, 74, 75, 76,  0,  0,124,  0, 94, 90, 88, 67, 86, // 0x20..0x2F (DFGHJKLÇª| ^ZXCV)
+    66, 78, 77, 59, 58, 95,  0, 42,  0, 32,  0,  0,  0,  0,  0,  0, // 0x30..0x3F (BNM;:_ * ' ')
+     0,  0,  0,  0,  0,  0,  0, 55, 56, 57, 45, 52, 53, 54, 43, 49, // 0x40..0x4F
+    50, 51, 48, 46,  0,  0, 62,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x50..0x5F (0x56='>')
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x60..0x6F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0  // 0x70..0x7F
+];
+
+const SCANCODE_PT_ALTGR: [u8; 128] = [
+     0,  0,  0, 64,  0,  0,  0,  0,123, 91, 93,125,  0,  0,  0,  0, // 0x03='@', 0x08='{', 0x09='[', 0x0A=']', 0x0B='}'
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x10..0x1F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x20..0x2F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x30..0x3F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x40..0x4F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x50..0x5F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, // 0x60..0x6F
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0  // 0x70..0x7F
+];
+
+// @component: declara uma estrutura de dados ECS/SoA (Structure of Arrays)
+// alocável em colunas tipadas (`MutColumn<T>`) na `StaticArena` do kernel, com
+// layout alinhado em memória. Cada slot guarda 1 byte no ring buffer de teclado.
+@component
+pub struct KbdRingSlot {
+    pub ch: u8,
+}
+
+// @component: declara uma estrutura de dados ECS/SoA (Structure of Arrays)
+// alocável em colunas tipadas (`MutColumn<T>`) na `StaticArena` do kernel, com
+// layout alinhado em memória. Mantém índices head/tail, modificadores e layout ativo.
+@component
+pub struct KbdState {
+    pub head: u32,
+    pub tail: u32,
+    pub shift_down: bool,
+    pub ctrl_down: bool,
+    pub altgr_down: bool,
+    pub layout: u32,
+    pub e0_prefix: bool,
+    pub e1_skip: u32,
+    pub irq_count: u64,
+    pub dropped: u64,
+}
+
+// Inicializa o estado do driver de teclado (`state[0]`) com layout padrão US (0)
+// e drena quaisquer bytes residuais pendentes no buffer de saída do i8042.
+// Parâmetros: `kbd` (PortIO<0x60>) e `state` (coluna mutável de KbdState).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ps2_kbd_init(kbd: cap PortIO<0x60>, state: cap MutColumn<KbdState>) {
+    state[0] = KbdState {
+        head: 0,
+        tail: 0,
+        shift_down: false,
+        ctrl_down: false,
+        altgr_down: false,
+        layout: 0,
+        e0_prefix: false,
+        e1_skip: 0,
+        irq_count: 0,
+        dropped: 0,
+    };
+    let mut flush_guard: u32 = 0;
+    while flush_guard < KBD_RING_SIZE && (kbd.in_u8(4) & 0x01) != 0 {
+        let _discard: u8 = kbd.in_u8(0);
+        flush_guard += 1;
+    }
+}
+
+// Processa um scancode bruto PS/2 Set 1 (`sc`), atualiza a máquina de estados
+// de prefixos (0xE0/0xE1) e modificadores (Shift/Ctrl/AltGr), traduz para ASCII
+// (ou códigos internos 0x81..0x84 para setas) e insere no ring buffer lock-free.
+// Parâmetros: `sc` (scancode), `state`, `ring` e `cpu` (barreiras de memória).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ps2_kbd_push_scancode(
+    sc: u8,
+    state: cap MutColumn<KbdState>,
+    ring: cap MutColumn<KbdRingSlot>,
+    cpu: cap CpuControl
+) {
+    let sc_val: u32 = sc as u32;
+    // Máquina de estados para prefixos estendidos PS/2 (0xE0 = 1 byte, 0xE1 = Pause/Break 2 bytes)
+    if state[0].e1_skip > 0 {
+        state[0].e1_skip = state[0].e1_skip - 1;
+        return;
+    }
+    if sc_val == 0xE1 {
+        state[0].e1_skip = 2;
+        return;
+    }
+    if sc_val == 0xE0 {
+        state[0].e0_prefix = true;
+        return;
+    }
+    if state[0].e0_prefix {
+        state[0].e0_prefix = false;
+        // AltGr (Right Alt): make 0xE0 0x38, break 0xE0 0xB8
+        if sc_val == 0x38 {
+            state[0].altgr_down = true;
+            return;
+        }
+        if sc_val == 0xB8 {
+            state[0].altgr_down = false;
+            return;
+        }
+        // Right Ctrl: make 0xE0 0x1D, break 0xE0 0x9D
+        if sc_val == 0x1D {
+            state[0].ctrl_down = true;
+            return;
+        }
+        if sc_val == 0x9D {
+            state[0].ctrl_down = false;
+            return;
+        }
+        // Arrow keys (emite códigos internos 0x81..0x84 para o editor; shell ignora >126)
+        let mut ext_ch: u8 = 0 as u8;
+        if sc_val == 0x48 {
+            ext_ch = 0x81 as u8; // Up
+        } else if sc_val == 0x50 {
+            ext_ch = 0x82 as u8; // Down
+        } else if sc_val == 0x4B {
+            ext_ch = 0x83 as u8; // Left
+        } else if sc_val == 0x4D {
+            ext_ch = 0x84 as u8; // Right
+        }
+        if (ext_ch as u32) != 0 {
+            let head_e: u32 = state[0].head;
+            let next_e: u32 = (head_e + 1) & KBD_RING_MASK;
+            cpu.barrier();
+            if next_e != state[0].tail {
+                ring[head_e as usize].ch = ext_ch;
+                cpu.barrier();
+                state[0].head = next_e;
+                cpu.barrier();
+            }
+        }
+        return;
+    }
+    if sc_val == 0x1D {
+        state[0].ctrl_down = true;
+        return;
+    }
+    if sc_val == 0x9D {
+        state[0].ctrl_down = false;
+        return;
+    }
+    if sc_val == 0x2A || sc_val == 0x36 {
+        state[0].shift_down = true;
+        return;
+    }
+    if sc_val == 0xAA || sc_val == 0xB6 {
+        state[0].shift_down = false;
+        return;
+    }
+    if (sc_val & 0x80) != 0 {
+        return;
+    }
+
+    let mut ascii: u8 = 0 as u8;
+    if sc_val == 0x01 {
+        ascii = 27 as u8; // ESC
+    } else if state[0].layout == 1 {
+        if state[0].altgr_down {
+            ascii = SCANCODE_PT_ALTGR[sc_val];
+        } else if state[0].shift_down {
+            ascii = SCANCODE_PT_SHIFT[sc_val];
+        } else {
+            ascii = SCANCODE_PT_NORMAL[sc_val];
+        }
+    } else if state[0].shift_down {
+        ascii = SCANCODE_SHIFT[sc_val];
+    } else {
+        ascii = SCANCODE_NORMAL[sc_val];
+    }
+
+    if state[0].ctrl_down {
+        let av: u32 = ascii as u32;
+        if av >= 97 && av <= 122 {
+            ascii = (av - 96) as u8; // Ctrl+A..Z -> 1..26 (Ctrl+S=19, Ctrl+Q=17)
+        } else if av >= 65 && av <= 90 {
+            ascii = (av - 64) as u8;
+        } else {
+            ascii = 0 as u8;
+        }
+    }
+    if (ascii as u32) == 0 {
+        return;
+    }
+
+    let head: u32 = state[0].head;
+    let next_head: u32 = (head + 1) & KBD_RING_MASK;
+    cpu.barrier();
+    let tail: u32 = state[0].tail;
+    if next_head == tail {
+        state[0].dropped = state[0].dropped + 1;
+        return;
+    }
+
+    ring[head as usize].ch = ascii;
+    cpu.barrier();
+    state[0].head = next_head;
+    cpu.barrier();
+}
+
+// Remove e retorna o próximo caractere disponível no ring buffer SPSC do
+// teclado (ou 0 se o buffer estiver vazio), usando `cpu.barrier()` para
+// consistência produtor/consumidor.
+// Parâmetros: `state`, `ring` e `cpu`. Retorno: byte ASCII/controle ou 0.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ps2_kbd_pop(
+    state: cap MutColumn<KbdState>,
+    ring: cap MutColumn<KbdRingSlot>,
+    cpu: cap CpuControl
+) -> u8 {
+    cpu.barrier();
+    let tail: u32 = state[0].tail;
+    let head: u32 = state[0].head;
+    if tail == head {
+        return 0;
+    }
+    let ch: u8 = ring[tail as usize].ch;
+    cpu.barrier();
+    state[0].tail = (tail + 1) & KBD_RING_MASK;
+    cpu.barrier();
+    return ch;
+}
+
+// Injeta sinteticamente uma string ASCII (`s`) diretamente no ring buffer do
+// teclado (útil para testes automatizados ou entrada serial espelhada).
+// Interrompe e incrementa `dropped` se o ring buffer ficar cheio.
+// Parâmetros: `s` (string), `state`, `ring` e `cpu`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ps2_kbd_push_ascii_str(
+    s: str,
+    state: cap MutColumn<KbdState>,
+    ring: cap MutColumn<KbdRingSlot>,
+    cpu: cap CpuControl
+) {
+    let n: usize = s.len();
+    let mut i: usize = 0;
+    while i < n {
+        let head: u32 = state[0].head;
+        let next_head: u32 = (head + 1) & KBD_RING_MASK;
+        cpu.barrier();
+        let tail: u32 = state[0].tail;
+        if next_head == tail {
+            state[0].dropped = state[0].dropped + 1;
+            return;
+        }
+        ring[head as usize].ch = s.byte_at(i);
+        cpu.barrier();
+        state[0].head = next_head;
+        cpu.barrier();
+        i += 1;
+    }
+}

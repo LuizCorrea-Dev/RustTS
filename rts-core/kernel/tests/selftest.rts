@@ -1,0 +1,408 @@
+module rts_core.tests.selftest;
+
+import fb_console;
+import pmm;
+import mm.vmm;
+import abi.constants;
+import arch.pic;
+import arch.apic_smp;
+import fs.ramfs;
+import sched.proc;
+import sec.cspace;
+import user.elf_loader;
+import syscall.dispatch;
+
+// =============================================================================
+// rts-core v1.5.0 — Suíte de Auto-Testes de Bring-Up do Kernel (Self-Tests)
+//
+// Responsabilidade:
+//   - Isolar toda a lógica de validação de boot (PMM, VMM/W^X, Ring-3 SYSCALL,
+//     RAMFS/ELF64, Preempção Ring 3 e SMP Multi-Core Ring 3 + IPI TLB Shootdown)
+//     fora de `kernel_main.rts`, mantendo o ponto de entrada enxuto e focado no
+//     bring-up do hardware e lançamento do espaço de usuário (`rts-sh`/`rts-wm`).
+// =============================================================================
+
+// Escreve uma string na UART COM1 (com timeout anti-travamento) e no framebuffer.
+// Parâmetros: `com1` (PortIO<0x3F8>), `fb` (Framebuffer), `con` (ConsoleState), `msg` (texto).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn st_log(
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    msg: str
+) {
+    let n: usize = msg.len();
+    let mut i: usize = 0;
+    while i < n {
+        let mut g: u32 = 0;
+        while (com1.in_u8(5) & 0x20) == 0 && g < UART_TX_TIMEOUT {
+            g += 1;
+        }
+        if g < UART_TX_TIMEOUT {
+            com1.out_u8(0, msg.byte_at(i));
+        }
+        i += 1;
+    }
+    fb_console_write(fb, con, msg);
+}
+
+// Executa o self-test de alocação/liberação do PMM (Stage 3) e de paginação
+// 4-level + IA32_EFER.NXE + rejeição W^X da VMM (Stage 4).
+// Parâmetros: `cpu`, `mmu`, `pml4_phys`, `hhdm`, `com1`, `fb`, `con` e colunas do PMM (`pmm_words`, `pmm_stats`).
+// Retorno: `true` se todos os testes de PMM e VMM passarem, `false` em caso de falha.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn selftest_pmm_and_vmm(
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>
+) -> bool {
+    let f1: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    let f2: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    let freed: bool = pmm_free_frame(f1, pmm_words, pmm_stats);
+    let f3: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+
+    if f1 != 0 && f2 != 0 && f1 != f2 && freed && f3 == f1 {
+        let mut ok_msg: str128 = str128::new();
+        ok_msg.push_str("[rts-core] PMM self-test OK (f1=");
+        ok_msg.push_hex(f1 as u32);
+        ok_msg.push_str(", f2=");
+        ok_msg.push_hex(f2 as u32);
+        ok_msg.push_str(", f3=");
+        ok_msg.push_hex(f3 as u32);
+        ok_msg.push_str(")\n");
+        st_log(com1, fb, con, ok_msg.as_str());
+    } else {
+        st_log(com1, fb, con, "[rts-core] PMM self-test FAIL\n");
+        return false;
+    }
+
+    let nxe_ok: bool = vmm_ensure_nxe(cpu);
+    if !nxe_ok {
+        st_log(com1, fb, con, "[rts-core] VMM NXE enable FAIL\n");
+        return false;
+    }
+
+    let vmm_frame: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    let test_virt: u64 = 0xFFFFFFFF90000000;
+    let test_magic: u64 = 0xCAFEBABE12345678;
+
+    let wx_rejected: bool = !vmm_map_page(mmu, pml4_phys, hhdm, test_virt, vmm_frame, 99, pmm_words, pmm_stats);
+    let mapped: bool = vmm_map_page(mmu, pml4_phys, hhdm, test_virt, vmm_frame, PAGE_PERM_RW, pmm_words, pmm_stats);
+    let resolved: u64 = vmm_translate(mmu, pml4_phys, hhdm, test_virt);
+
+    let mut rw_ok: bool = false;
+    if wx_rejected && vmm_frame != 0 && mapped && resolved == vmm_frame {
+        mmu.write_virt_u64(test_virt, test_magic);
+        let virt_back: u64 = mmu.read_virt_u64(test_virt);
+        let phys_back: u64 = mmu.read_phys_u64(hhdm, vmm_frame);
+        let unmapped: bool = vmm_unmap_page(mmu, pml4_phys, hhdm, test_virt);
+        let after_unmap: u64 = vmm_translate(mmu, pml4_phys, hhdm, test_virt);
+        let vmm_freed: bool = pmm_free_frame(vmm_frame, pmm_words, pmm_stats);
+        rw_ok = virt_back == test_magic && phys_back == test_magic && unmapped && after_unmap == 0 && vmm_freed;
+    }
+
+    if rw_ok {
+        let mut vmm_msg: str128 = str128::new();
+        vmm_msg.push_str("[rts-core] VMM self-test PASS (pml4_lo=");
+        vmm_msg.push_hex(pml4_phys as u32);
+        vmm_msg.push_str(", frame=");
+        vmm_msg.push_hex(vmm_frame as u32);
+        vmm_msg.push_str(", nxe=1)\n");
+        st_log(com1, fb, con, vmm_msg.as_str());
+        return true;
+    }
+    st_log(com1, fb, con, "[rts-core] VMM self-test FAIL\n");
+    return false;
+}
+
+// Executa os Stages 8 e 9: transição Ring 3 + SYSCALL/SYSRETQ, inicialização do
+// RAMFS USTAR (`initrd.tar`), bloqueio de vazamento de ponteiro higher-half e
+// carregamento/execução do primeiro ELF64 real (`hello.elf`).
+// Parâmetros: capacidades de hardware (`cpu`, `mmu`, `com1`, `fb`), dados do initrd e colunas de estado (PMM, Ring 3, RAMFS, ELF e CSpace).
+// Retorno: `true` se todos os self-tests de Ring 3, RAMFS e ELF64 passarem, `false` caso contrário.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn selftest_ring3_and_elf(
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    initrd_addr: u64,
+    initrd_size: u64,
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    r3: cap MutColumn<Ring3Stats>,
+    fs_state: cap MutColumn<RamfsState>,
+    fs_entries: cap MutColumn<RamfsEntry>,
+    elf_loader: cap MutColumn<ElfLoaderState>,
+    elf_pages: cap MutColumn<ElfMappedPage>,
+    caps: cap MutColumn<CapSlot>,
+    cap_stats: cap MutColumn<CSpaceStats>
+) -> bool {
+    cspace_clear_proc(caps, 0);
+    cspace_grant(caps, cap_stats, 0, 0, CAP_CONSOLE, RIGHT_WRITE, 0);
+    let r3_mapped: bool = ring3_map_user_image(mmu, pml4_phys, hhdm, pmm_words, pmm_stats, r3);
+    if !r3_mapped {
+        st_log(com1, fb, con, "[rts-core] Ring3 user image mapping FAIL\n");
+        return false;
+    }
+    let r3_exit: u64 = cpu.enter_user_mode(USER_CODE_VA, USER_STACK_TOP);
+    if r3_exit == 42 && r3[0].total_calls == 3 && r3[0].write_calls == 1 && r3[0].tick_calls == 1 {
+        let mut r3_msg: str128 = str128::new();
+        r3_msg.push_str("[rts-core] Ring3 SYSCALL self-test PASS (exit=");
+        r3_msg.push_u64(r3_exit);
+        r3_msg.push_str(", calls=");
+        r3_msg.push_u64(r3[0].total_calls);
+        r3_msg.push_str(")\n");
+        st_log(com1, fb, con, r3_msg.as_str());
+    } else {
+        st_log(com1, fb, con, "[rts-core] Ring3 SYSCALL self-test FAIL\n");
+        return false;
+    }
+    ring3_unmap_user_image(mmu, pml4_phys, hhdm, pmm_words, pmm_stats, r3);
+
+    let fs_count: u32 = ramfs_init(mmu, initrd_addr, initrd_size, fs_state, fs_entries);
+    let readme_idx: i32 = ramfs_find_str(mmu, fs_state, fs_entries, "readme.txt");
+    let hello_idx: i32 = ramfs_find_str(mmu, fs_state, fs_entries, "hello.elf");
+
+    if fs_count >= 2 && readme_idx >= 0 && hello_idx >= 0 {
+        let mut fs_msg: str128 = str128::new();
+        fs_msg.push_str("[rts-core] RAMFS USTAR init PASS (files=");
+        fs_msg.push_u32(fs_count);
+        fs_msg.push_str(", bytes=");
+        fs_msg.push_u64(initrd_size);
+        fs_msg.push_str(")\n");
+        st_log(com1, fb, con, fs_msg.as_str());
+        ramfs_cat(mmu, fs_entries, readme_idx as u32, com1, fb, con);
+    } else {
+        st_log(com1, fb, con, "[rts-core] RAMFS USTAR init FAIL\n");
+        return false;
+    }
+
+    let kern_leak_ok: bool = vmm_is_user_readable(mmu, pml4_phys, hhdm, 0xFFFFFFFF80000000, 16);
+    let rej_before: u64 = r3[0].rejected_writes;
+    let elf_exit: i64 = elf_load_and_run(
+        mmu,
+        cpu,
+        pml4_phys,
+        hhdm,
+        fs_entries[hello_idx as usize].data_va,
+        fs_entries[hello_idx as usize].size,
+        pmm_words,
+        pmm_stats,
+        elf_loader,
+        elf_pages
+    );
+    let rej_delta: u64 = r3[0].rejected_writes - rej_before;
+
+    if !kern_leak_ok && elf_exit == 77 && rej_delta == 1 && elf_loader[0].mapped_count == 0 {
+        let mut elf_msg: str128 = str128::new();
+        elf_msg.push_str("[rts-core] ELF64 Ring3 loader PASS (exit=77, leak_blocked=");
+        elf_msg.push_u64(rej_delta);
+        elf_msg.push_str(")\n");
+        st_log(com1, fb, con, elf_msg.as_str());
+        return true;
+    }
+    st_log(com1, fb, con, "[rts-core] ELF64 Ring3 loader FAIL\n");
+    return false;
+}
+
+// Executa os Stages 10 e 10b: isolamento preemptivo de 2 processos Ring 3
+// (`proc_a.elf` e `proc_b.elf` no mesmo VA 0x00400000), execução paralela real
+// em 2 núcleos SMP (Core 0 || Core 1) com IPI de TLB Shootdown (vetor 0xFE) e
+// verificação de zero vazamento de frames no PMM.
+// Parâmetros: capacidades de CPU/MMU/APIC/PIC/console e colunas de estado (PMM, RAMFS, processos, CSpace e SMP).
+// Retorno: `true` se preempção, SMP Ring 3, IPI e zero-leak PMM passarem, `false` caso contrário.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn selftest_preempt_and_smp_ring3(
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    com1: cap PortIO<0x3F8>,
+    pic1: cap PortIO<0x20>,
+    pic2: cap PortIO<0xA0>,
+    lapic: cap MmioRegion<0xFFFFFFFF90010000>,
+    ioapic: cap MmioRegion<0xFFFFFFFF90020000>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    fs_state: cap MutColumn<RamfsState>,
+    fs_entries: cap MutColumn<RamfsEntry>,
+    psched: cap MutColumn<PreemptSchedState>,
+    procs: cap MutColumn<ProcSlot>,
+    caps: cap MutColumn<CapSlot>,
+    cap_stats: cap MutColumn<CSpaceStats>,
+    smp: cap MutColumn<SmpState>
+) -> bool {
+    let pa_idx: i32 = ramfs_find_str(mmu, fs_state, fs_entries, "proc_a.elf");
+    let pb_idx: i32 = ramfs_find_str(mmu, fs_state, fs_entries, "proc_b.elf");
+    if pa_idx < 0 || pb_idx < 0 {
+        st_log(com1, fb, con, "[rts-core] Preemptive proc_a/proc_b lookup FAIL\n");
+        return false;
+    }
+
+    let pmm_before: u64 = pmm_stats[0].free_frames;
+
+    let pml4_a: u64 = vmm_clone_kernel_pml4(mmu, pml4_phys, hhdm, pmm_words, pmm_stats);
+    let pml4_b: u64 = vmm_clone_kernel_pml4(mmu, pml4_phys, hhdm, pmm_words, pmm_stats);
+    let entry_a: u64 = elf_load_into_pml4(mmu, pml4_a, hhdm, fs_entries[pa_idx as usize].data_va, fs_entries[pa_idx as usize].size, pmm_words, pmm_stats);
+    let entry_b: u64 = elf_load_into_pml4(mmu, pml4_b, hhdm, fs_entries[pb_idx as usize].data_va, fs_entries[pb_idx as usize].size, pmm_words, pmm_stats);
+    let phys_a: u64 = vmm_translate(mmu, pml4_a, hhdm, 0x00400000);
+    let phys_b: u64 = vmm_translate(mmu, pml4_b, hhdm, 0x00400000);
+    if entry_a == 0 || entry_b == 0 || phys_a == 0 || phys_b == 0 || phys_a == phys_b || pml4_a == pml4_b {
+        st_log(com1, fb, con, "[rts-core] Per-process PML4 isolation FAIL\n");
+        return false;
+    }
+
+    let kstack_a: u64 = cpu.proc_kstack_top(0);
+    let kstack_b: u64 = cpu.proc_kstack_top(1);
+    let frame_a: u64 = cpu.prepare_user_frame(0, entry_a, ELF_STACK_TOP);
+    let frame_b: u64 = cpu.prepare_user_frame(1, entry_b, ELF_STACK_TOP);
+    procs[0] = ProcSlot { state: PROC_RUNNABLE, pid: 0, parent_pid: 0, wait_target: 0xFFFFFFFF, ipc_wait_ch: 0xFFFFFFFF, pml4_phys: pml4_a, kstack_top: kstack_a, saved_rsp: frame_a, exit_code: 0, ticks_ran: 0 };
+    procs[1] = ProcSlot { state: PROC_RUNNABLE, pid: 1, parent_pid: 0, wait_target: 0xFFFFFFFF, ipc_wait_ch: 0xFFFFFFFF, pml4_phys: pml4_b, kstack_top: kstack_b, saved_rsp: frame_b, exit_code: 0, ticks_ran: 0 };
+
+    cspace_clear_proc(caps, 0);
+    cspace_clear_proc(caps, 1);
+    cspace_grant(caps, cap_stats, 0, 0, CAP_CONSOLE, RIGHT_WRITE, 0);
+    cspace_grant(caps, cap_stats, 1, 0, CAP_CONSOLE, RIGHT_WRITE, 0);
+
+    psched[0].active = true;
+    psched[0].current_slot = 0;
+    psched[0].proc_count = 2;
+    psched[0].preempt_switches = 0;
+
+    cpu.set_kernel_stack(kstack_a);
+    mmu.switch_root_phys(pml4_a);
+    lapic_timer_start_periodic(lapic, smp[0].lapic_timer_delta);
+    let _preempt_last: u64 = cpu.run_user_frame(frame_a);
+
+    cpu.cli();
+    lapic_timer_stop(lapic);
+    pic_mask_all(pic1, pic2);
+    mmu.switch_root_phys(pml4_phys);
+    cpu.set_kernel_stack(cpu.proc_kstack_top(255));
+    vmm_free_user_pml4(mmu, pml4_a, hhdm, pmm_words, pmm_stats);
+    vmm_free_user_pml4(mmu, pml4_b, hhdm, pmm_words, pmm_stats);
+
+    if procs[0].exit_code == 11 && procs[1].exit_code == 22 && psched[0].preempt_switches >= 2 {
+        let mut pmsg: str128 = str128::new();
+        pmsg.push_str("[rts-core] Preemptive Ring3 isolation PASS (exitA=");
+        pmsg.push_u64(procs[0].exit_code);
+        pmsg.push_str(", exitB=");
+        pmsg.push_u64(procs[1].exit_code);
+        pmsg.push_str(", switches=");
+        pmsg.push_u64(psched[0].preempt_switches);
+        pmsg.push_str(")\n");
+        st_log(com1, fb, con, pmsg.as_str());
+    } else {
+        st_log(com1, fb, con, "[rts-core] Preemptive Ring3 isolation FAIL\n");
+        return false;
+    }
+
+    // Stage 10b: Execução paralela em 2 núcleos SMP + IPI TLB Shootdown (0xFE)
+    if smp[0].ap_online {
+        let smp_pml4_0: u64 = vmm_clone_kernel_pml4(mmu, pml4_phys, hhdm, pmm_words, pmm_stats);
+        let smp_pml4_1: u64 = vmm_clone_kernel_pml4(mmu, pml4_phys, hhdm, pmm_words, pmm_stats);
+        let smp_ent_0: u64 = elf_load_into_pml4(mmu, smp_pml4_0, hhdm, fs_entries[pa_idx as usize].data_va, fs_entries[pa_idx as usize].size, pmm_words, pmm_stats);
+        let smp_ent_1: u64 = elf_load_into_pml4(mmu, smp_pml4_1, hhdm, fs_entries[pb_idx as usize].data_va, fs_entries[pb_idx as usize].size, pmm_words, pmm_stats);
+        if smp_pml4_0 == 0 || smp_pml4_1 == 0 || smp_ent_0 == 0 || smp_ent_1 == 0 {
+            return false;
+        }
+        psched[0].active = false;
+        cspace_clear_proc(caps, 0);
+        cspace_grant(caps, cap_stats, 0, 0, CAP_CONSOLE, RIGHT_WRITE, 0);
+
+        let cfg: u64 = cpu.smp_ring3_cfg_addr();
+        mmu.write_virt_u64(cfg + 8, smp_pml4_1);
+        mmu.write_virt_u64(cfg + 16, smp_ent_1);
+        mmu.write_virt_u64(cfg + 24, ELF_STACK_TOP);
+        mmu.write_virt_u64(cfg + 32, 0);
+        mmu.write_virt_u64(cfg + 40, 0);
+        mmu.write_virt_u64(cfg + 48, pml4_phys);
+        cpu.barrier();
+
+        lapic_timer_start_periodic(lapic, smp[0].lapic_timer_delta);
+        mmu.write_virt_u64(cfg + 0, 1);
+        cpu.barrier();
+        // Acorda AP #1 do estado `sti; hlt` via IPI (vetor 0xFE)
+        lapic_send_ipi_wake(lapic, smp[0].ap_lapic_id);
+
+        cpu.set_kernel_stack(cpu.proc_kstack_top(255));
+        mmu.switch_root_phys(smp_pml4_0);
+        let c0_ex: u64 = cpu.enter_user_mode(smp_ent_0, ELF_STACK_TOP);
+        mmu.switch_root_phys(pml4_phys);
+
+        cpu.sti();
+        let mut ap_wg: u64 = 0;
+        while mmu.read_virt_u64(cfg + 40) == 0 && ap_wg < 10000000 {
+            cpu.barrier();
+            ap_wg += 1;
+        }
+        cpu.cli();
+        lapic_timer_stop(lapic);
+        pic_mask_all(pic1, pic2);
+
+        let c1_ex: u64 = mmu.read_virt_u64(cfg + 32);
+        let ipi_ok: bool = lapic_send_ipi_tlb_shootdown(cpu, mmu, lapic, smp[0].ap_lapic_id);
+        let ipi_cnt: u64 = mmu.read_virt_u64(cfg + 56);
+
+        vmm_free_user_pml4(mmu, smp_pml4_0, hhdm, pmm_words, pmm_stats);
+        vmm_free_user_pml4(mmu, smp_pml4_1, hhdm, pmm_words, pmm_stats);
+
+        smp[0].core0_exit = c0_ex;
+        smp[0].core1_exit = c1_ex;
+        smp[0].ipi_shootdowns = ipi_cnt;
+
+        if c0_ex == 11 && c1_ex == 22 && ipi_ok && ipi_cnt >= 1 {
+            let mut sm_msg: str128 = str128::new();
+            sm_msg.push_str("[rts-core] SMP Multi-Core Ring3 + IPI PASS (core0=");
+            sm_msg.push_u64(c0_ex);
+            sm_msg.push_str(", core1=");
+            sm_msg.push_u64(c1_ex);
+            sm_msg.push_str(", ipi_tlb=");
+            sm_msg.push_u64(ipi_cnt);
+            sm_msg.push_str(")\n");
+            st_log(com1, fb, con, sm_msg.as_str());
+        } else {
+            st_log(com1, fb, con, "[rts-core] SMP Multi-Core Ring3 + IPI FAIL\n");
+            return false;
+        }
+    }
+
+    // Verificação rigorosa de vazamento de PMM: todos os frames de proc_a/proc_b
+    // (PML4 + PDPT + PD + PT + segmentos ELF + pilhas) devem ter retornado ao PMM.
+    let pmm_after: u64 = pmm_stats[0].free_frames;
+    if pmm_after == pmm_before {
+        let mut lmsg: str128 = str128::new();
+        lmsg.push_str("[rts-core] PMM zero-leak check PASS (free=");
+        lmsg.push_u64(pmm_before);
+        lmsg.push_str(" -> ");
+        lmsg.push_u64(pmm_after);
+        lmsg.push_str(", leaked=0)\n");
+        st_log(com1, fb, con, lmsg.as_str());
+        return true;
+    }
+    let mut lfail: str128 = str128::new();
+    lfail.push_str("[rts-core] PMM zero-leak check FAIL (before=");
+    lfail.push_u64(pmm_before);
+    lfail.push_str(", after=");
+    lfail.push_u64(pmm_after);
+    lfail.push_str(")\n");
+    st_log(com1, fb, con, lfail.as_str());
+    return false;
+}

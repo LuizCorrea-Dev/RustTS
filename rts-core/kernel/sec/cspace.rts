@@ -1,0 +1,374 @@
+module rts_core.sec.cspace;
+
+import fb_console;
+
+// =============================================================================
+// rts-core v1.0.0 — CSpace em Tempo de Execução (Tabela de Capacidades por Processo)
+//
+// Papel no microkernel:
+//   - Elimina autoridade ambiente (Zero Ambient Authority) em Ring 3: toda
+//     syscall privilegiada exige um handle explícito na CSpace do processo
+//     chamador, validando tipo do objeto (`cap_type`) e máscara de direitos (`rights`).
+//   - Suporta concessão (`cspace_grant`), alocação dinâmica (`cspace_alloc_grant`),
+//     atenuação de direitos, inspeção (`cspace_dump_proc`) e limpeza ao encerrar.
+// =============================================================================
+
+const CSPACE_PROCS: u32 = 8;
+const CSPACE_SLOTS: u32 = 24;
+
+const CAP_NONE: u32 = 0;
+const CAP_CONSOLE: u32 = 1;
+const CAP_RAMFS: u32 = 2;
+const CAP_PROC_SPAWN: u32 = 3;
+const CAP_IPC_ENDPOINT: u32 = 4;
+const CAP_BLK_DEVICE: u32 = 5;
+const CAP_NET_DEVICE: u32 = 6;
+const CAP_SHM: u32 = 7;
+const CAP_FRAMEBUFFER: u32 = 8;
+const CAP_FACTORY: u32 = 9;
+
+const RIGHT_WRITE: u32 = 1;
+const RIGHT_READ: u32 = 2;
+const RIGHT_SPAWN: u32 = 1;
+const RIGHT_SEND: u32 = 1;
+const RIGHT_RECV: u32 = 2;
+
+const CAP_EACCES: u64 = 0xFFFFFFFFFFFFFFF3;
+
+const GRANT_CONSOLE_WRITE: u64 = 1;
+const GRANT_IPC0_SEND: u64 = 2;
+const GRANT_RAMFS_READ: u64 = 4;
+const GRANT_BLK_READ: u64 = 8;
+const GRANT_FSD_SERVER: u64 = 16;
+const GRANT_NETD_SERVER: u64 = 32;
+const GRANT_WM_SERVER: u64 = 64;
+
+// Entrada individual na tabela de capacidades de um processo (tipo, direitos e ID do objeto).
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct CapSlot {
+    pub cap_type: u32,
+    pub rights: u32,
+    pub object_id: u32,
+}
+
+// Contadores globais de auditoria da CSpace (validações aceitas, negações e concessões).
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct CSpaceStats {
+    pub checks_ok: u64,
+    pub denials: u64,
+    pub grants: u64,
+}
+
+// Envia um único byte `ch` na porta serial COM1 (0x3F8) com timeout anti-travamento.
+// Parâmetros: `com1` (capacidade PortIO<0x3F8>), `ch` (byte a transmitir).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn cspace_uart_putc(com1: cap PortIO<0x3F8>, ch: u8) {
+    let mut g: u32 = 0;
+    while (com1.in_u8(5) & 0x20) == 0 && g < 100000 {
+        g += 1;
+    }
+    if g < 100000 {
+        com1.out_u8(0, ch);
+    }
+}
+
+// Escreve uma string de diagnóstico da CSpace simultaneamente na serial COM1 e no framebuffer.
+// Parâmetros: `com1`, `fb`, `con` (estado do console) e `msg` (texto a imprimir).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn cspace_log(
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    msg: str
+) {
+    let n: usize = msg.len();
+    let mut i: usize = 0;
+    while i < n {
+        cspace_uart_putc(com1, msg.byte_at(i));
+        i += 1;
+    }
+    fb_console_write(fb, con, msg);
+}
+
+// Limpa todos os 24 slots de capacidade de um processo específico (`CAP_NONE`).
+// Parâmetros: `caps` (tabela global de capacidades), `proc_slot` (índice do processo 0..7).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_clear_proc(caps: cap MutColumn<CapSlot>, proc_slot: u32) {
+    if proc_slot >= CSPACE_PROCS {
+        return;
+    }
+    let base: u32 = proc_slot * CSPACE_SLOTS;
+    let mut i: u32 = 0;
+    while i < CSPACE_SLOTS {
+        caps[(base + i) as usize] = CapSlot {
+            cap_type: CAP_NONE,
+            rights: 0,
+            object_id: 0,
+        };
+        i += 1;
+    }
+}
+
+// Inicializa as CSpaces de todos os processos e zera os contadores de telemetria (`CSpaceStats`).
+// Parâmetros: `caps` (tabela global), `stats` (estatísticas de auditoria).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_init_all(
+    caps: cap MutColumn<CapSlot>,
+    stats: cap MutColumn<CSpaceStats>
+) {
+    let mut p: u32 = 0;
+    while p < CSPACE_PROCS {
+        cspace_clear_proc(caps, p);
+        p += 1;
+    }
+    stats[0] = CSpaceStats {
+        checks_ok: 0,
+        denials: 0,
+        grants: 0,
+    };
+}
+
+// Concede uma capacidade específica no índice `handle` da CSpace do processo `proc_slot`.
+// Parâmetros: `caps`, `stats`, `proc_slot`, `handle` (0..23), `cap_type`, `rights` e `object_id`.
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_grant(
+    caps: cap MutColumn<CapSlot>,
+    stats: cap MutColumn<CSpaceStats>,
+    proc_slot: u32,
+    handle: u32,
+    cap_type: u32,
+    rights: u32,
+    object_id: u32
+) {
+    if proc_slot >= CSPACE_PROCS || handle >= CSPACE_SLOTS {
+        return;
+    }
+    let idx: u32 = proc_slot * CSPACE_SLOTS + handle;
+    caps[idx as usize] = CapSlot {
+        cap_type: cap_type,
+        rights: rights,
+        object_id: object_id,
+    };
+    stats[0].grants = stats[0].grants + 1;
+}
+
+// Valida se o processo `proc_slot` possui em `handle` uma capacidade do tipo `req_type`
+// com todos os bits de `req_rights`; contabiliza sucesso ou negação em `stats`.
+// Parâmetros: `caps`, `stats`, `proc_slot`, `handle`, `req_type`, `req_rights`.
+// Retorno: `true` se autorizado, `false` caso contrário.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_check(
+    caps: cap MutColumn<CapSlot>,
+    stats: cap MutColumn<CSpaceStats>,
+    proc_slot: u32,
+    handle: u64,
+    req_type: u32,
+    req_rights: u32
+) -> bool {
+    if proc_slot >= CSPACE_PROCS || handle >= (CSPACE_SLOTS as u64) {
+        stats[0].denials = stats[0].denials + 1;
+        return false;
+    }
+    let idx: u32 = proc_slot * CSPACE_SLOTS + (handle as u32);
+    if caps[idx as usize].cap_type != req_type {
+        stats[0].denials = stats[0].denials + 1;
+        return false;
+    }
+    if (caps[idx as usize].rights & req_rights) != req_rights {
+        stats[0].denials = stats[0].denials + 1;
+        return false;
+    }
+    stats[0].checks_ok = stats[0].checks_ok + 1;
+    return true;
+}
+
+// Verifica se o processo `proc_slot` possui em qualquer slot uma capacidade compatível
+// com `req_type`, `req_rights` e `req_obj` (usado para atenuação de direitos no `SYS_SPAWN`).
+// Parâmetros: `caps`, `proc_slot`, `req_type`, `req_rights`, `req_obj`.
+// Retorno: `true` se o processo detém tal capacidade, `false` caso contrário.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_has_cap(
+    caps: cap MutColumn<CapSlot>,
+    proc_slot: u32,
+    req_type: u32,
+    req_rights: u32,
+    req_obj: u32
+) -> bool {
+    if proc_slot >= CSPACE_PROCS {
+        return false;
+    }
+    let base: u32 = proc_slot * CSPACE_SLOTS;
+    let mut i: u32 = 0;
+    while i < CSPACE_SLOTS {
+        let idx: u32 = base + i;
+        if caps[idx as usize].cap_type == req_type
+            && (caps[idx as usize].rights & req_rights) == req_rights
+            && caps[idx as usize].object_id == req_obj
+        {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Aloca o primeiro slot livre (`CAP_NONE`) na CSpace de `proc_slot` e grava a capacidade.
+// Parâmetros: `caps`, `stats`, `proc_slot`, `cap_type`, `rights`, `object_id`.
+// Retorno: índice do handle alocado (0..23) ou `-1` se a CSpace estiver cheia.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_alloc_grant(
+    caps: cap MutColumn<CapSlot>,
+    stats: cap MutColumn<CSpaceStats>,
+    proc_slot: u32,
+    cap_type: u32,
+    rights: u32,
+    object_id: u32
+) -> i32 {
+    if proc_slot >= CSPACE_PROCS {
+        return -1;
+    }
+    let base: u32 = proc_slot * CSPACE_SLOTS;
+    let mut i: u32 = 0;
+    while i < CSPACE_SLOTS {
+        if caps[(base + i) as usize].cap_type == CAP_NONE {
+            caps[(base + i) as usize] = CapSlot {
+                cap_type: cap_type,
+                rights: rights,
+                object_id: object_id,
+            };
+            stats[0].grants = stats[0].grants + 1;
+            return i as i32;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Consulta o tipo (`cap_type`) armazenado no `handle` do processo `proc_slot`.
+// Parâmetros: `caps`, `proc_slot`, `handle`.
+// Retorno: código `CAP_*` ou `CAP_NONE` se fora dos limites.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_get_type(
+    caps: cap MutColumn<CapSlot>,
+    proc_slot: u32,
+    handle: u64
+) -> u32 {
+    if proc_slot >= CSPACE_PROCS || handle >= (CSPACE_SLOTS as u64) {
+        return CAP_NONE;
+    }
+    let idx: u32 = proc_slot * CSPACE_SLOTS + (handle as u32);
+    return caps[idx as usize].cap_type;
+}
+
+// Consulta a máscara de direitos (`rights`) armazenada no `handle` do processo `proc_slot`.
+// Parâmetros: `caps`, `proc_slot`, `handle`.
+// Retorno: bitmask de direitos ou `0` se fora dos limites.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_get_rights(
+    caps: cap MutColumn<CapSlot>,
+    proc_slot: u32,
+    handle: u64
+) -> u32 {
+    if proc_slot >= CSPACE_PROCS || handle >= (CSPACE_SLOTS as u64) {
+        return 0;
+    }
+    let idx: u32 = proc_slot * CSPACE_SLOTS + (handle as u32);
+    return caps[idx as usize].rights;
+}
+
+// Consulta o identificador do objeto (`object_id`) associado ao `handle` do processo `proc_slot`.
+// Parâmetros: `caps`, `proc_slot`, `handle`.
+// Retorno: `object_id` do recurso (ex: canal IPC ou região SHM) ou `0` se fora dos limites.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_object_id(
+    caps: cap MutColumn<CapSlot>,
+    proc_slot: u32,
+    handle: u64
+) -> u32 {
+    if proc_slot >= CSPACE_PROCS || handle >= (CSPACE_SLOTS as u64) {
+        return 0;
+    }
+    let idx: u32 = proc_slot * CSPACE_SLOTS + (handle as u32);
+    return caps[idx as usize].object_id;
+}
+
+// Imprime na serial e no console framebuffer todos os handles ativos da CSpace de `proc_slot`.
+// Parâmetros: `caps`, `proc_slot`, `com1`, `fb`, `con`.
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn cspace_dump_proc(
+    caps: cap MutColumn<CapSlot>,
+    proc_slot: u32,
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>
+) {
+    if proc_slot >= CSPACE_PROCS {
+        return;
+    }
+    let mut hdr: str64 = str64::new();
+    hdr.push_str("[cspace] pid=");
+    hdr.push_u32(proc_slot);
+    hdr.push_str(" active handles:\n");
+    cspace_log(com1, fb, con, hdr.as_str());
+
+    let base: u32 = proc_slot * CSPACE_SLOTS;
+    let mut i: u32 = 0;
+    while i < CSPACE_SLOTS {
+        let idx: u32 = base + i;
+        let ct: u32 = caps[idx as usize].cap_type;
+        if ct != CAP_NONE {
+            let mut line: str64 = str64::new();
+            line.push_str("  cap[");
+            line.push_u32(i);
+            line.push_str("] ");
+            if ct == CAP_CONSOLE {
+                line.push_str("CONSOLE");
+            } else if ct == CAP_RAMFS {
+                line.push_str("RAMFS");
+            } else if ct == CAP_PROC_SPAWN {
+                line.push_str("PROC_SPAWN");
+            } else if ct == CAP_IPC_ENDPOINT {
+                line.push_str("IPC_EP");
+            } else if ct == CAP_BLK_DEVICE {
+                line.push_str("BLK_DEV");
+            } else if ct == CAP_NET_DEVICE {
+                line.push_str("NET_DEV");
+            } else if ct == CAP_SHM {
+                line.push_str("SHM");
+            } else if ct == CAP_FRAMEBUFFER {
+                line.push_str("FB_GOP");
+            } else if ct == CAP_FACTORY {
+                line.push_str("FACTORY");
+            } else {
+                line.push_str("UNKNOWN");
+            }
+            line.push_str(" rights=");
+            line.push_u32(caps[idx as usize].rights);
+            line.push_str(" obj=");
+            line.push_u32(caps[idx as usize].object_id);
+            line.push_str("\n");
+            cspace_log(com1, fb, con, line.as_str());
+        }
+        i += 1;
+    }
+}

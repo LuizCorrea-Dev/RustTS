@@ -31,7 +31,7 @@ pub struct GodotModuleOutput {
     pub config_py: String,
 }
 
-/// Transpilador para Godot Engine 4 (`rtsc --target godot` e `--target godot-module` — v2.3.1-rts).
+/// Transpilador para Godot Engine 4 (`rtsc --target godot` e `--target godot-module` — v2.4.0-rts).
 /// Gera classes `GDCLASS`, bindings `_bind_methods` com `ClassDB`, propriedades `@gdexport` via `ADD_PROPERTY`,
 /// `register_types.{h,cpp}` (`GDREGISTER_CLASS` / `ClassDB::register_class`) e scripts `SConstruct` / `SCsub` / `.gdextension`.
 pub struct GodotCodegen;
@@ -44,7 +44,7 @@ impl GodotCodegen {
         let guard = format!("{}_REGISTER_TYPES_H", mod_snake.to_ascii_uppercase());
 
         let mut reg_h = String::new();
-        reg_h.push_str("// Generated deterministically by rtsc 2.3.1-rts --target=godot\n");
+        reg_h.push_str("// Generated deterministically by rtsc 2.4.0-rts --target=godot\n");
         reg_h.push_str(&format!("#ifndef {}\n#define {}\n\n", guard, guard));
         reg_h.push_str("#include <godot_cpp/core/class_db.hpp>\n\n");
         reg_h.push_str("using namespace godot;\n\n");
@@ -59,7 +59,7 @@ impl GodotCodegen {
         reg_h.push_str(&format!("#endif // {}\n", guard));
 
         let mut reg_cpp = String::new();
-        reg_cpp.push_str("// Generated deterministically by rtsc 2.3.1-rts --target=godot\n");
+        reg_cpp.push_str("// Generated deterministically by rtsc 2.4.0-rts --target=godot\n");
         reg_cpp.push_str("#include \"register_types.h\"\n\n");
         for c in &classes {
             reg_cpp.push_str(&format!("#include \"{}\"\n", c.header_filename));
@@ -108,7 +108,7 @@ impl GodotCodegen {
 
         let sconstruct = format!(
             "#!/usr/bin/env python\n\
-             # Generated deterministically by rtsc 2.3.1-rts --target=godot\n\
+             # Generated deterministically by rtsc 2.4.0-rts --target=godot\n\
              import os\n\
              import sys\n\n\
              env = SConscript(\"godot-cpp/SConstruct\")\n\
@@ -163,7 +163,7 @@ impl GodotCodegen {
         let guard = format!("{}_REGISTER_TYPES_H", mod_snake.to_ascii_uppercase());
 
         let mut reg_h = String::new();
-        reg_h.push_str("// Generated deterministically by rtsc 2.3.1-rts --target=godot-module\n");
+        reg_h.push_str("// Generated deterministically by rtsc 2.4.0-rts --target=godot-module\n");
         reg_h.push_str(&format!("#ifndef {}\n#define {}\n\n", guard, guard));
         reg_h.push_str("#include \"modules/register_module_types.h\"\n\n");
         reg_h.push_str(&format!(
@@ -177,7 +177,7 @@ impl GodotCodegen {
         reg_h.push_str(&format!("#endif // {}\n", guard));
 
         let mut reg_cpp = String::new();
-        reg_cpp.push_str("// Generated deterministically by rtsc 2.3.1-rts --target=godot-module\n");
+        reg_cpp.push_str("// Generated deterministically by rtsc 2.4.0-rts --target=godot-module\n");
         reg_cpp.push_str("#include \"register_types.h\"\n\n");
         reg_cpp.push_str("#include \"core/object/class_db.h\"\n");
         for c in &classes {
@@ -199,13 +199,13 @@ impl GodotCodegen {
         reg_cpp.push_str("    if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {\n        return;\n    }\n}\n");
 
         let scsub = "#!/usr/bin/env python\n\
-                     # Generated deterministically by rtsc 2.3.1-rts --target=godot-module\n\
+                     # Generated deterministically by rtsc 2.4.0-rts --target=godot-module\n\
                      Import(\"env\")\n\n\
                      module_env = env.Clone()\n\
                      module_env.add_source_files(env.modules_sources, \"*.cpp\")\n"
             .to_string();
 
-        let config_py = "# Generated deterministically by rtsc 2.3.1-rts --target=godot-module\n\
+        let config_py = "# Generated deterministically by rtsc 2.4.0-rts --target=godot-module\n\
                          def can_build(env, platform):\n    \
                              return True\n\n\
                          def configure(env):\n    \
@@ -268,7 +268,7 @@ impl GodotCodegen {
 
                     let mut h = String::new();
                     h.push_str(&format!(
-                        "// Generated deterministically by rtsc 2.3.1-rts --target={}\n",
+                        "// Generated deterministically by rtsc 2.4.0-rts --target={}\n",
                         target_label
                     ));
                     h.push_str(&format!("#ifndef {}\n#define {}\n\n", guard, guard));
@@ -364,7 +364,7 @@ impl GodotCodegen {
 
                     let mut cpp = String::new();
                     cpp.push_str(&format!(
-                        "// Generated deterministically by rtsc 2.3.1-rts --target={}\n",
+                        "// Generated deterministically by rtsc 2.4.0-rts --target={}\n",
                         target_label
                     ));
                     cpp.push_str(&format!("#include \"{}\"\n", header_filename));
@@ -514,7 +514,7 @@ impl GodotCodegen {
 
             let mut h = String::new();
             h.push_str(&format!(
-                "// Generated deterministically by rtsc 2.3.1-rts --target={}\n",
+                "// Generated deterministically by rtsc 2.4.0-rts --target={}\n",
                 target_label
             ));
             h.push_str(&format!("#ifndef {}\n#define {}\n\n", guard, guard));
@@ -557,7 +557,7 @@ impl GodotCodegen {
 
             let mut cpp = String::new();
             cpp.push_str(&format!(
-                "// Generated deterministically by rtsc 2.3.1-rts --target={}\n",
+                "// Generated deterministically by rtsc 2.4.0-rts --target={}\n",
                 target_label
             ));
             cpp.push_str(&format!("#include \"{}\"\n", header_filename));
@@ -861,6 +861,7 @@ impl GodotCodegen {
                 }
             }
             Expr::BoolLit(b, _) => b.to_string(),
+            Expr::NullLit(_) => "nullptr".to_string(),
             Expr::StringLit(s, _) => format!("String(\"{}\")", s),
             Expr::Ident(name, _) => {
                 if name == "self" {
@@ -874,6 +875,8 @@ impl GodotCodegen {
                     UnaryOp::Neg => "-",
                     UnaryOp::Not => "!",
                     UnaryOp::BitNot => "~",
+                    UnaryOp::Deref => "*",
+                    UnaryOp::AddrOf | UnaryOp::AddrOfMut => "&",
                 };
                 format!("({}{})", op_str, Self::lower_godot_expr(inner))
             }
@@ -1054,6 +1057,8 @@ impl GodotCodegen {
                 PrimitiveType::U64 | PrimitiveType::Usize => "uint64_t".to_string(),
                 PrimitiveType::Bool => "bool".to_string(),
                 PrimitiveType::Str
+                | PrimitiveType::StrView
+                | PrimitiveType::String
                 | PrimitiveType::Str64
                 | PrimitiveType::Str128
                 | PrimitiveType::Str256 => "String".to_string(),
@@ -1075,6 +1080,8 @@ impl GodotCodegen {
         match ty {
             TypeExpr::Primitive(
                 PrimitiveType::Str
+                | PrimitiveType::StrView
+                | PrimitiveType::String
                 | PrimitiveType::Str64
                 | PrimitiveType::Str128
                 | PrimitiveType::Str256,
@@ -1093,6 +1100,8 @@ impl GodotCodegen {
                 PrimitiveType::F32 | PrimitiveType::F64 => "Variant::FLOAT",
                 PrimitiveType::Bool => "Variant::BOOL",
                 PrimitiveType::Str
+                | PrimitiveType::StrView
+                | PrimitiveType::String
                 | PrimitiveType::Str64
                 | PrimitiveType::Str128
                 | PrimitiveType::Str256 => "Variant::STRING",

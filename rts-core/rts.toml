@@ -1,0 +1,10 @@
+[package]
+name = "rts-core"
+version = "0.1.0-rts"
+entry = "kernel/boot/kernel_main.rts"
+
+[build]
+target = "baremetal-x86_64"
+
+[memory]
+static_arena_mb = 4

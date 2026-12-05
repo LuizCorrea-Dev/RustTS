@@ -1,0 +1,295 @@
+module rts_core.user.elf_loader;
+
+import pmm;
+import mm.vmm;
+
+// =============================================================================
+// rts-core v0.7.0 — Carregador ELF64 Freestanding e Lançador Isolado em Ring 3
+//
+// Papel no microkernel:
+//   - Faz parsing e validação de executáveis ELF64 (`ET_EXEC`, x86_64) vindos
+//     do RAMFS ou de memória compartilhada (SHM).
+//   - Aplica política estrita W^X nos segmentos `PT_LOAD`, valida limites
+//     canônicos no lower-half e configura pilha de usuário com guard page
+//     não mapeada (`ELF_STACK_GUARD_VA`).
+//   - Carrega imagens em PML4s isoladas por processo e devolve todos os frames
+//     ao PMM após o término da execução.
+// =============================================================================
+
+const ELF_STACK_GUARD_VA: u64 = 0x007FE000;
+const ELF_STACK_PAGE0_VA: u64 = 0x007FF000;
+const ELF_STACK_PAGE1_VA: u64 = 0x00800000;
+const ELF_STACK_TOP: u64 = 0x00800FF0;
+
+// Registra um par (endereço virtual, frame físico) mapeado pelo carregador ELF.
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct ElfMappedPage {
+    pub virt: u64,
+    pub phys: u64,
+}
+
+// Estado do carregador ELF64 (contagem de páginas mapeadas, ponto de entrada e último código de saída).
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct ElfLoaderState {
+    pub mapped_count: u32,
+    pub entry_rip: u64,
+    pub stack_top: u64,
+    pub last_exit_code: u64,
+}
+
+// Inicializa o estado do carregador ELF64 com contadores zerados e topo de pilha padrão.
+// Parâmetros: `loader` (coluna de estado do carregador).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn elf_init_state(loader: cap MutColumn<ElfLoaderState>) {
+    loader[0] = ElfLoaderState {
+        mapped_count: 0,
+        entry_rip: 0,
+        stack_top: ELF_STACK_TOP,
+        last_exit_code: 0,
+    };
+}
+
+// Lê um inteiro de 16 bits little-endian a partir do endereço virtual `va`.
+// Parâmetros: `mmu` (acesso à memória virtual), `va` (endereço de leitura).
+// Retorno: valor `u16` decodificado.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn elf_read_u16(mmu: cap PageTableRoot, va: u64) -> u16 {
+    let b0: u16 = mmu.read_virt_u8(va) as u16;
+    let b1: u16 = mmu.read_virt_u8(va + 1) as u16;
+    return b0 | (b1 << 8);
+}
+
+// Lê um inteiro de 32 bits little-endian a partir do endereço virtual `va`.
+// Parâmetros: `mmu` (acesso à memória virtual), `va` (endereço de leitura).
+// Retorno: valor `u32` decodificado.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn elf_read_u32(mmu: cap PageTableRoot, va: u64) -> u32 {
+    let b0: u32 = mmu.read_virt_u8(va) as u32;
+    let b1: u32 = mmu.read_virt_u8(va + 1) as u32;
+    let b2: u32 = mmu.read_virt_u8(va + 2) as u32;
+    let b3: u32 = mmu.read_virt_u8(va + 3) as u32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// Lê um inteiro de 64 bits little-endian a partir do endereço virtual `va`.
+// Parâmetros: `mmu` (acesso à memória virtual), `va` (endereço de leitura).
+// Retorno: valor `u64` decodificado.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn elf_read_u64(mmu: cap PageTableRoot, va: u64) -> u64 {
+    let lo: u64 = elf_read_u32(mmu, va) as u64;
+    let hi: u64 = elf_read_u32(mmu, va + 4) as u64;
+    return lo | (hi << 32);
+}
+
+// Desmapeia da tabela `pml4_phys` e libera no PMM todas as páginas rastreadas em `pages`.
+// Parâmetros: `mmu`, `pml4_phys`, `hhdm`, colunas do PMM (`words`, `stats`), `loader` e `pages`.
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn elf_unload_image(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>,
+    loader: cap MutColumn<ElfLoaderState>,
+    pages: cap MutColumn<ElfMappedPage>
+) {
+    let cnt: u32 = loader[0].mapped_count;
+    let mut i: u32 = 0;
+    while i < cnt {
+        let va: u64 = pages[i as usize].virt;
+        let phys: u64 = pages[i as usize].phys;
+        let _u: bool = vmm_unmap_page(mmu, pml4_phys, hhdm, va);
+        if phys != 0 {
+            let _f: bool = pmm_free_frame(phys, words, stats);
+        }
+        pages[i as usize] = ElfMappedPage { virt: 0, phys: 0 };
+        i += 1;
+    }
+    loader[0].mapped_count = 0;
+}
+
+// Carrega um executável ELF64 (`ET_EXEC` x86_64) na tabela de páginas `target_pml4_phys`,
+// aplicando W^X por segmento `PT_LOAD`, copiando dados do arquivo (com BSS zerado) e
+// mapeando 2 páginas de pilha Ring 3 com guard page desmapeada logo abaixo.
+// Parâmetros: `mmu`, `target_pml4_phys`, `hhdm`, `elf_va`, `elf_size` e colunas do PMM (`words`, `stats`).
+// Retorno: endereço virtual do ponto de entrada (`e_entry`) ou `0` se o ELF for inválido ou faltar memória.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn elf_load_into_pml4(
+    mmu: cap PageTableRoot,
+    target_pml4_phys: u64,
+    hhdm: u64,
+    elf_va: u64,
+    elf_size: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) -> u64 {
+    if target_pml4_phys == 0 || elf_va == 0 || elf_size < 64 {
+        return 0;
+    }
+    if (mmu.read_virt_u8(elf_va + 0) as u32) != 0x7F
+        || (mmu.read_virt_u8(elf_va + 1) as u32) != 69
+        || (mmu.read_virt_u8(elf_va + 2) as u32) != 76
+        || (mmu.read_virt_u8(elf_va + 3) as u32) != 70
+        || (mmu.read_virt_u8(elf_va + 4) as u32) != 2
+        || (mmu.read_virt_u8(elf_va + 5) as u32) != 1
+    {
+        return 0;
+    }
+
+    let e_type: u32 = elf_read_u16(mmu, elf_va + 16) as u32;
+    let e_machine: u32 = elf_read_u16(mmu, elf_va + 18) as u32;
+    let e_entry: u64 = elf_read_u64(mmu, elf_va + 24);
+    let e_phoff: u64 = elf_read_u64(mmu, elf_va + 32);
+    let e_phentsize: u32 = elf_read_u16(mmu, elf_va + 54) as u32;
+    let e_phnum: u32 = elf_read_u16(mmu, elf_va + 56) as u32;
+
+    if e_type != 2 || e_machine != 62 || e_phentsize < 56 || e_phnum == 0 || e_phnum > 32 {
+        return 0;
+    }
+    if e_entry < 0x1000 || e_entry >= 0x0000800000000000 {
+        return 0;
+    }
+    let ph_end: u64 = e_phoff + (e_phnum as u64) * (e_phentsize as u64);
+    if ph_end < e_phoff || ph_end > elf_size {
+        return 0;
+    }
+
+    let mut pi: u32 = 0;
+    while pi < e_phnum {
+        let ph_va: u64 = elf_va + e_phoff + (pi as u64) * (e_phentsize as u64);
+        let p_type: u32 = elf_read_u32(mmu, ph_va + 0);
+        if p_type == 1 {
+            let p_flags: u32 = elf_read_u32(mmu, ph_va + 4);
+            let p_offset: u64 = elf_read_u64(mmu, ph_va + 8);
+            let p_vaddr: u64 = elf_read_u64(mmu, ph_va + 16);
+            let p_filesz: u64 = elf_read_u64(mmu, ph_va + 32);
+            let p_memsz: u64 = elf_read_u64(mmu, ph_va + 40);
+
+            if (p_flags & 2) != 0 && (p_flags & 1) != 0 {
+                return 0;
+            }
+            if p_memsz > 0 {
+                if p_vaddr < 0x1000 || p_vaddr >= 0x0000800000000000 || p_filesz > p_memsz {
+                    return 0;
+                }
+                let seg_end: u64 = p_vaddr + p_memsz;
+                let file_end: u64 = p_offset + p_filesz;
+                if seg_end < p_vaddr || seg_end >= ELF_STACK_GUARD_VA || file_end < p_offset || file_end > elf_size {
+                    return 0;
+                }
+
+                let perm: u32 = if (p_flags & 1) != 0 {
+                    PAGE_PERM_USER_RX
+                } else if (p_flags & 2) != 0 {
+                    PAGE_PERM_USER_RW
+                } else {
+                    PAGE_PERM_USER_RO
+                };
+
+                let first_pg: u64 = p_vaddr & 0xFFFFFFFFFFFFF000;
+                let last_pg: u64 = (seg_end - 1) & 0xFFFFFFFFFFFFF000;
+                let seg_file_end: u64 = p_vaddr + p_filesz;
+                let mut cur_pg: u64 = first_pg;
+                let mut pg_done: bool = false;
+
+                while !pg_done {
+                    let mut frame: u64 = vmm_translate(mmu, target_pml4_phys, hhdm, cur_pg);
+                    if frame == 0 {
+                        frame = pmm_alloc_frame(words, stats);
+                        if frame == 0 {
+                            return 0;
+                        }
+                        mmu.zero_phys_page(hhdm, frame);
+                        let ok: bool = vmm_map_page(mmu, target_pml4_phys, hhdm, cur_pg, frame, perm, words, stats);
+                        if !ok {
+                            let _f: bool = pmm_free_frame(frame, words, stats);
+                            return 0;
+                        }
+                    }
+
+                    let pg_end_excl: u64 = cur_pg + 4096;
+                    let c_start: u64 = if cur_pg > p_vaddr { cur_pg } else { p_vaddr };
+                    let c_end: u64 = if pg_end_excl < seg_file_end { pg_end_excl } else { seg_file_end };
+                    let mut va_it: u64 = c_start;
+                    while va_it < c_end {
+                        let b: u8 = mmu.read_virt_u8(elf_va + p_offset + (va_it - p_vaddr));
+                        mmu.write_phys_u8(hhdm, frame + (va_it - cur_pg), b);
+                        va_it += 1;
+                    }
+
+                    if cur_pg == last_pg {
+                        pg_done = true;
+                    } else {
+                        cur_pg = cur_pg + 4096;
+                    }
+                }
+            }
+        }
+        pi += 1;
+    }
+
+    let _unmap_guard: bool = vmm_unmap_page(mmu, target_pml4_phys, hhdm, ELF_STACK_GUARD_VA);
+    let sp0: u64 = pmm_alloc_frame(words, stats);
+    let sp1: u64 = pmm_alloc_frame(words, stats);
+    if sp0 == 0 || sp1 == 0 {
+        if sp0 != 0 { let _f0: bool = pmm_free_frame(sp0, words, stats); }
+        if sp1 != 0 { let _f1: bool = pmm_free_frame(sp1, words, stats); }
+        return 0;
+    }
+    mmu.zero_phys_page(hhdm, sp0);
+    mmu.zero_phys_page(hhdm, sp1);
+    let ok0: bool = vmm_map_page(mmu, target_pml4_phys, hhdm, ELF_STACK_PAGE0_VA, sp0, PAGE_PERM_USER_RW, words, stats);
+    let ok1: bool = vmm_map_page(mmu, target_pml4_phys, hhdm, ELF_STACK_PAGE1_VA, sp1, PAGE_PERM_USER_RW, words, stats);
+    if !ok0 || !ok1 {
+        return 0;
+    }
+    return e_entry;
+}
+
+// Clona uma PML4 isolada do kernel, carrega o binário ELF64, executa-o em Ring 3 até `SYS_EXIT`,
+// restaura o CR3 do kernel e libera todos os frames físicos alocados para o processo.
+// Parâmetros: `mmu`, `cpu`, `pml4_phys`, `hhdm`, `elf_va`, `elf_size`, colunas PMM, `loader` e `pages`.
+// Retorno: código de saída do processo (>= 0) ou código negativo de erro (`-2` ELF inválido, `-4` falha ao clonar PML4).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn elf_load_and_run(
+    mmu: cap PageTableRoot,
+    cpu: cap CpuControl,
+    pml4_phys: u64,
+    hhdm: u64,
+    elf_va: u64,
+    elf_size: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>,
+    loader: cap MutColumn<ElfLoaderState>,
+    pages: cap MutColumn<ElfMappedPage>
+) -> i64 {
+    elf_unload_image(mmu, pml4_phys, hhdm, words, stats, loader, pages);
+    let proc_pml4: u64 = vmm_clone_kernel_pml4(mmu, pml4_phys, hhdm, words, stats);
+    if proc_pml4 == 0 {
+        return -4;
+    }
+    let entry: u64 = elf_load_into_pml4(mmu, proc_pml4, hhdm, elf_va, elf_size, words, stats);
+    if entry == 0 {
+        vmm_free_user_pml4(mmu, proc_pml4, hhdm, words, stats);
+        return -2;
+    }
+    loader[0].entry_rip = entry;
+    loader[0].stack_top = ELF_STACK_TOP;
+    mmu.switch_root_phys(proc_pml4);
+    let exit_code: u64 = cpu.enter_user_mode(entry, ELF_STACK_TOP);
+    mmu.switch_root_phys(pml4_phys);
+    vmm_free_user_pml4(mmu, proc_pml4, hhdm, words, stats);
+    loader[0].last_exit_code = exit_code;
+    return exit_code as i64;
+}

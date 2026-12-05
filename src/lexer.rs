@@ -243,6 +243,16 @@ pub enum TokenKind {
     AttrSealedSig,
     #[token("@open_sig")]
     AttrOpenSig,
+    #[token("@kernel_entry")]
+    AttrKernelEntry,
+    #[token("@link_section")]
+    AttrLinkSection,
+    #[token("@interrupt_handler")]
+    AttrInterruptHandler,
+    #[token("@panic_handler")]
+    AttrPanicHandler,
+    #[token("@align")]
+    AttrAlign,
 
     // Literais Booleanos
     #[token("true", |_| true)]

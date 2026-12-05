@@ -1,0 +1,151 @@
+module rts_core.mm.shm;
+
+import pmm;
+import mm.vmm;
+import abi.constants;
+
+// =============================================================================
+// rts-core v1.5.0 — Gerenciador de Memória Compartilhada (Zero-Copy SHM)
+//
+// Papel no microkernel:
+//   - Aloca regiões físicas contíguas de 4 KiB..64 KiB via PMM para comunicação
+//     zero-copy entre processos Ring 3 (ex.: rts-sh, fsd e netd).
+//   - Mapeia regiões SHM na PML4 de processos Ring 3 marcando todas as PTEs
+//     com `PAGE_PERM_USER_RW_FOREIGN` (bit 9 `PTE_OS_FOREIGN`), garantindo que
+//     `vmm_free_user_pml4` nunca libere frames compartilhados quando um processo
+//     participante encerra.
+//   - Gerencia o pool de até `SHM_MAX_REGIONS` (8) regiões:
+//       id 0 = 64 KiB pré-alocada (compartilhada entre rts-sh, fsd e netd)
+//       id 1 = 4 KiB pré-alocada (buffer TX/RX L2 do netd.elf)
+//       id 2..7 = alocação dinâmica sob demanda via `SYS_SHM_CREATE`
+// =============================================================================
+
+const SHM_MAX_REGIONS: u32 = 8;
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Descritor de uma região física contígua de memória compartilhada (endereço base e nº de páginas).
+@component
+pub struct ShmRegion {
+    pub phys_base: u64,
+    pub num_pages: u64,
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Inicializa o pool de regiões SHM: aloca shm0 (64 KiB / 16 páginas) e shm1 (4 KiB / 1 página),
+// zera todas as páginas físicas via HHDM (`mmu`, `hhdm`) e marca os slots 2..7 como livres.
+@sealed_sig
+pub fn shm_init_pool(
+    mmu: cap PageTableRoot,
+    hhdm: u64,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    shms: cap MutColumn<ShmRegion>
+) {
+    let shm0_phys: u64 = pmm_alloc_contiguous(16, pmm_words, pmm_stats);
+    let shm1_phys: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    let mut sp: u64 = 0;
+    while sp < 16 {
+        if shm0_phys != 0 {
+            mmu.zero_phys_page(hhdm, shm0_phys + sp * 4096);
+        }
+        sp += 1;
+    }
+    if shm1_phys != 0 {
+        mmu.zero_phys_page(hhdm, shm1_phys);
+    }
+    shms[0] = ShmRegion { phys_base: shm0_phys, num_pages: 16 };
+    shms[1] = ShmRegion { phys_base: shm1_phys, num_pages: 1 };
+
+    let mut si: u32 = 2;
+    while si < SHM_MAX_REGIONS {
+        shms[si as usize] = ShmRegion { phys_base: 0, num_pages: 0 };
+        si += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Aloca dinamicamente uma nova região SHM de `num_pages` páginas contíguas (1..16) no primeiro
+// slot livre (2..7), zera os frames via HHDM e retorna o `shm_id` alocado, ou `-1` em caso de erro.
+@sealed_sig
+pub fn shm_alloc_region(
+    mmu: cap PageTableRoot,
+    hhdm: u64,
+    num_pages: u64,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    shms: cap MutColumn<ShmRegion>
+) -> i32 {
+    if num_pages == 0 || num_pages > 16 {
+        return -1;
+    }
+    let mut free_sid: i32 = -1;
+    let mut si: u32 = 2;
+    while si < SHM_MAX_REGIONS {
+        if shms[si as usize].phys_base == 0 {
+            free_sid = si as i32;
+            break;
+        }
+        si += 1;
+    }
+    if free_sid < 0 {
+        return -1;
+    }
+    let pbase: u64 = pmm_alloc_contiguous(num_pages, pmm_words, pmm_stats);
+    if pbase == 0 {
+        return -1;
+    }
+    let mut zp: u64 = 0;
+    while zp < num_pages {
+        mmu.zero_phys_page(hhdm, pbase + zp * 4096);
+        zp += 1;
+    }
+    shms[free_sid as usize] = ShmRegion { phys_base: pbase, num_pages: num_pages };
+    return free_sid;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Mapeia a região SHM `sid` no endereço virtual `target_va` (alinhado a 4 KiB, na faixa de usuário)
+// da tabela `pml4_phys` usando `PAGE_PERM_USER_RW_FOREIGN` (bit 9 PTE_OS_FOREIGN).
+// Retorna o tamanho total mapeado em bytes, ou `0` se os parâmetros forem inválidos ou o mapeamento falhar.
+@sealed_sig
+pub fn shm_map_into_pml4(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    sid: u32,
+    target_va: u64,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    shms: cap MutColumn<ShmRegion>
+) -> u64 {
+    if sid >= SHM_MAX_REGIONS || shms[sid as usize].phys_base == 0 {
+        return 0;
+    }
+    if target_va < USER_SHM_VA_MIN || target_va >= USER_CANONICAL_LIMIT || (target_va & 0xFFF) != 0 {
+        return 0;
+    }
+    let pages: u64 = shms[sid as usize].num_pages;
+    let pbase: u64 = shms[sid as usize].phys_base;
+    let mut pg: u64 = 0;
+    while pg < pages {
+        let ok: bool = vmm_map_page(
+            mmu,
+            pml4_phys,
+            hhdm,
+            target_va + pg * 4096,
+            pbase + pg * 4096,
+            PAGE_PERM_USER_RW_FOREIGN,
+            pmm_words,
+            pmm_stats
+        );
+        if !ok {
+            return 0;
+        }
+        pg += 1;
+    }
+    return pages * 4096;
+}

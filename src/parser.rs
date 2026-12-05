@@ -93,7 +93,15 @@ impl Parser {
                 | TokenKind::AttrUnrealActor
                 | TokenKind::AttrUnrealImpl
                 | TokenKind::AttrUProperty
+                | TokenKind::AttrGodotNode
+                | TokenKind::AttrGodotImpl
+                | TokenKind::AttrGdExport
                 | TokenKind::AttrRoute
+                | TokenKind::AttrKernelEntry
+                | TokenKind::AttrLinkSection
+                | TokenKind::AttrInterruptHandler
+                | TokenKind::AttrPanicHandler
+                | TokenKind::AttrAlign
         )
     }
 
@@ -408,6 +416,51 @@ impl Parser {
                     self.expect(&TokenKind::RParen)?;
                     attrs.push(Attribute::Route { method, path });
                 }
+                Some(TokenKind::AttrKernelEntry) => {
+                    self.advance();
+                    attrs.push(Attribute::KernelEntry);
+                }
+                Some(TokenKind::AttrPanicHandler) => {
+                    self.advance();
+                    attrs.push(Attribute::PanicHandler);
+                }
+                Some(TokenKind::AttrLinkSection) => {
+                    self.advance();
+                    self.expect(&TokenKind::LParen)?;
+                    let section = self.expect_string_lit()?;
+                    self.expect(&TokenKind::RParen)?;
+                    attrs.push(Attribute::LinkSection { section });
+                }
+                Some(TokenKind::AttrInterruptHandler) => {
+                    self.advance();
+                    let mut vector: Option<u8> = None;
+                    if self.match_token(&TokenKind::LParen) {
+                        match self.peek_kind() {
+                            Some(TokenKind::HexLit(v)) | Some(TokenKind::IntLit(v)) => {
+                                let val = *v;
+                                self.advance();
+                                vector = Some((val & 0xFF) as u8);
+                            }
+                            _ => {
+                                let key = self.expect_ident()?;
+                                self.expect(&TokenKind::Assign)?;
+                                let val = self.expect_u64_lit()?;
+                                if key == "vector" {
+                                    vector = Some((val & 0xFF) as u8);
+                                }
+                            }
+                        }
+                        self.expect(&TokenKind::RParen)?;
+                    }
+                    attrs.push(Attribute::InterruptHandler { vector });
+                }
+                Some(TokenKind::AttrAlign) => {
+                    self.advance();
+                    self.expect(&TokenKind::LParen)?;
+                    let val = self.expect_u64_lit()?;
+                    self.expect(&TokenKind::RParen)?;
+                    attrs.push(Attribute::Align { bytes: val as u32 });
+                }
                 _ => break,
             }
         }
@@ -423,6 +476,7 @@ impl Parser {
         let struct_span = self.expect(&TokenKind::KwStruct)?.span;
         let start = pub_span.unwrap_or(struct_span);
         let name = self.expect_ident()?;
+        let type_params = self.parse_type_param_list()?;
         self.expect(&TokenKind::LBrace)?;
         let mut fields = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
@@ -445,9 +499,25 @@ impl Parser {
         Ok(StructDecl {
             attributes,
             name,
+            type_params,
             fields,
             span: start.merge(end),
         })
+    }
+
+    fn parse_type_param_list(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut params = Vec::new();
+        if self.match_token(&TokenKind::LAngle) {
+            while !self.check(&TokenKind::RAngle)
+                && !self.check(&TokenKind::Shr)
+                && !self.is_at_end()
+            {
+                params.push(self.expect_ident()?);
+                let _ = self.match_token(&TokenKind::Comma);
+            }
+            self.expect_closing_rangle()?;
+        }
+        Ok(params)
     }
 
     fn parse_enum(&mut self) -> Result<EnumDecl, ParseError> {
@@ -459,6 +529,7 @@ impl Parser {
         let enum_span = self.expect(&TokenKind::KwEnum)?.span;
         let start = pub_span.unwrap_or(enum_span);
         let name = self.expect_ident()?;
+        let type_params = self.parse_type_param_list()?;
         self.expect(&TokenKind::LBrace)?;
         let mut variants = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
@@ -482,6 +553,7 @@ impl Parser {
         let end = self.expect(&TokenKind::RBrace)?.span;
         Ok(EnumDecl {
             name,
+            type_params,
             variants,
             span: start.merge(end),
         })
@@ -492,6 +564,7 @@ impl Parser {
         let is_pub = self.match_token(&TokenKind::KwPub);
         self.expect(&TokenKind::KwFn)?;
         let name = self.expect_ident()?;
+        let type_params = self.parse_type_param_list()?;
         self.expect(&TokenKind::LParen)?;
 
         let mut params = Vec::new();
@@ -514,6 +587,7 @@ impl Parser {
             attributes,
             is_pub,
             name,
+            type_params,
             params,
             return_type,
             body,
@@ -608,6 +682,32 @@ impl Parser {
     }
 
     fn parse_type_expr(&mut self) -> Result<TypeExpr, ParseError> {
+        if self.match_token(&TokenKind::KwFn) {
+            self.expect(&TokenKind::LParen)?;
+            let mut params = Vec::new();
+            while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+                params.push(self.parse_type_expr()?);
+                let _ = self.match_token(&TokenKind::Comma);
+            }
+            self.expect(&TokenKind::RParen)?;
+            let return_type = if self.match_token(&TokenKind::Arrow) {
+                Some(Box::new(self.parse_type_expr()?))
+            } else {
+                None
+            };
+            return Ok(TypeExpr::FnPtr {
+                params,
+                return_type,
+            });
+        }
+        if self.match_token(&TokenKind::Star) {
+            let is_mut = self.match_token(&TokenKind::KwMut);
+            let inner = self.parse_type_expr()?;
+            return Ok(TypeExpr::RawPtr {
+                is_mut,
+                inner: Box::new(inner),
+            });
+        }
         if self.match_token(&TokenKind::KwCap) {
             let cap = self.parse_capability_spec()?;
             return Ok(TypeExpr::Capability(cap));
@@ -728,6 +828,14 @@ impl Parser {
                         let _ = self.match_token(&TokenKind::Comma);
                     }
                     self.expect_closing_rangle()?;
+                }
+                if generics.is_empty() {
+                    if name_cloned == "StrView" {
+                        return Ok(TypeExpr::Primitive(PrimitiveType::StrView));
+                    }
+                    if name_cloned == "String" {
+                        return Ok(TypeExpr::Primitive(PrimitiveType::String));
+                    }
                 }
                 Ok(TypeExpr::Named {
                     name: name_cloned,
@@ -1188,6 +1296,29 @@ impl Parser {
                 span,
             });
         }
+        if self.match_token(&TokenKind::Star) {
+            let operand = self.parse_unary()?;
+            let span = start.merge(operand.span());
+            return Ok(Expr::Unary {
+                op: UnaryOp::Deref,
+                expr: Box::new(operand),
+                span,
+            });
+        }
+        if self.match_token(&TokenKind::Amp) {
+            let is_mut = self.match_token(&TokenKind::KwMut);
+            let operand = self.parse_unary()?;
+            let span = start.merge(operand.span());
+            return Ok(Expr::Unary {
+                op: if is_mut {
+                    UnaryOp::AddrOfMut
+                } else {
+                    UnaryOp::AddrOf
+                },
+                expr: Box::new(operand),
+                span,
+            });
+        }
         self.parse_postfix()
     }
 
@@ -1215,15 +1346,86 @@ impl Parser {
                         span,
                     };
                 }
-            } else if self.match_token(&TokenKind::LBracket) {
-                let index = self.parse_expr()?;
-                let end = self.expect(&TokenKind::RBracket)?.span;
-                let span = expr.span().merge(end);
-                expr = Expr::Index {
-                    receiver: Box::new(expr),
-                    index: Box::new(index),
-                    span,
+            } else if self.match_token(&TokenKind::Arrow) {
+                let member = self.expect_ident()?;
+                let end_span = self.previous_span();
+                let deref_span = expr.span();
+                let deref_expr = Expr::Unary {
+                    op: UnaryOp::Deref,
+                    expr: Box::new(expr),
+                    span: deref_span,
                 };
+                if self.match_token(&TokenKind::LParen) {
+                    let args = self.parse_arg_list()?;
+                    let end = self.expect(&TokenKind::RParen)?.span;
+                    expr = Expr::MethodCall {
+                        receiver: Box::new(deref_expr),
+                        method: member,
+                        args,
+                        span: deref_span.merge(end),
+                    };
+                } else {
+                    expr = Expr::FieldAccess {
+                        receiver: Box::new(deref_expr),
+                        field: member,
+                        span: deref_span.merge(end_span),
+                    };
+                }
+            } else if self.match_token(&TokenKind::LBracket) {
+                if self.match_token(&TokenKind::DotDot) {
+                    if self.check(&TokenKind::RBracket) {
+                        let end = self.expect(&TokenKind::RBracket)?.span;
+                        let span = expr.span().merge(end);
+                        expr = Expr::MethodCall {
+                            receiver: Box::new(expr),
+                            method: "slice_from".to_string(),
+                            args: vec![Expr::IntLit(0, end)],
+                            span,
+                        };
+                    } else {
+                        let end_idx = self.parse_expr()?;
+                        let end = self.expect(&TokenKind::RBracket)?.span;
+                        let span = expr.span().merge(end);
+                        expr = Expr::MethodCall {
+                            receiver: Box::new(expr),
+                            method: "slice".to_string(),
+                            args: vec![Expr::IntLit(0, end), end_idx],
+                            span,
+                        };
+                    }
+                } else {
+                    let index = self.parse_expr()?;
+                    if self.match_token(&TokenKind::DotDot) {
+                        if self.check(&TokenKind::RBracket) {
+                            let end = self.expect(&TokenKind::RBracket)?.span;
+                            let span = expr.span().merge(end);
+                            expr = Expr::MethodCall {
+                                receiver: Box::new(expr),
+                                method: "slice_from".to_string(),
+                                args: vec![index],
+                                span,
+                            };
+                        } else {
+                            let end_idx = self.parse_expr()?;
+                            let end = self.expect(&TokenKind::RBracket)?.span;
+                            let span = expr.span().merge(end);
+                            expr = Expr::MethodCall {
+                                receiver: Box::new(expr),
+                                method: "slice".to_string(),
+                                args: vec![index, end_idx],
+                                span,
+                            };
+                        }
+                    } else {
+                        let end = self.expect(&TokenKind::RBracket)?.span;
+                        let span = expr.span().merge(end);
+                        expr = Expr::Index {
+                            receiver: Box::new(expr),
+                            index: Box::new(index),
+                            span,
+                        };
+                    }
+                }
             } else if self.match_token(&TokenKind::Question) {
                 let span = expr.span().merge(self.previous_span());
                 expr = Expr::TryOp {
@@ -1383,6 +1585,7 @@ impl Parser {
                         Ok(Expr::StaticCall {
                             namespace: ns,
                             func: member,
+                            type_args: vec![],
                             args,
                             span: tok.span.merge(end),
                         })
@@ -1399,6 +1602,7 @@ impl Parser {
                         let end = self.expect(&TokenKind::RBrace)?.span;
                         Ok(Expr::StructInit {
                             struct_name: member,
+                            type_args: vec![],
                             fields,
                             span: tok.span.merge(end),
                         })
@@ -1417,6 +1621,7 @@ impl Parser {
                     Ok(Expr::StaticCall {
                         namespace: "self".to_string(),
                         func: ns,
+                        type_args: vec![],
                         args,
                         span: tok.span.merge(end),
                     })
@@ -1431,6 +1636,7 @@ impl Parser {
                 Ok(Expr::StaticCall {
                     namespace: "Handle".to_string(),
                     func,
+                    type_args: vec![],
                     args,
                     span: tok.span.merge(end),
                 })
@@ -1449,6 +1655,7 @@ impl Parser {
                 Ok(Expr::StaticCall {
                     namespace: ns.to_string(),
                     func,
+                    type_args: vec![],
                     args,
                     span: tok.span.merge(end),
                 })
@@ -1463,6 +1670,7 @@ impl Parser {
                     Ok(Expr::StaticCall {
                         namespace: ns,
                         func: member,
+                        type_args: vec![],
                         args,
                         span: tok.span.merge(end),
                     })
@@ -1479,6 +1687,7 @@ impl Parser {
                     let end = self.expect(&TokenKind::RBrace)?.span;
                     Ok(Expr::StructInit {
                         struct_name: member,
+                        type_args: vec![],
                         fields,
                         span: tok.span.merge(end),
                     })
@@ -1493,15 +1702,101 @@ impl Parser {
             }
             TokenKind::Ident(ident_str) => {
                 let name = ident_str.clone();
-                // Chamada ou Enum `Namespace::member`
+                // Chamada, Turbofish (`foo::<T>(...)`, `Pair::<A, B> { ... }`, `Vec::<T>::new()`) ou Enum `Namespace::member`
                 if self.match_token(&TokenKind::ColonColon) {
+                    if self.match_token(&TokenKind::LAngle) {
+                        let mut type_args = Vec::new();
+                        while !self.check(&TokenKind::RAngle)
+                            && !self.check(&TokenKind::Shr)
+                            && !self.is_at_end()
+                        {
+                            type_args.push(self.parse_type_expr()?);
+                            let _ = self.match_token(&TokenKind::Comma);
+                        }
+                        self.expect_closing_rangle()?;
+                        if self.match_token(&TokenKind::LParen) {
+                            let args = self.parse_arg_list()?;
+                            let end = self.expect(&TokenKind::RParen)?.span;
+                            return Ok(Expr::StaticCall {
+                                namespace: "self".to_string(),
+                                func: name,
+                                type_args,
+                                args,
+                                span: tok.span.merge(end),
+                            });
+                        } else if self.match_token(&TokenKind::ColonColon) {
+                            let member = self.expect_ident()?;
+                            if self.match_token(&TokenKind::LParen) {
+                                let args = self.parse_arg_list()?;
+                                let end = self.expect(&TokenKind::RParen)?.span;
+                                return Ok(Expr::StaticCall {
+                                    namespace: name,
+                                    func: member,
+                                    type_args,
+                                    args,
+                                    span: tok.span.merge(end),
+                                });
+                            } else {
+                                return Ok(Expr::EnumConstructor {
+                                    enum_name: Some(name),
+                                    variant: member,
+                                    payload: None,
+                                    span: tok.span.merge(self.previous_span()),
+                                });
+                            }
+                        } else if !self.disallow_struct_lit && self.looks_like_struct_init() {
+                            self.advance();
+                            let mut fields = Vec::new();
+                            while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+                                let f_name = self.expect_ident()?;
+                                self.expect(&TokenKind::Colon)?;
+                                let f_expr = self.parse_expr()?;
+                                fields.push((f_name, f_expr));
+                                let _ = self.match_token(&TokenKind::Comma);
+                            }
+                            let end = self.expect(&TokenKind::RBrace)?.span;
+                            return Ok(Expr::StructInit {
+                                struct_name: name,
+                                type_args,
+                                fields,
+                                span: tok.span.merge(end),
+                            });
+                        } else {
+                            return Err(ParseError {
+                                message: format!(
+                                    "Expected '(', '::', or '{{' after generic arguments on '{}'",
+                                    name
+                                ),
+                                span: self.current_span(),
+                            });
+                        }
+                    }
                     let member = self.expect_ident()?;
+                    let mut member_type_args = Vec::new();
+                    if self.check(&TokenKind::ColonColon)
+                        && matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::LAngle)
+                        )
+                    {
+                        self.advance(); // ::
+                        self.advance(); // <
+                        while !self.check(&TokenKind::RAngle)
+                            && !self.check(&TokenKind::Shr)
+                            && !self.is_at_end()
+                        {
+                            member_type_args.push(self.parse_type_expr()?);
+                            let _ = self.match_token(&TokenKind::Comma);
+                        }
+                        self.expect_closing_rangle()?;
+                    }
                     if self.match_token(&TokenKind::LParen) {
                         let args = self.parse_arg_list()?;
                         let end = self.expect(&TokenKind::RParen)?.span;
                         Ok(Expr::StaticCall {
                             namespace: name,
                             func: member,
+                            type_args: member_type_args,
                             args,
                             span: tok.span.merge(end),
                         })
@@ -1518,6 +1813,7 @@ impl Parser {
                         let end = self.expect(&TokenKind::RBrace)?.span;
                         Ok(Expr::StructInit {
                             struct_name: member,
+                            type_args: vec![],
                             fields,
                             span: tok.span.merge(end),
                         })
@@ -1550,6 +1846,7 @@ impl Parser {
                     let end = self.expect(&TokenKind::RBrace)?.span;
                     Ok(Expr::StructInit {
                         struct_name: name,
+                        type_args: vec![],
                         fields,
                         span: tok.span.merge(end),
                     })
@@ -1559,9 +1856,12 @@ impl Parser {
                     Ok(Expr::StaticCall {
                         namespace: "self".to_string(),
                         func: name,
+                        type_args: vec![],
                         args,
                         span: tok.span.merge(end),
                     })
+                } else if name == "null" {
+                    Ok(Expr::NullLit(tok.span))
                 } else {
                     Ok(Expr::Ident(name, tok.span))
                 }
@@ -1709,6 +2009,20 @@ impl Parser {
             }
             _ => Err(ParseError {
                 message: format!("Expected identifier, found '{}'", self.peek_lexeme()),
+                span: self.current_span(),
+            }),
+        }
+    }
+
+    fn expect_u64_lit(&mut self) -> Result<u64, ParseError> {
+        match self.peek_kind() {
+            Some(TokenKind::HexLit(v)) | Some(TokenKind::IntLit(v)) => {
+                let res = *v;
+                self.advance();
+                Ok(res)
+            }
+            _ => Err(ParseError {
+                message: format!("Expected integer or hex literal, found '{}'", self.peek_lexeme()),
                 span: self.current_span(),
             }),
         }

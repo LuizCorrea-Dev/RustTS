@@ -3,21 +3,23 @@ use rtsc_core::bake_mesh::bake_fbx_to_zpmesh;
 use rtsc_core::bake_textures::bake_textures_dir;
 use rtsc_core::codegen_godot::GodotCodegen;
 use rtsc_core::codegen_gpu::GpuCodegen;
-use rtsc_core::codegen_llvm::LlvmIrCodegen;
+use rtsc_core::codegen_llvm::{BaremetalArch, LlvmIrCodegen};
 use rtsc_core::codegen_mlir::MlirCodegen;
 use rtsc_core::codegen_native::NativeCodegen;
 use rtsc_core::codegen_wasi::{WasiCodegen, DEFAULT_FUEL_LIMIT};
 use rtsc_core::codegen_ts_sdk::TsSdkCodegen;
 use rtsc_core::codegen_unity::UnityCodegen;
 use rtsc_core::codegen_unreal::UnrealCodegen;
-use rtsc_core::compile_and_check_project;
 use rtsc_core::gbnf_exporter::export_rustts_gbnf;
-use rtsc_core::read_static_arena_mb_from_rts_toml;
+use rtsc_core::{
+    compile_and_check_baremetal_project, compile_and_check_project,
+    read_static_arena_mb_from_rts_toml,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
-pub const RTSC_VERSION: &str = "2.3.1-rts";
+pub const RTSC_VERSION: &str = "2.4.0-rts";
 
 #[derive(ClapParser)]
 #[command(
@@ -73,7 +75,7 @@ enum Commands {
     Build {
         /// Path to the `.rts` file
         file: PathBuf,
-        /// Compilation target: `native` (C99/SIMD/SoA), `unreal` (UE5 UHT .h/.cpp), `unity` (C-ABI + C# NativeArray), `godot` (GDExtension), `godot-module` (SCons module), or `ts-sdk`
+        /// Compilation target: `native` (C99/SIMD/SoA), `llvm-ir`, `baremetal-x86_64`, `baremetal-aarch64`, `unreal` (UE5), `unity` (C-ABI), `godot` (GDExtension), `godot-module`, `wgsl`, `spirv`, `wasi`, or `ts-sdk`
         #[arg(long = "target", default_value = "native")]
         target: String,
         /// Write output directly to UTF-8 file (without BOM) instead of stdout
@@ -285,6 +287,67 @@ fn compile_llvm_ir_with_clang(
     }
 }
 
+fn compile_baremetal_obj_with_clang(
+    ll_file: &Path,
+    obj_file: &Path,
+    arch: BaremetalArch,
+    debug_symbols: bool,
+) {
+    let Some(clang) = find_clang_binary() else {
+        eprintln!("error: LLVM/Clang ('clang') not found in PATH or standard installation paths.");
+        process::exit(1);
+    };
+    let triple = match arch {
+        BaremetalArch::X86_64 | BaremetalArch::UserspaceX86_64 => "x86_64-unknown-none-elf",
+        BaremetalArch::Aarch64 => "aarch64-unknown-none-elf",
+    };
+    let mut cmd = Command::new(&clang);
+    cmd.args([
+        "-x",
+        "ir",
+        "-target",
+        triple,
+        "-ffreestanding",
+        "-fno-builtin",
+        "-c",
+    ]);
+    if arch == BaremetalArch::X86_64 {
+        cmd.args([
+            "-mno-red-zone",
+            "-mcmodel=kernel",
+            "-mno-mmx",
+            "-mno-sse",
+            "-mno-sse2",
+        ]);
+    } else if arch == BaremetalArch::UserspaceX86_64 {
+        cmd.args([
+            "-mno-red-zone",
+            "-mcmodel=small",
+            "-mno-mmx",
+            "-mno-sse",
+            "-mno-sse2",
+        ]);
+    }
+    if debug_symbols {
+        cmd.args(["-g", "-O0"]);
+    } else {
+        cmd.arg("-O2");
+    }
+    cmd.args(["-Wno-override-module"])
+        .arg(ll_file)
+        .arg("-o")
+        .arg(obj_file);
+
+    let status = cmd.status().unwrap_or_else(|err| {
+        eprintln!("Failed to invoke '{}': {}", clang.display(), err);
+        process::exit(1);
+    });
+    if !status.success() {
+        eprintln!("error: bare-metal freestanding object compilation failed via '{}'.", clang.display());
+        process::exit(status.code().unwrap_or(1));
+    }
+}
+
 fn scaffold_project(target_dir: &Path) {
     let src_dir = target_dir.join("src");
     let build_dir = target_dir.join("build");
@@ -297,7 +360,7 @@ fn scaffold_project(target_dir: &Path) {
         .unwrap_or("meu_projeto_rts");
 
     let rts_toml = format!(
-        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\ncompiler = \"2.3.1-rts\"\ntarget = \"native\"\n\n[memory]\nstatic_arena_mb = 16\n",
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\ncompiler = \"2.4.0-rts\"\ntarget = \"native\"\n\n[memory]\nstatic_arena_mb = 16\n",
         project_name
     );
     write_utf8_no_bom(&target_dir.join("rts.toml"), &rts_toml);
@@ -346,11 +409,11 @@ pub fn main() -> i32 {
     let leitura: Result<f32, FalhaSensor> = self::monitorar(lim, i2c, cooler);
     match leitura {
         Ok(temp) => {
-            io::print_f32("[RustTS v2.3.1-rts] Temperatura Nominal (C): ", temp);
+            io::print_f32("[RustTS v2.4.0-rts] Temperatura Nominal (C): ", temp);
             return 0;
         },
         Err(falha) => {
-            io::println("[RustTS v2.3.1-rts] Alerta: Falha de Sensor Detectada!");
+            io::println("[RustTS v2.4.0-rts] Alerta: Falha de Sensor Detectada!");
             return 1;
         },
     }
@@ -362,7 +425,7 @@ pub fn main() -> i32 {
     }
 
     println!(
-        "[rtsc 2.3.1-rts] Initialized RustTS project in '{}'\n  -> Run project: rtsc run {}",
+        "[rtsc 2.4.0-rts] Initialized RustTS project in '{}'\n  -> Run project: rtsc run {}",
         target_dir.display(),
         main_rts_path.display()
     );
@@ -478,7 +541,19 @@ fn main() {
                 process::exit(1);
             }
 
-            let (module_opt, report) = compile_and_check_project(&file);
+            let is_baremetal_target = matches!(
+                target.as_str(),
+                "baremetal"
+                    | "baremetal-x86_64"
+                    | "baremetal-aarch64"
+                    | "userspace"
+                    | "userspace-x86_64"
+            );
+            let (module_opt, report) = if is_baremetal_target {
+                compile_and_check_baremetal_project(&file)
+            } else {
+                compile_and_check_project(&file)
+            };
             if report.status != "ok" {
                 if json_diagnostics {
                     println!("{}", report.to_json_pretty());
@@ -499,15 +574,15 @@ fn main() {
                 if let Some(dir) = &out_dir {
                     let h_path = dir.join(format!("{}.h", stem));
                     write_utf8_no_bom(&h_path, &header_code);
-                    println!("[rtsc 2.3.1-rts] Emitted C/C++ ABI header: {}", h_path.display());
+                    println!("[rtsc 2.4.0-rts] Emitted C/C++ ABI header: {}", h_path.display());
                 } else if let Some(out_path) = &output {
                     let h_path = out_path.with_extension("h");
                     write_utf8_no_bom(&h_path, &header_code);
-                    println!("[rtsc 2.3.1-rts] Emitted C/C++ ABI header: {}", h_path.display());
+                    println!("[rtsc 2.4.0-rts] Emitted C/C++ ABI header: {}", h_path.display());
                 } else {
                     let h_path = PathBuf::from("build").join(format!("{}.h", stem));
                     write_utf8_no_bom(&h_path, &header_code);
-                    println!("[rtsc 2.3.1-rts] Emitted C/C++ ABI header: {}", h_path.display());
+                    println!("[rtsc 2.4.0-rts] Emitted C/C++ ABI header: {}", h_path.display());
                 }
             }
 
@@ -515,11 +590,11 @@ fn main() {
                 let ts_code = TsSdkCodegen::emit_typescript_sdk(&module);
                 if let Some(out_path) = output {
                     write_utf8_no_bom(&out_path, &ts_code);
-                    println!("[rtsc 2.3.1-rts] Emitted TypeScript SDK: {}", out_path.display());
+                    println!("[rtsc 2.4.0-rts] Emitted TypeScript SDK: {}", out_path.display());
                 } else if let Some(dir) = out_dir {
                     let p = dir.join(format!("{}_sdk.ts", stem));
                     write_utf8_no_bom(&p, &ts_code);
-                    println!("[rtsc 2.3.1-rts] Emitted TypeScript SDK: {}", p.display());
+                    println!("[rtsc 2.4.0-rts] Emitted TypeScript SDK: {}", p.display());
                 } else {
                     println!("{}", ts_code);
                 }
@@ -553,16 +628,16 @@ fn main() {
                         });
                         compile_c99_with_clang(&c_path, &bin_path, &include_dirs, &lib_dirs, &link_libs, debug_symbols);
                         println!(
-                            "[rtsc 2.3.1-rts] Compiled native AVX2 binary: {}",
+                            "[rtsc 2.4.0-rts] Compiled native AVX2 binary: {}",
                             bin_path.display()
                         );
                     } else if let Some(out_path) = output {
                         write_utf8_no_bom(&out_path, &c99_code);
-                        println!("[rtsc 2.3.1-rts] Emitted C99 source: {}", out_path.display());
+                        println!("[rtsc 2.4.0-rts] Emitted C99 source: {}", out_path.display());
                     } else if let Some(dir) = out_dir {
                         let p = dir.join(format!("{}.c", stem));
                         write_utf8_no_bom(&p, &c99_code);
-                        println!("[rtsc 2.3.1-rts] Emitted C99 source: {}", p.display());
+                        println!("[rtsc 2.4.0-rts] Emitted C99 source: {}", p.display());
                     } else {
                         println!("{}", c99_code);
                     }
@@ -580,7 +655,7 @@ fn main() {
                             write_utf8_no_bom(&h_path, &artifact.header_code);
                             write_utf8_no_bom(&cpp_path, &artifact.source_code);
                             println!(
-                                "[rtsc 2.3.1-rts] Emitted Unreal UHT files: {}, {}",
+                                "[rtsc 2.4.0-rts] Emitted Unreal UHT files: {}, {}",
                                 h_path.display(),
                                 cpp_path.display()
                             );
@@ -610,7 +685,7 @@ fn main() {
                         write_utf8_no_bom(&rs_path, &out.rust_ffi_code);
                         write_utf8_no_bom(&cs_path, &out.csharp_wrapper_code);
                         println!(
-                            "[rtsc 2.3.1-rts] Emitted Unity FFI files: {}, {}",
+                            "[rtsc 2.4.0-rts] Emitted Unity FFI files: {}, {}",
                             rs_path.display(),
                             cs_path.display()
                         );
@@ -638,7 +713,7 @@ fn main() {
                             &out.gdextension_manifest,
                         );
                         println!(
-                            "[rtsc 2.3.1-rts] Emitted Godot 4 GDExtension (C++17 / SCons) project in: {}",
+                            "[rtsc 2.4.0-rts] Emitted Godot 4 GDExtension (C++17 / SCons) project in: {}",
                             dir.display()
                         );
                     } else {
@@ -671,7 +746,7 @@ fn main() {
                         write_utf8_no_bom(&dir.join("SCsub"), &out.scsub);
                         write_utf8_no_bom(&dir.join("config.py"), &out.config_py);
                         println!(
-                            "[rtsc 2.3.1-rts] Emitted Godot 4 Custom C++17 Module (SCons) in: {}",
+                            "[rtsc 2.4.0-rts] Emitted Godot 4 Custom C++17 Module (SCons) in: {}",
                             dir.display()
                         );
                     } else {
@@ -689,11 +764,11 @@ fn main() {
                     let mlir_code = MlirCodegen::emit_mlir(&module);
                     if let Some(out_path) = output {
                         write_utf8_no_bom(&out_path, &mlir_code);
-                        println!("[rtsc 2.3.1-rts] Emitted MLIR SSA module: {}", out_path.display());
+                        println!("[rtsc 2.4.0-rts] Emitted MLIR SSA module: {}", out_path.display());
                     } else if let Some(dir) = out_dir {
                         let p = dir.join(format!("{}.mlir", stem));
                         write_utf8_no_bom(&p, &mlir_code);
-                        println!("[rtsc 2.3.1-rts] Emitted MLIR SSA module: {}", p.display());
+                        println!("[rtsc 2.4.0-rts] Emitted MLIR SSA module: {}", p.display());
                     } else {
                         println!("{}", mlir_code);
                     }
@@ -719,16 +794,53 @@ fn main() {
                             debug_symbols,
                         );
                         println!(
-                            "[rtsc 2.3.1-rts] Direct LLVM IR (.ll -> native binary) compiled: {}",
+                            "[rtsc 2.4.0-rts] Direct LLVM IR (.ll -> native binary) compiled: {}",
                             bin_path.display()
                         );
                     } else if let Some(out_path) = output {
                         write_utf8_no_bom(&out_path, &ir_code);
-                        println!("[rtsc 2.3.1-rts] Emitted LLVM IR (.ll) module: {}", out_path.display());
+                        println!("[rtsc 2.4.0-rts] Emitted LLVM IR (.ll) module: {}", out_path.display());
                     } else if let Some(dir) = out_dir {
                         let p = dir.join(format!("{}.ll", stem));
                         write_utf8_no_bom(&p, &ir_code);
-                        println!("[rtsc 2.3.1-rts] Emitted LLVM IR (.ll) module: {}", p.display());
+                        println!("[rtsc 2.4.0-rts] Emitted LLVM IR (.ll) module: {}", p.display());
+                    } else {
+                        println!("{}", ir_code);
+                    }
+                }
+                "baremetal" | "baremetal-x86_64" | "baremetal-aarch64" | "userspace"
+                | "userspace-x86_64" => {
+                    let arch = if target == "baremetal-aarch64" {
+                        BaremetalArch::Aarch64
+                    } else if target == "userspace" || target == "userspace-x86_64" {
+                        BaremetalArch::UserspaceX86_64
+                    } else {
+                        BaremetalArch::X86_64
+                    };
+                    let ir_code = LlvmIrCodegen::emit_baremetal_llvm_ir(&module, arch, arena_mb);
+                    if compile_bin {
+                        let build_dir = out_dir.unwrap_or_else(|| PathBuf::from("build"));
+                        let ll_path = build_dir.join(format!("{}.ll", stem));
+                        let obj_path = output.unwrap_or_else(|| build_dir.join(format!("{}.o", stem)));
+                        write_utf8_no_bom(&ll_path, &ir_code);
+                        compile_baremetal_obj_with_clang(&ll_path, &obj_path, arch, debug_symbols);
+                        println!(
+                            "[rtsc 2.4.0-rts] Bare-metal freestanding object (.o) compiled: {}",
+                            obj_path.display()
+                        );
+                    } else if let Some(out_path) = output {
+                        write_utf8_no_bom(&out_path, &ir_code);
+                        println!(
+                            "[rtsc 2.4.0-rts] Emitted bare-metal LLVM IR (.ll): {}",
+                            out_path.display()
+                        );
+                    } else if let Some(dir) = out_dir {
+                        let p = dir.join(format!("{}.ll", stem));
+                        write_utf8_no_bom(&p, &ir_code);
+                        println!(
+                            "[rtsc 2.4.0-rts] Emitted bare-metal LLVM IR (.ll): {}",
+                            p.display()
+                        );
                     } else {
                         println!("{}", ir_code);
                     }
@@ -738,14 +850,14 @@ fn main() {
                     if let Some(out_path) = output {
                         write_utf8_no_bom(&out_path, &wgsl_code);
                         println!(
-                            "[rtsc 2.3.1-rts] Emitted WebGPU WGSL Compute Shader: {}",
+                            "[rtsc 2.4.0-rts] Emitted WebGPU WGSL Compute Shader: {}",
                             out_path.display()
                         );
                     } else if let Some(dir) = out_dir {
                         let p = dir.join(format!("{}.wgsl", stem));
                         write_utf8_no_bom(&p, &wgsl_code);
                         println!(
-                            "[rtsc 2.3.1-rts] Emitted WebGPU WGSL Compute Shader: {}",
+                            "[rtsc 2.4.0-rts] Emitted WebGPU WGSL Compute Shader: {}",
                             p.display()
                         );
                     } else {
@@ -784,7 +896,7 @@ fn main() {
                             process::exit(1);
                         }
                         println!(
-                            "[rtsc 2.3.1-rts] Emitted SPIR-V 1.5 Binary Module (magic 0x07230203, {} bytes): {}",
+                            "[rtsc 2.4.0-rts] Emitted SPIR-V 1.5 Binary Module (magic 0x07230203, {} bytes): {}",
                             spv_bytes.len(),
                             out_path.display()
                         );
@@ -793,14 +905,14 @@ fn main() {
                         if let Some(out_path) = output {
                             write_utf8_no_bom(&out_path, &spvasm_code);
                             println!(
-                                "[rtsc 2.3.1-rts] Emitted SPIR-V 1.5 Assembly (.spvasm): {}",
+                                "[rtsc 2.4.0-rts] Emitted SPIR-V 1.5 Assembly (.spvasm): {}",
                                 out_path.display()
                             );
                         } else if let Some(dir) = out_dir {
                             let p = dir.join(format!("{}.spvasm", stem));
                             write_utf8_no_bom(&p, &spvasm_code);
                             println!(
-                                "[rtsc 2.3.1-rts] Emitted SPIR-V 1.5 Assembly (.spvasm): {}",
+                                "[rtsc 2.4.0-rts] Emitted SPIR-V 1.5 Assembly (.spvasm): {}",
                                 p.display()
                             );
                         } else {
@@ -832,7 +944,7 @@ fn main() {
                             process::exit(1);
                         }
                         println!(
-                            "[rtsc 2.3.1-rts] Emitted WASI Fuel-Metered Binary (.wasm, fuel={}, {} bytes): {}",
+                            "[rtsc 2.4.0-rts] Emitted WASI Fuel-Metered Binary (.wasm, fuel={}, {} bytes): {}",
                             fuel_limit,
                             wasm_bytes.len(),
                             out_path.display()
@@ -842,7 +954,7 @@ fn main() {
                         if let Some(out_path) = output {
                             write_utf8_no_bom(&out_path, &wat_code);
                             println!(
-                                "[rtsc 2.3.1-rts] Emitted WASI Fuel-Metered Text (.wat, fuel={}): {}",
+                                "[rtsc 2.4.0-rts] Emitted WASI Fuel-Metered Text (.wat, fuel={}): {}",
                                 fuel_limit,
                                 out_path.display()
                             );
@@ -850,7 +962,7 @@ fn main() {
                             let p = dir.join(format!("{}.wat", stem));
                             write_utf8_no_bom(&p, &wat_code);
                             println!(
-                                "[rtsc 2.3.1-rts] Emitted WASI Fuel-Metered Text (.wat, fuel={}): {}",
+                                "[rtsc 2.4.0-rts] Emitted WASI Fuel-Metered Text (.wat, fuel={}): {}",
                                 fuel_limit,
                                 p.display()
                             );

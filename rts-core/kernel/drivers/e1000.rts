@@ -1,0 +1,521 @@
+module rts_core.drivers.e1000;
+
+import pmm;
+import mm.vmm;
+import drivers.pci;
+
+// =============================================================================
+// rts-core v1.7.0 — Driver PCI Nativo Intel PRO/1000 MT (e1000)
+//
+// Papel no microkernel:
+//   - Fornece transporte Ethernet L2 nativo via MMIO para a pilha de rede do
+//     microkernel, suportando controladores 82540EM (0x100E), 82545EM (0x100F)
+//     e 82574L (0x10D3) da Intel (Vendor 0x8086).
+//   - Mapeia BAR0 MMIO (128 KiB) em 0xFFFFFFFF90040000 como não-cacheável (PCD/PWT/NX).
+//   - Lê o endereço MAC de hardware via EEPROM (EERD) com fallback para RAL0/RAH0.
+//   - Aloca 32 descritores RX (32 x 2048 B DMA) e 16 descritores TX.
+//   - Opera TX/RX síncrono em polling limpando o bit DD sem vazamentos no PMM.
+// =============================================================================
+
+const E1000_VENDOR: u32 = 0x8086;
+const E1000_DEV_82540EM: u32 = 0x100E;
+const E1000_DEV_82545EM: u32 = 0x100F;
+const E1000_DEV_82574L: u32 = 0x10D3;
+
+const E1000_MMIO_VA: u64 = 0xFFFFFFFF90040000;
+const E1000_RX_DESC_CNT: u32 = 32;
+const E1000_TX_DESC_CNT: u32 = 16;
+
+// Register offsets
+const E1000_REG_CTRL: u32 = 0x0000;
+const E1000_REG_EERD: u32 = 0x0014;
+const E1000_REG_ICR: u32 = 0x00C0;
+const E1000_REG_IMC: u32 = 0x00D8;
+const E1000_REG_RCTL: u32 = 0x0100;
+const E1000_REG_TCTL: u32 = 0x0400;
+const E1000_REG_TIPG: u32 = 0x0410;
+const E1000_REG_RDBAL: u32 = 0x2800;
+const E1000_REG_RDBAH: u32 = 0x2804;
+const E1000_REG_RDLEN: u32 = 0x2808;
+const E1000_REG_RDH: u32 = 0x2810;
+const E1000_REG_RDT: u32 = 0x2818;
+const E1000_REG_TDBAL: u32 = 0x3800;
+const E1000_REG_TDBAH: u32 = 0x3804;
+const E1000_REG_TDLEN: u32 = 0x3808;
+const E1000_REG_TDH: u32 = 0x3810;
+const E1000_REG_TDT: u32 = 0x3818;
+const E1000_REG_MTA: u32 = 0x5200;
+const E1000_REG_RAL0: u32 = 0x5400;
+const E1000_REG_RAH0: u32 = 0x5404;
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Mantém o estado da NIC e1000: anéis DMA RX/TX, MAC de hardware e estatísticas de tráfego.
+@component
+pub struct E1000State {
+    pub ready: bool,
+    pub dev_id: u32,
+    pub mmio_phys: u64,
+    pub rx_ring_phys: u64,
+    pub rx_bufs_phys: u64,
+    pub rx_cur: u32,
+    pub tx_ring_phys: u64,
+    pub tx_buf_phys: u64,
+    pub tx_tail: u32,
+    pub mac0: u8,
+    pub mac1: u8,
+    pub mac2: u8,
+    pub mac3: u8,
+    pub mac4: u8,
+    pub mac5: u8,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Envia um byte (`ch`) pela porta serial COM1 (`com1`) aguardando o registrador de transmissão ficar pronto.
+@sealed_sig
+fn e1000_uart_putc(com1: cap PortIO<0x3F8>, ch: u8) {
+    let mut g: u32 = 0;
+    while (com1.in_u8(5) & 0x20) == 0 && g < 100000 {
+        g += 1;
+    }
+    if g < 100000 {
+        com1.out_u8(0, ch);
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Imprime uma string (`s`) na porta serial COM1 (`com1`) para logs de inicialização da NIC.
+@sealed_sig
+fn e1000_uart_str(com1: cap PortIO<0x3F8>, s: str) {
+    let n: usize = s.len();
+    let mut i: usize = 0;
+    while i < n {
+        e1000_uart_putc(com1, s.byte_at(i));
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Converte os 4 bits inferiores de `v` no caractere ASCII hexadecimal maiúsculo ('0'-'9', 'A'-'F').
+@sealed_sig
+fn e1000_hex_nib(v: u8) -> u8 {
+    let n: u8 = v & 0x0F;
+    if n < 10 {
+        return (48 as u8) + n;
+    }
+    return (55 as u8) + n;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Formata e imprime o endereço MAC de 6 octetos (`m0`..`m5`) no formato `XX:XX:XX:XX:XX:XX` na COM1.
+@sealed_sig
+fn e1000_uart_mac(com1: cap PortIO<0x3F8>, m0: u8, m1: u8, m2: u8, m3: u8, m4: u8, m5: u8) {
+    e1000_uart_putc(com1, e1000_hex_nib(m0 >> 4));
+    e1000_uart_putc(com1, e1000_hex_nib(m0));
+    e1000_uart_putc(com1, 58 as u8);
+    e1000_uart_putc(com1, e1000_hex_nib(m1 >> 4));
+    e1000_uart_putc(com1, e1000_hex_nib(m1));
+    e1000_uart_putc(com1, 58 as u8);
+    e1000_uart_putc(com1, e1000_hex_nib(m2 >> 4));
+    e1000_uart_putc(com1, e1000_hex_nib(m2));
+    e1000_uart_putc(com1, 58 as u8);
+    e1000_uart_putc(com1, e1000_hex_nib(m3 >> 4));
+    e1000_uart_putc(com1, e1000_hex_nib(m3));
+    e1000_uart_putc(com1, 58 as u8);
+    e1000_uart_putc(com1, e1000_hex_nib(m4 >> 4));
+    e1000_uart_putc(com1, e1000_hex_nib(m4));
+    e1000_uart_putc(com1, 58 as u8);
+    e1000_uart_putc(com1, e1000_hex_nib(m5 >> 4));
+    e1000_uart_putc(com1, e1000_hex_nib(m5));
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Escreve `val` (16 bits, little-endian) no endereço físico `phys` via HHDM (`mmu`, `hhdm`).
+@sealed_sig
+fn e1000_phys_write_u16(mmu: cap PageTableRoot, hhdm: u64, phys: u64, val: u16) {
+    mmu.write_phys_u8(hhdm, phys + 0, (val & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, phys + 1, ((val >> 8) & 0xFF) as u8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Lê e retorna um inteiro de 16 bits em little-endian do endereço físico `phys` via HHDM.
+@sealed_sig
+fn e1000_phys_read_u16(mmu: cap PageTableRoot, hhdm: u64, phys: u64) -> u16 {
+    let b0: u16 = mmu.read_phys_u8(hhdm, phys + 0) as u16;
+    let b1: u16 = mmu.read_phys_u8(hhdm, phys + 1) as u16;
+    return b0 | (b1 << 8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Lê uma palavra de 16 bits da EEPROM interna da e1000 no endereço `addr` via registrador EERD.
+// Retorna o valor de 16 bits nos bits inferiores ou `0xFFFFFFFF` em caso de timeout.
+@sealed_sig
+fn e1000_read_eeprom(mmio: cap MmioRegion<0xFFFFFFFF90040000>, cpu: cap CpuControl, addr: u32) -> u32 {
+    mmio.write_u32_volatile(E1000_REG_EERD, 1 | ((addr & 0xFF) << 8));
+    cpu.barrier();
+    let mut g: u32 = 0;
+    while g < 50000 {
+        let v: u32 = mmio.read_u32_volatile(E1000_REG_EERD);
+        if (v & 0x10) != 0 {
+            return (v >> 16) & 0xFFFF;
+        }
+        g += 1;
+    }
+    return 0xFFFFFFFF;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Localiza uma placa Intel e1000 no PCI, mapeia seu BAR0 MMIO (128 KiB), executa reset de hardware,
+// lê o MAC, aloca e configura os anéis RX/TX e habilita recepção/transmissão.
+// Preenche `nic[0]` e retorna `true` se a NIC foi inicializada com sucesso.
+@sealed_sig
+pub fn e1000_init(
+    pci_cfg: cap PortIO<0xCF8>,
+    com1: cap PortIO<0x3F8>,
+    e1000_mmio: cap MmioRegion<0xFFFFFFFF90040000>,
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    cpu: cap CpuControl,
+    hhdm: u64,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    pci_dev: cap MutColumn<PciDevice>,
+    nic: cap MutColumn<E1000State>
+) -> bool {
+    nic[0] = E1000State {
+        ready: false,
+        dev_id: 0,
+        mmio_phys: 0,
+        rx_ring_phys: 0,
+        rx_bufs_phys: 0,
+        rx_cur: 0,
+        tx_ring_phys: 0,
+        tx_buf_phys: 0,
+        tx_tail: 0,
+        mac0: 0 as u8,
+        mac1: 0 as u8,
+        mac2: 0 as u8,
+        mac3: 0 as u8,
+        mac4: 0 as u8,
+        mac5: 0 as u8,
+        tx_packets: 0,
+        rx_packets: 0,
+        tx_bytes: 0,
+        rx_bytes: 0,
+    };
+
+    let mut found: bool = pci_find_device(pci_cfg, E1000_VENDOR, E1000_DEV_82540EM, pci_dev);
+    if !found {
+        found = pci_find_device(pci_cfg, E1000_VENDOR, E1000_DEV_82545EM, pci_dev);
+    }
+    if !found {
+        found = pci_find_device(pci_cfg, E1000_VENDOR, E1000_DEV_82574L, pci_dev);
+    }
+    if !found {
+        return false;
+    }
+
+    // Habilita Memory Space (bit 1) + Bus Master (bit 2)
+    let cmd_cur: u32 = pci_read_u32(pci_cfg, pci_dev[0].bus, pci_dev[0].dev, pci_dev[0].func, 0x04);
+    pci_write_u32(pci_cfg, pci_dev[0].bus, pci_dev[0].dev, pci_dev[0].func, 0x04, cmd_cur | 0x06);
+
+    let bar0: u32 = pci_read_u32(pci_cfg, pci_dev[0].bus, pci_dev[0].dev, pci_dev[0].func, 0x10);
+    if (bar0 & 1) != 0 || (bar0 & 0xFFFFF000) == 0 {
+        return false;
+    }
+    let mmio_phys: u64 = (bar0 & 0xFFFFF000) as u64;
+
+    // Mapeia 128 KiB (32 páginas) de MMIO não-cacheável (PCD + PWT + NX)
+    let mut mp: u64 = 0;
+    while mp < 32 {
+        let ok: bool = vmm_map_page(
+            mmu,
+            pml4_phys,
+            hhdm,
+            E1000_MMIO_VA + mp * 4096,
+            mmio_phys + mp * 4096,
+            PAGE_PERM_MMIO_RW,
+            pmm_words,
+            pmm_stats
+        );
+        if !ok {
+            return false;
+        }
+        mmu.invlpg(E1000_MMIO_VA + mp * 4096);
+        mp += 1;
+    }
+
+    // Reset + Set Link Up + mascara todas as IRQs (polling mode)
+    e1000_mmio.write_u32_volatile(E1000_REG_IMC, 0xFFFFFFFF);
+    e1000_mmio.write_u32_volatile(E1000_REG_CTRL, 0x04000000); // RST
+    cpu.barrier();
+    let mut rw: u32 = 0;
+    while rw < 50000 {
+        rw += 1;
+    }
+    e1000_mmio.write_u32_volatile(E1000_REG_IMC, 0xFFFFFFFF);
+    let _icr: u32 = e1000_mmio.read_u32_volatile(E1000_REG_ICR);
+    let ctrl_now: u32 = e1000_mmio.read_u32_volatile(E1000_REG_CTRL);
+    e1000_mmio.write_u32_volatile(E1000_REG_CTRL, ctrl_now | 0x00000040); // SLU
+    cpu.barrier();
+
+    // Lê MAC da EEPROM (EERD) com fallback para RAL0/RAH0
+    let mut m0: u8 = 0 as u8;
+    let mut m1: u8 = 0 as u8;
+    let mut m2: u8 = 0 as u8;
+    let mut m3: u8 = 0 as u8;
+    let mut m4: u8 = 0 as u8;
+    let mut m5: u8 = 0 as u8;
+
+    let ew0: u32 = e1000_read_eeprom(e1000_mmio, cpu, 0);
+    let ew1: u32 = e1000_read_eeprom(e1000_mmio, cpu, 1);
+    let ew2: u32 = e1000_read_eeprom(e1000_mmio, cpu, 2);
+    if ew0 != 0xFFFFFFFF && ew1 != 0xFFFFFFFF && ew2 != 0xFFFFFFFF && (ew0 | ew1 | ew2) != 0 && (ew0 & ew1 & ew2) != 0xFFFF {
+        m0 = (ew0 & 0xFF) as u8;
+        m1 = ((ew0 >> 8) & 0xFF) as u8;
+        m2 = (ew1 & 0xFF) as u8;
+        m3 = ((ew1 >> 8) & 0xFF) as u8;
+        m4 = (ew2 & 0xFF) as u8;
+        m5 = ((ew2 >> 8) & 0xFF) as u8;
+    } else {
+        let ral: u32 = e1000_mmio.read_u32_volatile(E1000_REG_RAL0);
+        let rah: u32 = e1000_mmio.read_u32_volatile(E1000_REG_RAH0);
+        m0 = (ral & 0xFF) as u8;
+        m1 = ((ral >> 8) & 0xFF) as u8;
+        m2 = ((ral >> 16) & 0xFF) as u8;
+        m3 = ((ral >> 24) & 0xFF) as u8;
+        m4 = (rah & 0xFF) as u8;
+        m5 = ((rah >> 8) & 0xFF) as u8;
+    }
+
+    let ral_v: u32 = (m0 as u32) | ((m1 as u32) << 8) | ((m2 as u32) << 16) | ((m3 as u32) << 24);
+    let rah_v: u32 = (m4 as u32) | ((m5 as u32) << 8) | 0x80000000;
+    e1000_mmio.write_u32_volatile(E1000_REG_RAL0, ral_v);
+    e1000_mmio.write_u32_volatile(E1000_REG_RAH0, rah_v);
+
+    // Limpa Multicast Table Array (128 dwords)
+    let mut mi: u32 = 0;
+    while mi < 128 {
+        e1000_mmio.write_u32_volatile(E1000_REG_MTA + mi * 4, 0 as u32);
+        mi += 1;
+    }
+
+    // Aloca anéis DMA via PMM (todos < 1 GiB)
+    let rx_ring_phys: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    let rx_bufs_phys: u64 = pmm_alloc_contiguous(16, pmm_words, pmm_stats); // 32 x 2048B = 64 KiB
+    let tx_ring_phys: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    let tx_buf_phys: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    if rx_ring_phys == 0 || rx_bufs_phys == 0 || tx_ring_phys == 0 || tx_buf_phys == 0 {
+        return false;
+    }
+
+    mmu.zero_phys_page(hhdm, rx_ring_phys);
+    mmu.zero_phys_page(hhdm, tx_ring_phys);
+    mmu.zero_phys_page(hhdm, tx_buf_phys);
+    let mut bp: u64 = 0;
+    while bp < 16 {
+        mmu.zero_phys_page(hhdm, rx_bufs_phys + bp * 4096);
+        bp += 1;
+    }
+
+    // Configura 32 descritores RX (16 bytes cada)
+    let mut ri: u64 = 0;
+    while ri < (E1000_RX_DESC_CNT as u64) {
+        let d: u64 = rx_ring_phys + ri * 16;
+        mmu.write_phys_u64(hhdm, d + 0, rx_bufs_phys + ri * 2048);
+        mmu.write_phys_u64(hhdm, d + 8, 0);
+        ri += 1;
+    }
+    e1000_mmio.write_u32_volatile(E1000_REG_RDBAL, rx_ring_phys as u32);
+    e1000_mmio.write_u32_volatile(E1000_REG_RDBAH, 0 as u32);
+    e1000_mmio.write_u32_volatile(E1000_REG_RDLEN, E1000_RX_DESC_CNT * 16);
+    e1000_mmio.write_u32_volatile(E1000_REG_RDH, 0 as u32);
+    e1000_mmio.write_u32_volatile(E1000_REG_RDT, E1000_RX_DESC_CNT - 1);
+    // RCTL: EN | SBP | UPE | MPE | BAM | SECRC (BSIZE=2048B)
+    e1000_mmio.write_u32_volatile(E1000_REG_RCTL, 0x0400801A);
+
+    // Configura 16 descritores TX (16 bytes cada)
+    let mut ti: u64 = 0;
+    while ti < (E1000_TX_DESC_CNT as u64) {
+        let d: u64 = tx_ring_phys + ti * 16;
+        mmu.write_phys_u64(hhdm, d + 0, 0);
+        mmu.write_phys_u64(hhdm, d + 8, 0);
+        mmu.write_phys_u8(hhdm, d + 12, 1 as u8); // DD = 1 (free)
+        ti += 1;
+    }
+    e1000_mmio.write_u32_volatile(E1000_REG_TDBAL, tx_ring_phys as u32);
+    e1000_mmio.write_u32_volatile(E1000_REG_TDBAH, 0 as u32);
+    e1000_mmio.write_u32_volatile(E1000_REG_TDLEN, E1000_TX_DESC_CNT * 16);
+    e1000_mmio.write_u32_volatile(E1000_REG_TDH, 0 as u32);
+    e1000_mmio.write_u32_volatile(E1000_REG_TDT, 0 as u32);
+    e1000_mmio.write_u32_volatile(E1000_REG_TIPG, 0x0060200A);
+    // TCTL: EN | PSP | CT=0x0F | COLD=0x40 | RTLC
+    e1000_mmio.write_u32_volatile(E1000_REG_TCTL, 0x010400FA);
+    cpu.barrier();
+
+    nic[0] = E1000State {
+        ready: true,
+        dev_id: pci_dev[0].device_id,
+        mmio_phys: mmio_phys,
+        rx_ring_phys: rx_ring_phys,
+        rx_bufs_phys: rx_bufs_phys,
+        rx_cur: 0,
+        tx_ring_phys: tx_ring_phys,
+        tx_buf_phys: tx_buf_phys,
+        tx_tail: 0,
+        mac0: m0,
+        mac1: m1,
+        mac2: m2,
+        mac3: m3,
+        mac4: m4,
+        mac5: m5,
+        tx_packets: 0,
+        rx_packets: 0,
+        tx_bytes: 0,
+        rx_bytes: 0,
+    };
+
+    let mut msg: str128 = str128::new();
+    msg.push_str("[e1000] PCI ");
+    msg.push_u32(pci_dev[0].bus);
+    msg.push_str(":");
+    msg.push_u32(pci_dev[0].dev);
+    msg.push_str(".");
+    msg.push_u32(pci_dev[0].func);
+    msg.push_str(" id=0x8086:");
+    msg.push_hex(pci_dev[0].device_id);
+    msg.push_str(" MMIO=");
+    msg.push_hex(bar0 & 0xFFFFF000);
+    msg.push_str(" rx=32 tx=16 mac=");
+    e1000_uart_str(com1, msg.as_str());
+    e1000_uart_mac(com1, m0, m1, m2, m3, m4, m5);
+    e1000_uart_str(com1, "\n");
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Retorna o endereço físico do buffer de transmissão (TX) onde o chamador deve escrever o quadro Ethernet.
+@sealed_sig
+pub fn e1000_tx_frame_phys(nic: cap MutColumn<E1000State>) -> u64 {
+    return nic[0].tx_buf_phys;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Retorna o endereço físico do buffer temporário (metade superior da página TX) onde quadros RX são copiados.
+@sealed_sig
+pub fn e1000_rx_scratch_phys(nic: cap MutColumn<E1000State>) -> u64 {
+    return nic[0].tx_buf_phys + 2048;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Transmite um quadro Ethernet de `frame_len` bytes (1..1514) já gravado em `tx_buf_phys`,
+// atualizando o registrador TDT e aguardando o bit DD no descritor TX. Retorna `true` se concluído.
+@sealed_sig
+pub fn e1000_send(
+    e1000_mmio: cap MmioRegion<0xFFFFFFFF90040000>,
+    mmu: cap PageTableRoot,
+    cpu: cap CpuControl,
+    hhdm: u64,
+    nic: cap MutColumn<E1000State>,
+    frame_len: u32
+) -> bool {
+    if !nic[0].ready || frame_len == 0 || frame_len > 1514 {
+        return false;
+    }
+    let idx: u32 = nic[0].tx_tail;
+    let d: u64 = nic[0].tx_ring_phys + (idx as u64) * 16;
+
+    mmu.write_phys_u64(hhdm, d + 0, nic[0].tx_buf_phys);
+    e1000_phys_write_u16(mmu, hhdm, d + 8, frame_len as u16);
+    mmu.write_phys_u8(hhdm, d + 10, 0 as u8);    // cso
+    mmu.write_phys_u8(hhdm, d + 11, 0x0B as u8); // cmd: EOP | IFCS | RS
+    mmu.write_phys_u8(hhdm, d + 12, 0 as u8);    // status = 0
+    mmu.write_phys_u8(hhdm, d + 13, 0 as u8);    // css
+    e1000_phys_write_u16(mmu, hhdm, d + 14, 0 as u16);
+
+    let next_tail: u32 = (idx + 1) & (E1000_TX_DESC_CNT - 1);
+    nic[0].tx_tail = next_tail;
+    cpu.barrier();
+    e1000_mmio.write_u32_volatile(E1000_REG_TDT, next_tail);
+    cpu.barrier();
+
+    let mut spins: u32 = 0;
+    let mut done: bool = false;
+    while spins < 5000000 {
+        cpu.barrier();
+        let st: u8 = mmu.read_phys_u8(hhdm, d + 12);
+        if ((st as u32) & 1) != 0 {
+            done = true;
+            break;
+        }
+        spins += 1;
+    }
+    if done {
+        nic[0].tx_packets = nic[0].tx_packets + 1;
+        nic[0].tx_bytes = nic[0].tx_bytes + (frame_len as u64);
+    }
+    return done;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Verifica em polling o próximo descritor RX (`rx_cur`); se houver quadro pronto (bit DD),
+// copia o payload para `e1000_rx_scratch_phys`, recicla o descritor via RDT e retorna o tamanho em bytes (ou 0).
+@sealed_sig
+pub fn e1000_poll_rx(
+    e1000_mmio: cap MmioRegion<0xFFFFFFFF90040000>,
+    mmu: cap PageTableRoot,
+    cpu: cap CpuControl,
+    hhdm: u64,
+    nic: cap MutColumn<E1000State>
+) -> u32 {
+    if !nic[0].ready {
+        return 0;
+    }
+    let idx: u32 = nic[0].rx_cur;
+    let d: u64 = nic[0].rx_ring_phys + (idx as u64) * 16;
+
+    cpu.barrier();
+    let st: u32 = mmu.read_phys_u8(hhdm, d + 12) as u32;
+    if (st & 1) == 0 {
+        return 0;
+    }
+
+    let raw_len: u32 = e1000_phys_read_u16(mmu, hhdm, d + 8) as u32;
+    let frame_len: u32 = if raw_len > 1514 { 1514 } else { raw_len };
+    if frame_len > 0 {
+        let src: u64 = nic[0].rx_bufs_phys + (idx as u64) * 2048;
+        let dst: u64 = e1000_rx_scratch_phys(nic);
+        let mut bi: u32 = 0;
+        while bi < frame_len {
+            let b: u8 = mmu.read_phys_u8(hhdm, src + (bi as u64));
+            mmu.write_phys_u8(hhdm, dst + (bi as u64), b);
+            bi += 1;
+        }
+        nic[0].rx_packets = nic[0].rx_packets + 1;
+        nic[0].rx_bytes = nic[0].rx_bytes + (frame_len as u64);
+    }
+
+    // Limpa status DD e devolve descritor ao hardware via RDT
+    mmu.write_phys_u8(hhdm, d + 12, 0 as u8);
+    mmu.write_phys_u8(hhdm, d + 13, 0 as u8);
+    cpu.barrier();
+    e1000_mmio.write_u32_volatile(E1000_REG_RDT, idx);
+    nic[0].rx_cur = (idx + 1) & (E1000_RX_DESC_CNT - 1);
+    return frame_len;
+}

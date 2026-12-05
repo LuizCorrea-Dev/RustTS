@@ -1,0 +1,524 @@
+module rts_core.drivers.ahci;
+
+import pmm;
+import mm.vmm;
+import drivers.pci;
+
+// =============================================================================
+// rts-core v1.6.0 — Driver de Bloco SATA AHCI (Classe PCI 01:06:01, BAR5 MMIO)
+//
+// Papel no microkernel:
+//   - Fornece acesso síncrono a discos SATA em nível de setor (512 bytes) para
+//     subsistemas de armazenamento persistente, 100% em RustTS puro.
+//   - Mapeia BAR5 (ABAR) como MMIO não-cacheável (PCD + PWT + NX, W^X estrito).
+//   - Enumera portas SATA ativas (DET==3, IPM==1, SIG==0x00000101).
+//   - Trava rígida anti-corrupção: NUNCA seleciona a Porta 0 (disco UEFI/FAT32
+//     de boot) e recusa qualquer disco com assinatura MBR/FAT32 0x55AA no setor 0.
+//   - Suporta IDENTIFY (0xEC), READ DMA EXT (0x25), WRITE DMA EXT (0x35) e
+//     FLUSH CACHE EXT (0xEA) com timeouts defensivos em modo polling.
+// =============================================================================
+
+const AHCI_MMIO_VA: u64 = 0xFFFFFFFF90030000;
+const SATA_SIG_ATA: u32 = 0x00000101;
+
+const ATA_CMD_IDENTIFY: u8 = 0xEC;
+const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
+const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_CMD_FLUSH_EXT: u8 = 0xEA;
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Armazena o estado operacional, endereços físicos DMA e contadores do driver AHCI.
+@component
+pub struct AhciState {
+    pub ready: bool,
+    pub bus: u32,
+    pub dev: u32,
+    pub func: u32,
+    pub abar_phys: u64,
+    pub port: u32,
+    pub capacity_sectors: u64,
+    pub clb_phys: u64,
+    pub fb_phys: u64,
+    pub ctba_phys: u64,
+    pub dma_phys: u64,
+    pub read_ops: u64,
+    pub write_ops: u64,
+    pub flush_ops: u64,
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Envia um único byte (`ch`) pela porta serial COM1 (`com1`) aguardando o FIFO TX ficar livre.
+@sealed_sig
+fn ahci_uart_putc(com1: cap PortIO<0x3F8>, ch: u8) {
+    let mut g: u32 = 0;
+    while (com1.in_u8(5) & 0x20) == 0 && g < 100000 {
+        g += 1;
+    }
+    if g < 100000 {
+        com1.out_u8(0, ch);
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Imprime uma string (`s`) byte a byte na porta serial COM1 (`com1`) para diagnóstico do driver.
+@sealed_sig
+fn ahci_uart_str(com1: cap PortIO<0x3F8>, s: str) {
+    let n: usize = s.len();
+    let mut i: usize = 0;
+    while i < n {
+        ahci_uart_putc(com1, s.byte_at(i));
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Escreve um inteiro `val` de 32 bits em little-endian no endereço físico `phys` via HHDM (`mmu`, `hhdm`).
+@sealed_sig
+fn ahci_phys_write_u32(mmu: cap PageTableRoot, hhdm: u64, phys: u64, val: u32) {
+    mmu.write_phys_u8(hhdm, phys + 0, (val & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, phys + 1, ((val >> 8) & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, phys + 2, ((val >> 16) & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, phys + 3, ((val >> 24) & 0xFF) as u8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Lê e retorna um inteiro de 16 bits em little-endian a partir do endereço físico `phys` via HHDM.
+@sealed_sig
+fn ahci_phys_read_u16(mmu: cap PageTableRoot, hhdm: u64, phys: u64) -> u16 {
+    let b0: u16 = mmu.read_phys_u8(hhdm, phys + 0) as u16;
+    let b1: u16 = mmu.read_phys_u8(hhdm, phys + 1) as u16;
+    return b0 | (b1 << 8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Para o motor de comandos da porta AHCI no offset `pbase` (limpa PxCMD.ST e PxCMD.FRE)
+// e aguarda os bits CR/FR zerarem antes de reprogramar CLB/FB.
+@sealed_sig
+fn ahci_port_stop(ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>, cpu: cap CpuControl, pbase: u32) {
+    let mut cmd: u32 = ahci_mmio.read_u32_volatile(pbase + 0x18);
+    cmd = cmd & 0xFFFFFFEE; // clear ST (bit 0) and FRE (bit 4)
+    ahci_mmio.write_u32_volatile(pbase + 0x18, cmd);
+    cpu.barrier();
+    let mut g: u32 = 0;
+    while g < 500000 {
+        let cur: u32 = ahci_mmio.read_u32_volatile(pbase + 0x18);
+        if (cur & 0xC000) == 0 {
+            break;
+        }
+        g += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Inicia o motor de comandos da porta AHCI em `pbase`, aguardando PxCMD.CR zerar e
+// habilitando recepção de FIS (FRE) seguida de execução de comandos (ST).
+@sealed_sig
+fn ahci_port_start(ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>, cpu: cap CpuControl, pbase: u32) {
+    let mut g: u32 = 0;
+    while g < 500000 {
+        if (ahci_mmio.read_u32_volatile(pbase + 0x18) & 0x8000) == 0 {
+            break;
+        }
+        g += 1;
+    }
+    let c0: u32 = ahci_mmio.read_u32_volatile(pbase + 0x18);
+    ahci_mmio.write_u32_volatile(pbase + 0x18, c0 | 0x0010); // FRE (bit 4)
+    cpu.barrier();
+    let c1: u32 = ahci_mmio.read_u32_volatile(pbase + 0x18);
+    ahci_mmio.write_u32_volatile(pbase + 0x18, c1 | 0x0001); // ST (bit 0)
+    cpu.barrier();
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Monta um Command Header (slot 0), um FIS Host-to-Device (0x27) e uma entrada PRDT
+// para o comando `ata_cmd` no endereço `lba` (`sec_count` setores), dispara PxCI bit 0
+// e faz polling até conclusão ou timeout. Retorna `true` se o comando completou sem erro.
+@sealed_sig
+fn ahci_issue_cmd(
+    ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>,
+    mmu: cap PageTableRoot,
+    cpu: cap CpuControl,
+    hhdm: u64,
+    pbase: u32,
+    clb_phys: u64,
+    ctba_phys: u64,
+    dma_phys: u64,
+    ata_cmd: u8,
+    lba: u64,
+    sec_count: u32,
+    is_write: bool,
+    has_data: bool,
+    lba_mode: bool
+) -> bool {
+    // Wait for BSY (0x80) and DRQ (0x08) to clear
+    let mut wg: u32 = 0;
+    while wg < 1000000 {
+        let tfd: u32 = ahci_mmio.read_u32_volatile(pbase + 0x20);
+        if (tfd & 0x88) == 0 {
+            break;
+        }
+        wg += 1;
+    }
+    if wg >= 1000000 {
+        return false;
+    }
+
+    // Clear pending port interrupt status
+    ahci_mmio.write_u32_volatile(pbase + 0x10, 0xFFFFFFFF);
+    cpu.barrier();
+
+    // Zero command table (256 bytes)
+    let mut zi: u64 = 0;
+    while zi < 256 {
+        mmu.write_phys_u64(hhdm, ctba_phys + zi, 0);
+        zi += 8;
+    }
+
+    // Command Header slot 0 (32 bytes at clb_phys)
+    let mut dw0: u32 = 5; // CFL = 5 DWORDs (20-byte RegH2D FIS)
+    if is_write {
+        dw0 = dw0 | 0x40; // W bit (bit 6)
+    }
+    if has_data {
+        dw0 = dw0 | (1 << 16); // PRDTL = 1
+    }
+    ahci_phys_write_u32(mmu, hhdm, clb_phys + 0, dw0);
+    ahci_phys_write_u32(mmu, hhdm, clb_phys + 4, 0 as u32);
+    ahci_phys_write_u32(mmu, hhdm, clb_phys + 8, ctba_phys as u32);
+    ahci_phys_write_u32(mmu, hhdm, clb_phys + 12, 0 as u32);
+
+    // FIS Register Host-to-Device (0x27) at ctba_phys + 0
+    mmu.write_phys_u8(hhdm, ctba_phys + 0, 0x27 as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 1, 0x80 as u8); // Command bit
+    mmu.write_phys_u8(hhdm, ctba_phys + 2, ata_cmd);
+    mmu.write_phys_u8(hhdm, ctba_phys + 3, 0 as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 4, (lba & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 5, ((lba >> 8) & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 6, ((lba >> 16) & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 7, if lba_mode { 0x40 as u8 } else { 0 as u8 });
+    mmu.write_phys_u8(hhdm, ctba_phys + 8, ((lba >> 24) & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 9, ((lba >> 32) & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 10, ((lba >> 40) & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 11, 0 as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 12, (sec_count & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, ctba_phys + 13, ((sec_count >> 8) & 0xFF) as u8);
+
+    // PRDT entry 0 at ctba_phys + 0x80
+    if has_data {
+        let byte_cnt: u32 = sec_count * 512;
+        ahci_phys_write_u32(mmu, hhdm, ctba_phys + 0x80, dma_phys as u32);
+        ahci_phys_write_u32(mmu, hhdm, ctba_phys + 0x84, 0 as u32);
+        ahci_phys_write_u32(mmu, hhdm, ctba_phys + 0x88, 0 as u32);
+        ahci_phys_write_u32(mmu, hhdm, ctba_phys + 0x8C, (byte_cnt - 1) | 0x80000000);
+    }
+
+    cpu.barrier();
+    ahci_mmio.write_u32_volatile(pbase + 0x38, 1 as u32); // PxCI bit 0
+    cpu.barrier();
+
+    // Poll completion with defensive timeout
+    let mut spins: u32 = 0;
+    let mut ok: bool = false;
+    while spins < 5000000 {
+        let ci: u32 = ahci_mmio.read_u32_volatile(pbase + 0x38);
+        if (ci & 1) == 0 {
+            ok = true;
+            break;
+        }
+        let is_reg: u32 = ahci_mmio.read_u32_volatile(pbase + 0x10);
+        if (is_reg & 0x40000000) != 0 {
+            // Task File Error Status (TFES)
+            break;
+        }
+        spins += 1;
+    }
+
+    let tfd_end: u32 = ahci_mmio.read_u32_volatile(pbase + 0x20);
+    ahci_mmio.write_u32_volatile(pbase + 0x10, 0xFFFFFFFF);
+    if !ok || (tfd_end & 0x01) != 0 {
+        return false;
+    }
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Descobre o controlador AHCI no barramento PCI, mapeia BAR5 como MMIO, aloca frames DMA
+// via PMM e seleciona o primeiro disco SATA de dados dedicado (porta >= 1, sem MBR 0x55AA).
+// Preenche `ahci[0]` e retorna `true` em caso de sucesso ou `false` se nenhum disco válido for encontrado.
+@sealed_sig
+pub fn ahci_init(
+    pci_cfg: cap PortIO<0xCF8>,
+    com1: cap PortIO<0x3F8>,
+    ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>,
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    cpu: cap CpuControl,
+    hhdm: u64,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    pci_dev: cap MutColumn<PciDevice>,
+    ahci: cap MutColumn<AhciState>
+) -> bool {
+    ahci[0] = AhciState {
+        ready: false,
+        bus: 0,
+        dev: 0,
+        func: 0,
+        abar_phys: 0,
+        port: 0,
+        capacity_sectors: 0,
+        clb_phys: 0,
+        fb_phys: 0,
+        ctba_phys: 0,
+        dma_phys: 0,
+        read_ops: 0,
+        write_ops: 0,
+        flush_ops: 0,
+    };
+
+    if !pci_find_class(pci_cfg, 0x01, 0x06, 0x01, pci_dev) {
+        return false;
+    }
+    let bar5: u32 = pci_dev[0].bar0;
+    if (bar5 & 1) != 0 || (bar5 & 0xFFFFF000) == 0 {
+        return false;
+    }
+    let abar_phys: u64 = (bar5 & 0xFFFFF000) as u64;
+
+    // Mapeia BAR5 (8 KiB = 2 páginas) como MMIO não-cacheável (PCD + PWT + NX)
+    let m0: bool = vmm_map_page(mmu, pml4_phys, hhdm, AHCI_MMIO_VA, abar_phys, PAGE_PERM_MMIO_RW, pmm_words, pmm_stats);
+    let m1: bool = vmm_map_page(mmu, pml4_phys, hhdm, AHCI_MMIO_VA + 4096, abar_phys + 4096, PAGE_PERM_MMIO_RW, pmm_words, pmm_stats);
+    if !m0 || !m1 {
+        return false;
+    }
+    mmu.invlpg(AHCI_MMIO_VA);
+    mmu.invlpg(AHCI_MMIO_VA + 4096);
+
+    // Habilita AHCI Enable (GHC.AE = bit 31)
+    let ghc: u32 = ahci_mmio.read_u32_volatile(0x04);
+    ahci_mmio.write_u32_volatile(0x04, ghc | 0x80000000);
+    cpu.barrier();
+
+    let pi: u32 = ahci_mmio.read_u32_volatile(0x0C);
+
+    // Aloca 1 página para CLB (0..1023) + FB (1024..1279) + CTBA (2048..2303) e 1 página para DMA (4 KiB)
+    let ctrl_phys: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    let dma_phys: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    if ctrl_phys == 0 || dma_phys == 0 {
+        if ctrl_phys != 0 {
+            let _f0: bool = pmm_free_frame(ctrl_phys, pmm_words, pmm_stats);
+        }
+        if dma_phys != 0 {
+            let _f1: bool = pmm_free_frame(dma_phys, pmm_words, pmm_stats);
+        }
+        return false;
+    }
+    let clb_phys: u64 = ctrl_phys;
+    let fb_phys: u64 = ctrl_phys + 1024;
+    let ctba_phys: u64 = ctrl_phys + 2048;
+
+    // Trava anti-corrupção: começa SEMPRE na Porta >= 1 (nunca escreve na Porta 0 de boot UEFI/FAT32!)
+    let mut port: u32 = 1;
+    while port < 32 {
+        if (pi & (1 << port)) != 0 {
+            let pbase: u32 = 0x100 + port * 0x80;
+            let ssts: u32 = ahci_mmio.read_u32_volatile(pbase + 0x28);
+            let det: u32 = ssts & 0x0F;
+            let ipm: u32 = (ssts >> 8) & 0x0F;
+            let sig: u32 = ahci_mmio.read_u32_volatile(pbase + 0x24);
+            if det == 3 && ipm == 1 && sig == SATA_SIG_ATA {
+                mmu.zero_phys_page(hhdm, ctrl_phys);
+                mmu.zero_phys_page(hhdm, dma_phys);
+
+                ahci_port_stop(ahci_mmio, cpu, pbase);
+                ahci_mmio.write_u32_volatile(pbase + 0x00, clb_phys as u32);
+                ahci_mmio.write_u32_volatile(pbase + 0x04, 0 as u32);
+                ahci_mmio.write_u32_volatile(pbase + 0x08, fb_phys as u32);
+                ahci_mmio.write_u32_volatile(pbase + 0x0C, 0 as u32);
+                ahci_mmio.write_u32_volatile(pbase + 0x10, 0xFFFFFFFF);
+                ahci_mmio.write_u32_volatile(pbase + 0x14, 0 as u32); // Polling mode (no IRQ storm)
+                ahci_mmio.write_u32_volatile(pbase + 0x30, 0xFFFFFFFF);
+                ahci_port_start(ahci_mmio, cpu, pbase);
+
+                if ahci_issue_cmd(ahci_mmio, mmu, cpu, hhdm, pbase, clb_phys, ctba_phys, dma_phys, ATA_CMD_IDENTIFY, 0, 1, false, true, false) {
+                    let w83: u16 = ahci_phys_read_u16(mmu, hhdm, dma_phys + 83 * 2);
+                    let mut sectors: u64 = 0;
+                    if (w83 & 0x0400) != 0 {
+                        let s0: u64 = ahci_phys_read_u16(mmu, hhdm, dma_phys + 100 * 2) as u64;
+                        let s1: u64 = ahci_phys_read_u16(mmu, hhdm, dma_phys + 101 * 2) as u64;
+                        let s2: u64 = ahci_phys_read_u16(mmu, hhdm, dma_phys + 102 * 2) as u64;
+                        let s3: u64 = ahci_phys_read_u16(mmu, hhdm, dma_phys + 103 * 2) as u64;
+                        sectors = s0 | (s1 << 16) | (s2 << 32) | (s3 << 48);
+                    }
+                    if sectors == 0 {
+                        let l0: u64 = ahci_phys_read_u16(mmu, hhdm, dma_phys + 60 * 2) as u64;
+                        let l1: u64 = ahci_phys_read_u16(mmu, hhdm, dma_phys + 61 * 2) as u64;
+                        sectors = l0 | (l1 << 16);
+                    }
+
+                    // Extrai string de modelo (words 27..46, byte-swapped)
+                    let mut model: str64 = str64::new();
+                    let mut mw: u64 = 27;
+                    while mw < 47 {
+                        let wv: u16 = ahci_phys_read_u16(mmu, hhdm, dma_phys + mw * 2);
+                        let c0: u8 = ((wv >> 8) & 0xFF) as u8;
+                        let c1: u8 = (wv & 0xFF) as u8;
+                        if (c0 as u32) >= 32 && (c0 as u32) <= 126 {
+                            model.push_byte(c0);
+                        }
+                        if (c1 as u32) >= 32 && (c1 as u32) <= 126 {
+                            model.push_byte(c1);
+                        }
+                        mw += 1;
+                    }
+
+                    // Trava anti-corrupção #2: lê setor 0 e recusa se tiver assinatura MBR/FAT32 (0x55AA)
+                    let mut is_boot_disk: bool = false;
+                    if ahci_issue_cmd(ahci_mmio, mmu, cpu, hhdm, pbase, clb_phys, ctba_phys, dma_phys, ATA_CMD_READ_DMA_EXT, 0, 1, false, true, true) {
+                        let sig0: u8 = mmu.read_phys_u8(hhdm, dma_phys + 510);
+                        let sig1: u8 = mmu.read_phys_u8(hhdm, dma_phys + 511);
+                        if (sig0 as u32) == 0x55 && (sig1 as u32) == 0xAA {
+                            is_boot_disk = true;
+                        }
+                    }
+
+                    if !is_boot_disk && sectors >= 64 {
+                        ahci[0] = AhciState {
+                            ready: true,
+                            bus: pci_dev[0].bus,
+                            dev: pci_dev[0].dev,
+                            func: pci_dev[0].func,
+                            abar_phys: abar_phys,
+                            port: port,
+                            capacity_sectors: sectors,
+                            clb_phys: clb_phys,
+                            fb_phys: fb_phys,
+                            ctba_phys: ctba_phys,
+                            dma_phys: dma_phys,
+                            read_ops: 0,
+                            write_ops: 0,
+                            flush_ops: 0,
+                        };
+
+                        let mut msg: str128 = str128::new();
+                        msg.push_str("[ahci] PCI ");
+                        msg.push_u32(pci_dev[0].bus);
+                        msg.push_str(":");
+                        msg.push_u32(pci_dev[0].dev);
+                        msg.push_str(".");
+                        msg.push_u32(pci_dev[0].func);
+                        msg.push_str(" ABAR=");
+                        msg.push_hex(bar5 & 0xFFFFF000);
+                        msg.push_str(" port=");
+                        msg.push_u32(port);
+                        msg.push_str(" sectors=");
+                        msg.push_u64(sectors);
+                        msg.push_str(" model=");
+                        ahci_uart_str(com1, msg.as_str());
+                        ahci_uart_str(com1, model.as_str());
+                        ahci_uart_str(com1, "\n");
+                        return true;
+                    }
+                }
+            }
+        }
+        port += 1;
+    }
+
+    // Nenhum disco de dados dedicado na porta >= 1: libera frames DMA alocados
+    let _f0: bool = pmm_free_frame(ctrl_phys, pmm_words, pmm_stats);
+    let _f1: bool = pmm_free_frame(dma_phys, pmm_words, pmm_stats);
+    return false;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Executa leitura (`is_write == false`) ou escrita (`is_write == true`) DMA de 1 setor (512 bytes)
+// no LBA `sector` usando o buffer físico `ahci[0].dma_phys`. Retorna `true` se bem-sucedido.
+@sealed_sig
+pub fn ahci_rw_sector(
+    ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>,
+    mmu: cap PageTableRoot,
+    cpu: cap CpuControl,
+    hhdm: u64,
+    ahci: cap MutColumn<AhciState>,
+    sector: u64,
+    is_write: bool
+) -> bool {
+    if !ahci[0].ready || sector >= ahci[0].capacity_sectors {
+        return false;
+    }
+    let pbase: u32 = 0x100 + ahci[0].port * 0x80;
+    let cmd: u8 = if is_write { ATA_CMD_WRITE_DMA_EXT } else { ATA_CMD_READ_DMA_EXT };
+    let ok: bool = ahci_issue_cmd(
+        ahci_mmio,
+        mmu,
+        cpu,
+        hhdm,
+        pbase,
+        ahci[0].clb_phys,
+        ahci[0].ctba_phys,
+        ahci[0].dma_phys,
+        cmd,
+        sector,
+        1,
+        is_write,
+        true,
+        true
+    );
+    if ok {
+        if is_write {
+            ahci[0].write_ops = ahci[0].write_ops + 1;
+        } else {
+            ahci[0].read_ops = ahci[0].read_ops + 1;
+        }
+    }
+    return ok;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Emite o comando ATA FLUSH CACHE EXT (0xEA) para sincronizar o cache interno do disco SATA
+// com a mídia persistente. Retorna `true` se o flush foi confirmado pelo controlador.
+@sealed_sig
+pub fn ahci_flush(
+    ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>,
+    mmu: cap PageTableRoot,
+    cpu: cap CpuControl,
+    hhdm: u64,
+    ahci: cap MutColumn<AhciState>
+) -> bool {
+    if !ahci[0].ready {
+        return false;
+    }
+    let pbase: u32 = 0x100 + ahci[0].port * 0x80;
+    let ok: bool = ahci_issue_cmd(
+        ahci_mmio,
+        mmu,
+        cpu,
+        hhdm,
+        pbase,
+        ahci[0].clb_phys,
+        ahci[0].ctba_phys,
+        ahci[0].dma_phys,
+        ATA_CMD_FLUSH_EXT,
+        0,
+        0,
+        false,
+        false,
+        false
+    );
+    if ok {
+        ahci[0].flush_ops = ahci[0].flush_ops + 1;
+    }
+    return ok;
+}

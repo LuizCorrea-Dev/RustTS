@@ -1,0 +1,294 @@
+module rts_core.fs.ramfs;
+
+import fb_console;
+
+// =============================================================================
+// rts-core v0.7.0 — Driver RAMFS POSIX USTAR (Initrd em Memória do Limine)
+//
+// Papel no microkernel:
+//   - Interpreta o arquivo TAR (formato USTAR, cabeçalhos de 512 bytes) entregue
+//     como módulo initrd pelo bootloader Limine diretamente via `cap PageTableRoot`.
+//   - Indexa arquivos regulares (binários ELF de espaço de usuário, configs, etc.)
+//     sem alocação dinâmica e oferece busca por nome, listagem e leitura (`cat`).
+// =============================================================================
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Armazena os metadados globais do initrd montado (endereço base, tamanho total e total de arquivos).
+@component
+pub struct RamfsState {
+    pub base_addr: u64,
+    pub total_size: u64,
+    pub file_count: u32,
+}
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Descreve uma entrada indexada do RAMFS (ponteiros virtuais de nome/dados, comprimentos).
+@component
+pub struct RamfsEntry {
+    pub name_va: u64,
+    pub name_len: u32,
+    pub data_va: u64,
+    pub size: u64,
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Envia um único byte (`ch`) pela porta serial COM1 (`com1`) aguardando o FIFO TX ficar livre.
+@sealed_sig
+fn ramfs_uart_putc(com1: cap PortIO<0x3F8>, ch: u8) {
+    let mut g: u32 = 0;
+    while (com1.in_u8(5) & 0x20) == 0 && g < 100000 {
+        g += 1;
+    }
+    if g < 100000 {
+        com1.out_u8(0, ch);
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Escreve a string `msg` na porta serial COM1 (`com1`).
+@sealed_sig
+fn ramfs_uart_write(com1: cap PortIO<0x3F8>, msg: str) {
+    let n: usize = msg.len();
+    let mut i: usize = 0;
+    while i < n {
+        ramfs_uart_putc(com1, msg.byte_at(i));
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Espelha a mensagem `msg` simultaneamente na porta serial COM1 (`com1`) e no console framebuffer (`fb`, `con`).
+@sealed_sig
+fn ramfs_log(
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    msg: str
+) {
+    ramfs_uart_write(com1, msg);
+    fb_console_write(fb, con, msg);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Converte um campo numérico octal ASCII de até `max_len` bytes no offset `off` do cabeçalho
+// TAR em `hdr_va` e retorna o valor inteiro em base 10 (`u64`).
+@sealed_sig
+fn ramfs_parse_octal(mmu: cap PageTableRoot, hdr_va: u64, off: u64, max_len: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut val: u64 = 0;
+    let mut started: bool = false;
+    while i < max_len {
+        let ch: u8 = mmu.read_virt_u8(hdr_va + off + i);
+        let code: u64 = ch as u64;
+        if code == 0 {
+            return val;
+        }
+        if code == 32 {
+            if started {
+                return val;
+            }
+        } else if code >= 48 && code <= 55 {
+            started = true;
+            val = val * 8 + (code - 48);
+        } else {
+            return val;
+        }
+        i += 1;
+    }
+    return val;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Verifica se o cabeçalho TAR em `hdr_va` contém a assinatura mágica `"ustar"` nos bytes 257..261.
+// Retorna `true` se for um cabeçalho POSIX USTAR válido.
+@sealed_sig
+fn ramfs_is_ustar(mmu: cap PageTableRoot, hdr_va: u64) -> bool {
+    let b0: u8 = mmu.read_virt_u8(hdr_va + 257);
+    let b1: u8 = mmu.read_virt_u8(hdr_va + 258);
+    let b2: u8 = mmu.read_virt_u8(hdr_va + 259);
+    let b3: u8 = mmu.read_virt_u8(hdr_va + 260);
+    let b4: u8 = mmu.read_virt_u8(hdr_va + 261);
+    return (b0 as u32) == 117
+        && (b1 as u32) == 115
+        && (b2 as u32) == 116
+        && (b3 as u32) == 97
+        && (b4 as u32) == 114;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Percorre o arquivo USTAR em `[base_addr, base_addr + total_size)`, indexa até 32 arquivos
+// regulares em `entries`, atualiza `state[0]` e retorna a quantidade de arquivos encontrados.
+@sealed_sig
+pub fn ramfs_init(
+    mmu: cap PageTableRoot,
+    base_addr: u64,
+    total_size: u64,
+    state: cap MutColumn<RamfsState>,
+    entries: cap MutColumn<RamfsEntry>
+) -> u32 {
+    state[0] = RamfsState {
+        base_addr: base_addr,
+        total_size: total_size,
+        file_count: 0,
+    };
+    if base_addr == 0 || total_size < 512 {
+        return 0;
+    }
+
+    let mut pos: u64 = 0;
+    let mut count: u32 = 0;
+
+    while pos + 512 <= total_size && count < 32 {
+        let hdr_va: u64 = base_addr + pos;
+        let first_ch: u8 = mmu.read_virt_u8(hdr_va);
+        if (first_ch as u32) == 0 {
+            return count;
+        }
+        if !ramfs_is_ustar(mmu, hdr_va) {
+            return count;
+        }
+
+        let fsize: u64 = ramfs_parse_octal(mmu, hdr_va, 124, 12);
+        let typeflag: u32 = mmu.read_virt_u8(hdr_va + 156) as u32;
+        let data_blocks: u64 = (fsize + 511) / 512;
+        let next_pos: u64 = pos + 512 + data_blocks * 512;
+
+        if typeflag == 0 || typeflag == 48 {
+            let mut nstart: u64 = hdr_va;
+            let mut nmax: u32 = 100;
+            if (mmu.read_virt_u8(hdr_va) as u32) == 46 && (mmu.read_virt_u8(hdr_va + 1) as u32) == 47 {
+                nstart = hdr_va + 2;
+                nmax = 98;
+            }
+            let mut nlen: u32 = 0;
+            while nlen < nmax && (mmu.read_virt_u8(nstart + (nlen as u64)) as u32) != 0 {
+                nlen += 1;
+            }
+            if nlen > 0 && next_pos <= total_size {
+                entries[count as usize] = RamfsEntry {
+                    name_va: nstart,
+                    name_len: nlen,
+                    data_va: hdr_va + 512,
+                    size: fsize,
+                };
+                count += 1;
+                state[0].file_count = count;
+            }
+        }
+
+        if next_pos <= pos {
+            return count;
+        }
+        pos = next_pos;
+    }
+
+    return count;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Procura um arquivo pelo nome exato `name` na tabela `entries` do RAMFS.
+// Retorna o índice da entrada (`>= 0`) se encontrado, ou `-1` caso contrário.
+@sealed_sig
+pub fn ramfs_find_str(
+    mmu: cap PageTableRoot,
+    state: cap MutColumn<RamfsState>,
+    entries: cap MutColumn<RamfsEntry>,
+    name: str
+) -> i32 {
+    let target_len: u32 = name.len() as u32;
+    let cnt: u32 = state[0].file_count;
+    let mut i: u32 = 0;
+    while i < cnt {
+        if entries[i as usize].name_len == target_len {
+            let mut j: u32 = 0;
+            let mut eq: bool = true;
+            while j < target_len && eq {
+                let eb: u8 = mmu.read_virt_u8(entries[i as usize].name_va + (j as u64));
+                if eb != name.byte_at(j as usize) {
+                    eq = false;
+                }
+                j += 1;
+            }
+            if eq {
+                return i as i32;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Lista todos os arquivos indexados no RAMFS com seus respectivos tamanhos em bytes na COM1 e no framebuffer.
+@sealed_sig
+pub fn ramfs_list(
+    mmu: cap PageTableRoot,
+    state: cap MutColumn<RamfsState>,
+    entries: cap MutColumn<RamfsEntry>,
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>
+) {
+    let cnt: u32 = state[0].file_count;
+    if cnt == 0 {
+        ramfs_log(com1, fb, con, "[ramfs] (empty)\n");
+        return;
+    }
+    let mut i: u32 = 0;
+    while i < cnt {
+        let mut j: u32 = 0;
+        let nlen: u32 = entries[i as usize].name_len;
+        let nva: u64 = entries[i as usize].name_va;
+        while j < nlen {
+            let ch: u8 = mmu.read_virt_u8(nva + (j as u64));
+            ramfs_uart_putc(com1, ch);
+            fb_console_putc(fb, con, ch);
+            j += 1;
+        }
+        let mut s: str64 = str64::new();
+        s.push_str("  (");
+        s.push_u64(entries[i as usize].size);
+        s.push_str(" bytes)\n");
+        ramfs_log(com1, fb, con, s.as_str());
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Exibe o conteúdo do arquivo no índice `idx` de `entries` (limitado aos primeiros 1024 bytes)
+// na COM1 e no framebuffer, garantindo quebra de linha ao final.
+@sealed_sig
+pub fn ramfs_cat(
+    mmu: cap PageTableRoot,
+    entries: cap MutColumn<RamfsEntry>,
+    idx: u32,
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>
+) {
+    let dva: u64 = entries[idx as usize].data_va;
+    let sz: u64 = entries[idx as usize].size;
+    let limit: u64 = if sz > 1024 { 1024 } else { sz };
+    let mut i: u64 = 0;
+    while i < limit {
+        let ch: u8 = mmu.read_virt_u8(dva + i);
+        ramfs_uart_putc(com1, ch);
+        fb_console_putc(fb, con, ch);
+        i += 1;
+    }
+    if limit == 0 || (mmu.read_virt_u8(dva + limit - 1) as u32) != 10 {
+        ramfs_uart_putc(com1, 10 as u8);
+        fb_console_putc(fb, con, 10 as u8);
+    }
+}

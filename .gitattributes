@@ -1,3 +1,9 @@
-# Força o GitHub Linguist a tratar todos os arquivos .rts como uma linguagem customizada
+# Declaração para o GitHub Linguist (obs.: o nome 'RustTS' só aparece na barra
+# Languages do GitHub após registro oficial em github-linguist/linguist languages.yml)
 *.rts linguist-language=RustTS
 *.rts linguist-detectable=true
+
+# Remove HTML de documentação e binários/fontes vendored (Limine) da barra Languages
+*.html linguist-documentation
+rts-core/third_party/** linguist-vendored
+rts-core/scripts/** linguist-documentation

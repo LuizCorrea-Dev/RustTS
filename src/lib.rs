@@ -14,6 +14,7 @@ pub mod codegen_unreal;
 pub mod diagnostics;
 pub mod gbnf_exporter;
 pub mod lexer;
+pub mod monomorphize;
 pub mod parser;
 pub mod sema;
 
@@ -58,13 +59,30 @@ fn parse_module_only(source: &str, file_path: &str) -> Result<Module, Vec<Diagno
 
 /// Pipeline completo de validação (`rtsc check`) de um módulo em string (single-file / in-memory)
 pub fn compile_and_check(source: &str, file_path: &str) -> (Option<Module>, CompilerDiagnosticsReport) {
-    let module = match parse_module_only(source, file_path) {
+    let mut module = match parse_module_only(source, file_path) {
         Ok(m) => m,
         Err(entries) => return (None, CompilerDiagnosticsReport::from_diagnostics(entries)),
     };
 
+    monomorphize::monomorphize_module(&mut module);
     let analyzer = SemanticAnalyzer::new(file_path);
     let report = analyzer.analyze_module(&module);
+    (Some(module), report)
+}
+
+/// Pipeline de validação bare-metal (`--target=baremetal-*`) para um módulo em string
+pub fn compile_and_check_baremetal(
+    source: &str,
+    file_path: &str,
+) -> (Option<Module>, CompilerDiagnosticsReport) {
+    let mut module = match parse_module_only(source, file_path) {
+        Ok(m) => m,
+        Err(entries) => return (None, CompilerDiagnosticsReport::from_diagnostics(entries)),
+    };
+
+    monomorphize::monomorphize_module(&mut module);
+    let analyzer = SemanticAnalyzer::new(file_path);
+    let report = analyzer.analyze_baremetal_module(&module);
     (Some(module), report)
 }
 
@@ -431,6 +449,19 @@ fn load_module_recursive(
 /// Pipeline multi-arquivo real em disco (`v1.2.0-rts`): resolve `import ...;` recursivamente,
 /// mescla ASTs em ordem topológica para inlining/codegen C99 e valida capacidades cross-module.
 pub fn compile_and_check_project(entry_file: &Path) -> (Option<Module>, CompilerDiagnosticsReport) {
+    compile_and_check_project_impl(entry_file, false)
+}
+
+pub fn compile_and_check_baremetal_project(
+    entry_file: &Path,
+) -> (Option<Module>, CompilerDiagnosticsReport) {
+    compile_and_check_project_impl(entry_file, true)
+}
+
+fn compile_and_check_project_impl(
+    entry_file: &Path,
+    baremetal: bool,
+) -> (Option<Module>, CompilerDiagnosticsReport) {
     let entry_str = entry_file.to_string_lossy().replace('\\', "/");
     let entry_dir = entry_file.parent().unwrap_or_else(|| Path::new("."));
     let mut visited = HashSet::new();
@@ -461,9 +492,14 @@ pub fn compile_and_check_project(entry_file: &Path) -> (Option<Module>, Compiler
         }
     };
     merged_module.items = merged_items;
+    monomorphize::monomorphize_module(&mut merged_module);
 
     let analyzer = SemanticAnalyzer::new(&entry_str);
-    let report = analyzer.analyze_module(&merged_module);
+    let report = if baremetal {
+        analyzer.analyze_baremetal_module(&merged_module)
+    } else {
+        analyzer.analyze_module(&merged_module)
+    };
     (Some(merged_module), report)
 }
 
@@ -1942,9 +1978,9 @@ pub fn tentar_mutar_let_imutavel(dose_inicial: f32) -> f32 {
 
     #[test]
     fn test_v200_compiler_version_and_full_diagnostic_taxonomy_homologation() {
-        assert_eq!(diagnostics::COMPILER_VERSION, "2.3.1-rts");
+        assert_eq!(diagnostics::COMPILER_VERSION, "2.4.0-rts");
         let ok_report = diagnostics::CompilerDiagnosticsReport::ok();
-        assert_eq!(ok_report.compiler_version, "2.3.1-rts");
+        assert_eq!(ok_report.compiler_version, "2.4.0-rts");
         assert_eq!(ok_report.status, "ok");
     }
 
@@ -3345,7 +3381,7 @@ pub fn main(arena: cap StaticArena) -> int {
 
     #[test]
     fn test_70_v300_version_and_docs_consistency() {
-        assert_eq!(diagnostics::COMPILER_VERSION, "2.3.1-rts");
+        assert_eq!(diagnostics::COMPILER_VERSION, "2.4.0-rts");
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let doc_files = [
             "README.md",
@@ -3360,8 +3396,8 @@ pub fn main(arena: cap StaticArena) -> int {
             let text = std::fs::read_to_string(root.join(rel))
                 .unwrap_or_else(|e| panic!("Falha ao ler {}: {}", rel, e));
             assert!(
-                text.contains("2.3.1-rts"),
-                "Documento '{}' deveria referenciar a versao unificada 2.3.1-rts",
+                text.contains("2.4.0-rts"),
+                "Documento '{}' deveria referenciar a versao unificada 2.4.0-rts",
                 rel
             );
         }
@@ -3369,8 +3405,8 @@ pub fn main(arena: cap StaticArena) -> int {
         if root.join(roadmap_rel).exists() {
             let text = std::fs::read_to_string(root.join(roadmap_rel)).unwrap();
             assert!(
-                text.contains("2.3.1-rts"),
-                "Documento '{}' deveria referenciar a versao unificada 2.3.1-rts",
+                text.contains("2.4.0-rts"),
+                "Documento '{}' deveria referenciar a versao unificada 2.4.0-rts",
                 roadmap_rel
             );
         }
@@ -3388,8 +3424,8 @@ pub fn main(arena: cap StaticArena) -> int {
         }
         let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
         assert!(
-            cargo_toml.contains("version = \"2.3.1-rts\""),
-            "Cargo.toml deveria estar na versao 2.3.1-rts"
+            cargo_toml.contains("version = \"2.4.0-rts\""),
+            "Cargo.toml deveria estar na versao 2.4.0-rts"
         );
         for rel in ["README.md", "INSTALACAO_E_USO.md"] {
             let text = std::fs::read_to_string(root.join(rel)).unwrap();
@@ -3814,7 +3850,7 @@ pub fn leak_view(v: MyView) -> MyView {
 
         std::fs::write(
             dir.join("rts.toml"),
-            "[package]\nname = \"t72\"\nversion = \"2.3.1-rts\"\n\n[memory]\nstatic_arena_mb = 24\n",
+            "[package]\nname = \"t72\"\nversion = \"2.4.0-rts\"\n\n[memory]\nstatic_arena_mb = 24\n",
         )
         .unwrap();
         let main_rts = src_dir.join("main.rts");
@@ -5426,6 +5462,2177 @@ pub fn main(arena: cap StaticArena) -> i32 {
                 ll_out.contains("OK_PURE_RTS_MODULES"),
                 "Expected OK_PURE_RTS_MODULES, got:\n{}",
                 ll_out
+            );
+        }
+    }
+
+    #[test]
+    fn test_85_baremetal_kernel_main_x86_64_llvm_ir_and_obj() {
+        let kernel_src = r#"
+module rts_core.boot.kernel_main;
+
+pub const COM1_BASE: u16        = 0x03F8;
+pub const LAPIC_MMIO_BASE: u64  = 0xFEE00000;
+pub const LAPIC_EOI_OFFSET: u32 = 0x00B0;
+pub const IRQ_TIMER_VEC: u8     = 0x20;
+pub const EXC_PAGE_FAULT: u8    = 0x0E;
+
+@repr_c
+pub struct BootInfo {
+    pub magic: u64,
+    pub hhdm_offset: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_pitch: u32,
+    pub fb_bpp: u32,
+    pub mem_map_entries: u32,
+    pub acpi_rsdp_phys: u64,
+}
+
+@repr_c
+pub struct InterruptFrame {
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+@component
+pub struct KernelTickState {
+    pub tick_count: u64,
+    pub last_fault_cr2: u64,
+    pub active_pid: u32,
+    pub preempt_pending: bool,
+}
+
+@sealed_sig
+fn uart_init(com1: cap PortIO<0x3F8>) {
+    com1.out_u8(1, 0x00);
+    com1.out_u8(3, 0x80);
+    com1.out_u8(0, 0x03);
+    com1.out_u8(1, 0x00);
+    com1.out_u8(3, 0x03);
+    com1.out_u8(2, 0xC7);
+    com1.out_u8(4, 0x0B);
+}
+
+@sealed_sig
+fn uart_write_str(com1: cap PortIO<0x3F8>, msg: str) {
+    let n: usize = msg.len();
+    let mut i: usize = 0;
+    while i < n {
+        while (com1.in_u8(5) & 0x20) == 0 {}
+        com1.out_u8(0, msg.byte_at(i));
+        i += 1;
+    }
+}
+
+@sealed_sig
+fn fb_clear_and_banner(
+    fb: cap Framebuffer,
+    width: u32,
+    height: u32,
+    bg_argb: u32,
+    accent_argb: u32
+) {
+    fb.fill_rect(0, 0, width, height, bg_argb);
+    fb.fill_rect(0, 0, width, 28, accent_argb);
+}
+
+@interrupt_handler(vector = 0x20)
+@sealed_sig
+pub fn irq_timer_handler(
+    frame: InterruptFrame,
+    _irq: cap Interrupt<0x20>,
+    lapic: cap MmioRegion<0xFEE00000>,
+    state: cap MutColumn<KernelTickState>
+) {
+    let _rip: u64 = frame.rip;
+    state[0].tick_count += 1;
+    state[0].preempt_pending = true;
+    lapic.write_u32_volatile(LAPIC_EOI_OFFSET, 0);
+}
+
+@interrupt_handler(vector = 0x0E)
+@sealed_sig
+pub fn exc_page_fault_handler(
+    frame: InterruptFrame,
+    error_code: u64,
+    cpu: cap CpuControl,
+    com1: cap PortIO<0x3F8>,
+    state: cap MutColumn<KernelTickState>
+) {
+    let fault_addr: u64 = cpu.read_cr2();
+    state[0].last_fault_cr2 = fault_addr;
+
+    let mut line: str128 = str128::new();
+    line.push_str("[rts-core] PAGE FAULT rip=");
+    line.push_u64(frame.rip);
+    line.push_str(" err=");
+    line.push_u64(error_code);
+    line.push_str("\n");
+    uart_write_str(com1, line.as_str());
+
+    cpu.cli();
+    while true {
+        cpu.hlt();
+    }
+}
+
+@panic_handler
+@sealed_sig
+pub fn rts_panic_handler(
+    code: u32,
+    cpu: cap CpuControl,
+    com1: cap PortIO<0x3F8>
+) {
+    let mut msg: str64 = str64::new();
+    msg.push_str("[rts-core] KERNEL PANIC code=");
+    msg.push_u32(code);
+    msg.push_str("\n");
+    uart_write_str(com1, msg.as_str());
+
+    cpu.cli();
+    while true {
+        cpu.hlt();
+    }
+}
+
+@kernel_entry
+@link_section(".text.boot")
+@sealed_sig
+pub fn kernel_main(
+    boot: BootInfo,
+    kernel_arena: cap StaticArena,
+    cpu: cap CpuControl,
+    idt: cap InterruptTable,
+    mmu: cap PageTableRoot,
+    com1: cap PortIO<0x3F8>,
+    lapic: cap MmioRegion<0xFEE00000>,
+    fb: cap Framebuffer
+) {
+    cpu.cli();
+    uart_init(com1);
+    uart_write_str(com1, "[rts-core] boot v0.1.0-rts (x86_64 freestanding)\n");
+
+    let tick_col: cap MutColumn<KernelTickState> = kernel_arena.alloc_column(1);
+    tick_col[0] = KernelTickState {
+        tick_count: 0,
+        last_fault_cr2: 0,
+        active_pid: 0,
+        preempt_pending: false,
+    };
+
+    fb_clear_and_banner(fb, boot.fb_width, boot.fb_height, 0xFF0E141B, 0xFF1F6FEB);
+
+    idt.register_handler(IRQ_TIMER_VEC, irq_timer_handler);
+    idt.register_handler(EXC_PAGE_FAULT, exc_page_fault_handler);
+    idt.load(cpu);
+
+    let _pml4_phys: u64 = mmu.current_root_phys();
+    let _lapic_id: u32 = lapic.read_u32_volatile(0x0020);
+    uart_write_str(com1, "[rts-core] IDT/APIC prontos. Entrando no idle loop.\n");
+    cpu.sti();
+
+    while true {
+        cpu.hlt();
+    }
+}
+"#;
+        let (mod_opt, report) = compile_and_check_baremetal(kernel_src, "kernel_main.rts");
+        assert_eq!(report.status, "ok", "Bare-metal kernel_main failed sema:\n{}", report.to_human_terminal());
+        let module = mod_opt.unwrap();
+
+        let ll = crate::codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &module,
+            crate::codegen_llvm::BaremetalArch::X86_64,
+            16,
+        );
+        assert!(ll.contains("target triple = \"x86_64-unknown-none-elf\""));
+        assert!(!ll.contains("declare i32 @printf"), "Bare-metal IR must not depend on libc @printf");
+        assert!(!ll.contains("declare ptr @calloc"), "Bare-metal IR must not depend on libc @calloc");
+        assert!(!ll.contains("declare i64 @strlen"), "Bare-metal IR must not depend on libc @strlen");
+        assert!(!ll.contains("declare i32 @snprintf"), "Bare-metal IR must not depend on libc @snprintf");
+        assert!(ll.contains("define dso_local void @kernel_main("));
+        assert!(ll.contains("section \".text.boot\""));
+        assert!(ll.contains("define dso_local void @rts_panic_handler("));
+        assert!(ll.contains("define x86_intrcc void @__rts_isr_"));
+        assert!(ll.contains("outb $0, $1") && ll.contains("inb $1, $0"));
+        assert!(ll.contains("load volatile i32") && ll.contains("store volatile i32"));
+        assert!(ll.contains("asm sideeffect \"cli\"") && ll.contains("asm sideeffect \"sti\"") && ll.contains("asm sideeffect \"hlt\""));
+        assert!(ll.contains("mov %cr2, $0") && ll.contains("mov %cr3, $0"));
+        assert!(ll.contains("noredzone"));
+        assert!(ll.contains("\"target-features\"=\"-mmx,-sse,-sse2"));
+        assert!(ll.contains("!\"Code Model\", i32 4"));
+        assert!(ll.contains("!\"llvm.loop.vectorize.enable\", i1 false"));
+        assert!(ll.contains("@limine_base_revision"));
+        assert!(ll.contains("section \".requests\""));
+        assert!(ll.contains("define dso_local void @_start()"));
+        assert!(ll.contains("define dso_local ptr @memcpy("));
+        assert!(ll.contains("@__rts_gdt64"));
+        assert!(ll.contains("@__rts_idt_table"));
+        assert!(ll.contains("lgdt"));
+        assert!(ll.contains("lidt"));
+        assert!(ll.contains("@__rts_boot_memmap"));
+
+        // Compila o LLVM IR freestanding com Clang em objeto ELF64 real se Clang estiver disponível
+        let clang_candidates = [
+            "clang",
+            r"C:\Program Files\LLVM\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+        ];
+        if let Some(clang) = clang_candidates.iter().find(|c| {
+            std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+        }) {
+            let dir = std::env::temp_dir().join("rtsc_test_85_baremetal_obj");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let _guard = TempDirGuard(dir.clone());
+            let ll_path = dir.join("kernel_main.ll");
+            let obj_path = dir.join("kernel_main.o");
+            std::fs::write(&ll_path, &ll).unwrap();
+            let out = std::process::Command::new(clang)
+                .args([
+                    "-x",
+                    "ir",
+                    "-target",
+                    "x86_64-unknown-none-elf",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-mno-red-zone",
+                    "-mcmodel=kernel",
+                    "-mno-mmx",
+                    "-mno-sse",
+                    "-mno-sse2",
+                    "-O2",
+                    "-Wno-override-module",
+                    "-c",
+                ])
+                .arg(&ll_path)
+                .arg("-o")
+                .arg(&obj_path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "[t85] clang baremetal failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let obj_bytes = std::fs::read(&obj_path).unwrap();
+            assert!(obj_bytes.len() > 64 && &obj_bytes[0..4] == b"\x7fELF", "Expected ELF64 object file");
+
+            let clang_path = std::path::Path::new(clang);
+            let objdump_candidate = clang_path
+                .parent()
+                .map(|p| p.join("llvm-objdump.exe"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| std::path::PathBuf::from("llvm-objdump"));
+            if let Ok(dis) = std::process::Command::new(&objdump_candidate)
+                .arg("-d")
+                .arg(&obj_path)
+                .output()
+            {
+                if dis.status.success() {
+                    let asm = String::from_utf8_lossy(&dis.stdout);
+                    assert!(
+                        !asm.to_ascii_lowercase().contains("xmm"),
+                        "[t85] Bare-metal x86_64 object must contain zero SSE/XMM instructions!\n{}",
+                        asm
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_86_baremetal_aarch64_and_gbnf_grammar() {
+        let src = r#"
+module rts_core.arm64_boot;
+
+@repr_c
+pub struct BootInfo { pub magic: u64 }
+
+@interrupt_handler(0x20)
+@sealed_sig
+pub fn arm_irq_tick(frame: BootInfo) {
+    let _m: u64 = frame.magic;
+}
+
+@kernel_entry
+@align(4096)
+@sealed_sig
+pub fn kernel_main(
+    cpu: cap CpuControl,
+    idt: cap InterruptTable,
+    mmu: cap PageTableRoot,
+    uart: cap MmioRegion<0x09000000>
+) {
+    cpu.cli();
+    uart.write_u8_volatile(0, 65);
+    let _ttbr: u64 = mmu.current_root_phys();
+    idt.register_handler(0x20, arm_irq_tick);
+    idt.load(cpu);
+    cpu.sti();
+    cpu.hlt();
+}
+"#;
+        let (mod_opt, report) = compile_and_check_baremetal(src, "arm64_boot.rts");
+        assert_eq!(report.status, "ok", "{}", report.to_human_terminal());
+        let ll = crate::codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &mod_opt.unwrap(),
+            crate::codegen_llvm::BaremetalArch::Aarch64,
+            8,
+        );
+        assert!(ll.contains("target triple = \"aarch64-unknown-none-elf\""));
+        assert!(ll.contains("msr daifset, #15") && ll.contains("msr daifclr, #15"));
+        assert!(ll.contains("asm sideeffect \"wfi\""));
+        assert!(ll.contains("mrs $0, ttbr0_el1"));
+        assert!(ll.contains("align 4096"));
+
+        let gbnf = gbnf_exporter::export_rustts_gbnf();
+        for tok in [
+            "@kernel_entry",
+            "@link_section",
+            "@interrupt_handler",
+            "@panic_handler",
+            "@align",
+            "PortIO",
+            "MmioRegion",
+            "CpuControl",
+            "InterruptTable",
+            "PageTableRoot",
+            "Framebuffer",
+        ] {
+            assert!(gbnf.contains(tok), "GBNF grammar missing '{}'", tok);
+        }
+    }
+
+    #[test]
+    fn test_87_baremetal_sema_guards_rts_e0801_to_e0804() {
+        // RTS-E0801: hosted OS capability and io::println forbidden in bare-metal
+        let bad_host = r#"
+module bad.host;
+@kernel_entry
+@sealed_sig
+pub fn kernel_main(fs: cap FileSystem) {
+    let _ok: bool = fs.exists("boot.cfg");
+    io::println("forbidden");
+}
+"#;
+        let (_, r1) = compile_and_check_baremetal(bad_host, "bad_host.rts");
+        assert_eq!(r1.status, "error");
+        let e801 = r1.diagnostics.iter().filter(|d| d.error_code == "RTS-E0801").count();
+        assert!(e801 >= 2, "Expected >=2 RTS-E0801 errors, got:\n{}", r1.to_human_terminal());
+
+        // RTS-E0802: @interrupt_handler returning non-void or called directly
+        let bad_isr = r#"
+module bad.isr;
+@repr_c
+pub struct Frame { pub rip: u64 }
+@interrupt_handler(0x20)
+@open_sig
+pub fn bad_tick(f: Frame) -> i32 {
+    return (f.rip as i32);
+}
+@kernel_entry
+@sealed_sig
+pub fn kernel_main(idt: cap InterruptTable, f: Frame) {
+    let _x: i32 = bad_tick(f);
+    idt.register_handler(0x20, kernel_main);
+}
+"#;
+        let (_, r2) = compile_and_check_baremetal(bad_isr, "bad_isr.rts");
+        assert_eq!(r2.status, "error");
+        let e802 = r2.diagnostics.iter().filter(|d| d.error_code == "RTS-E0802").count();
+        assert!(e802 >= 3, "Expected >=3 RTS-E0802 errors, got:\n{}", r2.to_human_terminal());
+
+        // RTS-E0803: PortIO/MmioRegion missing explicit hardware hex address
+        let bad_addr = r#"
+module bad.addr;
+@kernel_entry
+@sealed_sig
+pub fn kernel_main(p: cap PortIO, m: cap MmioRegion) {
+    p.out_u8(0, 1);
+    m.write_u32_volatile(0, 1);
+}
+"#;
+        let (_, r3) = compile_and_check_baremetal(bad_addr, "bad_addr.rts");
+        assert_eq!(r3.status, "error");
+        let e803 = r3.diagnostics.iter().filter(|d| d.error_code == "RTS-E0803").count();
+        assert!(e803 >= 2, "Expected >=2 RTS-E0803 errors, got:\n{}", r3.to_human_terminal());
+
+        // RTS-E0804: @kernel_entry with @open_sig or privileged CPU op without cap CpuControl
+        let bad_priv = r#"
+module bad.priv_op;
+struct FakeCpu { id: u32 }
+@kernel_entry
+@open_sig
+pub fn kernel_main(idt: cap InterruptTable, fake: FakeCpu) {
+    fake.cli();
+    idt.load(idt);
+}
+"#;
+        let (_, r4) = compile_and_check_baremetal(bad_priv, "bad_priv.rts");
+        assert_eq!(r4.status, "error");
+        let e804 = r4.diagnostics.iter().filter(|d| d.error_code == "RTS-E0804").count();
+        assert!(e804 >= 3, "Expected >=3 RTS-E0804 errors, got:\n{}", r4.to_human_terminal());
+    }
+
+    #[test]
+    fn test_88_baremetal_vmm_and_msr_primitives() {
+        let src = r#"
+module baremetal.vmm_test;
+
+@repr_c
+pub struct BootInfo {
+    pub magic: u64,
+    pub hhdm_offset: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_pitch: u32,
+    pub fb_bpp: u32,
+    pub mem_map_entries: u32,
+    pub acpi_rsdp_phys: u64,
+}
+
+@kernel_entry
+@link_section(".text.boot")
+@sealed_sig
+pub fn kernel_main(
+    boot: BootInfo,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot
+) {
+    let efer: u64 = cpu.read_msr(0xC0000080);
+    if (efer & ((1 as u64) << 11)) == 0 {
+        cpu.write_msr(0xC0000080, efer | ((1 as u64) << 11));
+    }
+
+    let pml4_phys: u64 = mmu.read_cr3();
+    let frame: u64 = 0x00200000;
+    mmu.zero_phys_page(boot.hhdm_offset, frame);
+    let pte: u64 = frame | 3 | ((1 as u64) << 63);
+    mmu.write_phys_u64(boot.hhdm_offset, pml4_phys, pte);
+    let entry: u64 = mmu.read_phys_u64(boot.hhdm_offset, pml4_phys);
+    let pfn: u64 = entry >> 12;
+
+    let virt: u64 = 0xFFFFFFFF90000000;
+    mmu.invlpg(virt);
+    mmu.write_virt_u64(virt, pfn ^ 0xCAFEBABE12345678);
+    let readback: u64 = mmu.read_virt_u64(virt);
+    if readback == 0 {
+        cpu.hlt();
+    }
+    while true {
+        cpu.hlt();
+    }
+}
+"#;
+        let (ast_opt, rep) = compile_and_check_baremetal(src, "vmm_test.rts");
+        assert_eq!(rep.status, "ok", "[t88] sema failed:\n{}", rep.to_human_terminal());
+        let ast = ast_opt.expect("checked ast");
+        let ll = codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &ast,
+            codegen_llvm::BaremetalArch::X86_64,
+            4,
+        );
+
+        assert!(ll.contains("asm sideeffect \"rdmsr\""));
+        assert!(ll.contains("asm sideeffect \"wrmsr\""));
+        assert!(ll.contains("mov %cr3, $0"));
+        assert!(ll.contains("invlpg ($0)"));
+        assert!(ll.contains("@__rts_zero_phys_page("));
+        assert!(ll.contains("load volatile i64"));
+        assert!(ll.contains("store volatile i64"));
+        assert!(ll.contains("lshr i64"));
+
+        let clang_candidates = [
+            "clang",
+            r"C:\Program Files\LLVM\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+        ];
+        if let Some(clang) = clang_candidates
+            .iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok())
+        {
+            let dir = std::env::temp_dir().join("rtsc_test_88_vmm_obj");
+            let _ = std::fs::create_dir_all(&dir);
+            let ll_p = dir.join("vmm_test.ll");
+            let obj_p = dir.join("vmm_test.o");
+            std::fs::write(&ll_p, &ll).unwrap();
+            let out = std::process::Command::new(clang)
+                .args([
+                    "-x",
+                    "ir",
+                    "-target",
+                    "x86_64-unknown-none-elf",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-mno-red-zone",
+                    "-mcmodel=kernel",
+                    "-mno-mmx",
+                    "-mno-sse",
+                    "-mno-sse2",
+                    "-O2",
+                    "-c",
+                ])
+                .arg(&ll_p)
+                .arg("-o")
+                .arg(&obj_p)
+                .output()
+                .expect("clang baremetal vmm");
+            assert!(
+                out.status.success(),
+                "[t88] clang baremetal failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let objdump_path = clang.replace("clang", "llvm-objdump");
+            if let Ok(dis) = std::process::Command::new(&objdump_path)
+                .args(["-d"])
+                .arg(&obj_p)
+                .output()
+            {
+                let d_txt = String::from_utf8_lossy(&dis.stdout);
+                assert!(
+                    !d_txt.contains("xmm") && !d_txt.contains("ymm") && !d_txt.contains("zmm"),
+                    "[t88] Forbidden SSE/AVX instruction found in bare-metal VMM object!"
+                );
+                assert!(d_txt.contains("rdmsr"), "[t88] Missing rdmsr in disassembly");
+                assert!(d_txt.contains("wrmsr"), "[t88] Missing wrmsr in disassembly");
+                assert!(d_txt.contains("invlpg"), "[t88] Missing invlpg in disassembly");
+            }
+        }
+    }
+
+    #[test]
+    fn test_89_baremetal_context_switch_and_task_stack() {
+        let src = r#"
+module baremetal.ctx_switch_test;
+
+@component
+pub struct TaskState {
+    pub count_a: u64,
+    pub count_b: u64,
+}
+
+@sealed_sig
+pub fn worker_a(cpu: cap CpuControl, st: cap MutColumn<TaskState>) {
+    while true {
+        st[0].count_a = st[0].count_a + 1;
+        cpu.switch_task(1, 0);
+    }
+}
+
+@kernel_entry
+@link_section(".text.boot")
+@sealed_sig
+pub fn kernel_main(
+    cpu: cap CpuControl,
+    arena: cap StaticArena
+) {
+    let st: cap MutColumn<TaskState> = arena.alloc_column(1);
+    st[0] = TaskState { count_a: 0, count_b: 0 };
+    let sp_a: u64 = cpu.prepare_task_stack(1, 0xFFFFFFFFA0002000, worker_a);
+    if sp_a != 0 {
+        cpu.switch_task(0, 1);
+    }
+    while true {
+        cpu.hlt();
+    }
+}
+"#;
+        let (ast_opt, rep) = compile_and_check_baremetal(src, "ctx_switch_test.rts");
+        assert_eq!(rep.status, "ok", "[t89] sema failed:\n{}", rep.to_human_terminal());
+        let ast = ast_opt.expect("checked ast");
+        let ll = codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &ast,
+            codegen_llvm::BaremetalArch::X86_64,
+            4,
+        );
+
+        assert!(ll.contains("@__rts_task_rsp"));
+        assert!(ll.contains("define internal i64 @__rts_prepare_task_stack("));
+        assert!(ll.contains("define internal void @__rts_switch_task("));
+        assert!(ll.contains("define internal void @__rts_task_entry_baremetal_ctx_switch_test_worker_a("));
+
+        let clang_candidates = [
+            "clang",
+            r"C:\Program Files\LLVM\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+        ];
+        if let Some(clang) = clang_candidates
+            .iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok())
+        {
+            let dir = std::env::temp_dir().join("rtsc_test_89_ctx_obj");
+            let _ = std::fs::create_dir_all(&dir);
+            let ll_p = dir.join("ctx_switch_test.ll");
+            let obj_p = dir.join("ctx_switch_test.o");
+            std::fs::write(&ll_p, &ll).unwrap();
+            let out = std::process::Command::new(clang)
+                .args([
+                    "-x",
+                    "ir",
+                    "-target",
+                    "x86_64-unknown-none-elf",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-mno-red-zone",
+                    "-mcmodel=kernel",
+                    "-mno-mmx",
+                    "-mno-sse",
+                    "-mno-sse2",
+                    "-O2",
+                    "-c",
+                ])
+                .arg(&ll_p)
+                .arg("-o")
+                .arg(&obj_p)
+                .output()
+                .expect("clang baremetal ctx_switch");
+            assert!(
+                out.status.success(),
+                "[t89] clang baremetal failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let objdump_path = clang.replace("clang", "llvm-objdump");
+            if let Ok(dis) = std::process::Command::new(&objdump_path)
+                .args(["-d"])
+                .arg(&obj_p)
+                .output()
+            {
+                let d_txt = String::from_utf8_lossy(&dis.stdout);
+                assert!(
+                    !d_txt.contains("xmm") && !d_txt.contains("ymm") && !d_txt.contains("zmm"),
+                    "[t89] Forbidden SSE/AVX instruction found in bare-metal ctx_switch object!"
+                );
+                assert!(d_txt.contains("pushfq"), "[t89] Missing pushfq in __rts_switch_task disassembly");
+                assert!(d_txt.contains("popfq"), "[t89] Missing popfq in __rts_switch_task disassembly");
+                assert!(d_txt.contains("(%rdi)") && d_txt.contains("(%rsi)"), "[t89] Missing RSP swap in __rts_switch_task disassembly");
+            }
+        }
+    }
+
+    #[test]
+    fn test_90_baremetal_tss_ring3_and_syscall() {
+        let src = r#"module baremetal.ring3_syscall_test;
+
+@component
+pub struct SyscallState {
+    pub calls: u64,
+    pub last_nr: u64,
+}
+
+@sealed_sig
+pub fn syscall_dispatch(
+    nr: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    cpu: cap CpuControl,
+    st: cap MutColumn<SyscallState>
+) -> u64 {
+    st[0].calls = st[0].calls + 1;
+    st[0].last_nr = nr;
+    if nr == 60 {
+        cpu.finish_user_mode();
+        return a0;
+    }
+    return a1 + a2;
+}
+
+@kernel_entry
+@link_section(".text.boot")
+@sealed_sig
+pub fn kernel_main(
+    cpu: cap CpuControl,
+    idt: cap InterruptTable,
+    arena: cap StaticArena
+) {
+    let st: cap MutColumn<SyscallState> = arena.alloc_column(1);
+    st[0] = SyscallState { calls: 0, last_nr: 0 };
+    idt.load(cpu);
+    cpu.init_syscall(syscall_dispatch);
+    let _exit_code: u64 = cpu.enter_user_mode(0x00400000, 0x00404000);
+    while true {
+        cpu.hlt();
+    }
+}
+"#;
+        let (ast_opt, rep) = compile_and_check_baremetal(src, "ring3_syscall_test.rts");
+        assert_eq!(rep.status, "ok", "[t90] sema failed:\n{}", rep.to_human_terminal());
+        let ast = ast_opt.expect("checked ast");
+        let ll = codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &ast,
+            codegen_llvm::BaremetalArch::X86_64,
+            4,
+        );
+
+        assert!(ll.contains("@__rts_gdt64 = internal global [7 x i64]"));
+        assert!(ll.contains("@__rts_tss64"));
+        assert!(ll.contains("@__rts_ist1_stack"));
+        assert!(ll.contains("@__rts_kernel_ring0_stack"));
+        assert!(ll.contains("define internal void @__rts_syscall_entry()"));
+        assert!(ll.contains("define internal void @__rts_init_syscall(ptr %handler)"));
+        assert!(ll.contains("define internal i64 @__rts_enter_ring3(i64 %user_rip, i64 %user_rsp)"));
+        assert!(ll.contains("define internal void @__rts_finish_user_mode()"));
+        assert!(
+            ll.contains("define internal i64 @__rts_syscall_tramp_baremetal_ring3_syscall_test_syscall_dispatch("),
+            "[t90] missing syscall trampoline in IR"
+        );
+
+        let clang_candidates = [
+            "clang",
+            r"C:\Program Files\LLVM\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+        ];
+        if let Some(clang) = clang_candidates
+            .iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok())
+        {
+            let dir = std::env::temp_dir().join("rtsc_test_90_ring3_obj");
+            let _ = std::fs::create_dir_all(&dir);
+            let ll_p = dir.join("ring3_syscall_test.ll");
+            let obj_p = dir.join("ring3_syscall_test.o");
+            std::fs::write(&ll_p, &ll).unwrap();
+            let out = std::process::Command::new(clang)
+                .args([
+                    "-x",
+                    "ir",
+                    "-target",
+                    "x86_64-unknown-none-elf",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-mno-red-zone",
+                    "-mcmodel=kernel",
+                    "-mno-mmx",
+                    "-mno-sse",
+                    "-mno-sse2",
+                    "-O2",
+                    "-c",
+                ])
+                .arg(&ll_p)
+                .arg("-o")
+                .arg(&obj_p)
+                .output()
+                .expect("clang baremetal ring3_syscall");
+            assert!(
+                out.status.success(),
+                "[t90] clang baremetal failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let objdump_path = clang.replace("clang", "llvm-objdump");
+            if let Ok(dis) = std::process::Command::new(&objdump_path)
+                .args(["-d"])
+                .arg(&obj_p)
+                .output()
+            {
+                let d_txt = String::from_utf8_lossy(&dis.stdout);
+                assert!(
+                    !d_txt.contains("xmm") && !d_txt.contains("ymm") && !d_txt.contains("zmm"),
+                    "[t90] Forbidden SSE/AVX instruction found in bare-metal ring3/syscall object!"
+                );
+                assert!(d_txt.contains("ltr"), "[t90] Missing ltr in disassembly");
+                assert!(d_txt.contains("iretq"), "[t90] Missing iretq in disassembly");
+                assert!(d_txt.contains("sysret"), "[t90] Missing sysretq/sysret in disassembly");
+            }
+        }
+    }
+
+    #[test]
+    fn test_91_userspace_x86_64_and_limine_module_request() {
+        // 1. Kernel IR checks: Limine module request -> initrd_addr/initrd_size + canonical RCX check
+        let ksrc = r#"module baremetal.limine_mod_test;
+
+@repr_c
+pub struct BootInfo {
+    pub magic: u64,
+    pub hhdm_offset: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub initrd_addr: u64,
+    pub initrd_size: u64,
+}
+
+@sealed_sig
+pub fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64, cpu: cap CpuControl) -> u64 {
+    if nr == 60 {
+        cpu.finish_user_mode();
+        return a0;
+    }
+    return 0;
+}
+
+@kernel_entry
+@link_section(".text.boot")
+@sealed_sig
+pub fn kernel_main(boot: BootInfo, cpu: cap CpuControl, mmu: cap PageTableRoot) {
+    cpu.init_syscall(syscall_dispatch);
+    let _b: u8 = mmu.read_virt_u8(boot.initrd_addr);
+    while true {
+        cpu.hlt();
+    }
+}
+"#;
+        let (kast_opt, krep) = compile_and_check_baremetal(ksrc, "limine_mod_test.rts");
+        assert_eq!(krep.status, "ok", "[t91-kernel] sema failed:\n{}", krep.to_human_terminal());
+        let kast = kast_opt.expect("kernel ast");
+        let kll = codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &kast,
+            codegen_llvm::BaremetalArch::X86_64,
+            4,
+        );
+        assert!(kll.contains("@__rts_limine_module_req"), "[t91] missing Limine module request");
+        assert!(kll.contains("@llvm.used = appending global [8 x ptr]"), "[t91] @llvm.used should have 8 entries");
+        assert!(kll.contains("shrq $$47, %rdx"), "[t91] missing canonical RCX check in __rts_syscall_entry");
+
+        // 2. Userspace Ring-3 IR + Clang ELF64 compilation checks
+        let usrc = r#"module rts_user.hello_test;
+
+@sealed_sig
+pub fn main(sys: cap UserSyscall) -> u64 {
+    let ticks: u64 = sys.get_ticks();
+    let mut msg: str128 = str128::new();
+    msg.push_str("[user/hello] ticks=");
+    msg.push_u64(ticks);
+    msg.push_str("\n");
+    let _n: u64 = sys.write(msg.as_str());
+    sys.exit(77);
+    return 77;
+}
+"#;
+        let (uast_opt, urep) = compile_and_check_baremetal(usrc, "hello_test.rts");
+        assert_eq!(urep.status, "ok", "[t91-user] sema failed:\n{}", urep.to_human_terminal());
+        let uast = uast_opt.expect("user ast");
+        let ull = codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &uast,
+            codegen_llvm::BaremetalArch::UserspaceX86_64,
+            1,
+        );
+        assert!(ull.contains("define dso_local void @_start() #0 section \".text.start\""));
+        assert!(!ull.contains("@__rts_gdt64"), "[t91] userspace must not emit GDT");
+        assert!(!ull.contains("@__rts_idt_table"), "[t91] userspace must not emit IDT");
+
+        let clang_candidates = [
+            "clang",
+            r"C:\Program Files\LLVM\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+        ];
+        if let Some(clang) = clang_candidates
+            .iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok())
+        {
+            let dir = std::env::temp_dir().join("rtsc_test_91_user_obj");
+            let _ = std::fs::create_dir_all(&dir);
+            let ll_p = dir.join("hello_test.ll");
+            let obj_p = dir.join("hello_test.o");
+            std::fs::write(&ll_p, &ull).unwrap();
+            let out = std::process::Command::new(clang)
+                .args([
+                    "-x",
+                    "ir",
+                    "-target",
+                    "x86_64-unknown-none-elf",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-mno-red-zone",
+                    "-mcmodel=small",
+                    "-mno-mmx",
+                    "-mno-sse",
+                    "-mno-sse2",
+                    "-O2",
+                    "-c",
+                ])
+                .arg(&ll_p)
+                .arg("-o")
+                .arg(&obj_p)
+                .output()
+                .expect("clang userspace hello_test");
+            assert!(
+                out.status.success(),
+                "[t91] clang userspace failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let objdump_path = clang.replace("clang", "llvm-objdump");
+            if let Ok(dis) = std::process::Command::new(&objdump_path)
+                .args(["-d"])
+                .arg(&obj_p)
+                .output()
+            {
+                let d_txt = String::from_utf8_lossy(&dis.stdout);
+                assert!(
+                    !d_txt.contains("xmm") && !d_txt.contains("ymm") && !d_txt.contains("zmm"),
+                    "[t91] Forbidden SSE/AVX instruction found in userspace object!"
+                );
+                assert!(d_txt.contains("syscall"), "[t91] Missing syscall in userspace object");
+                assert!(!d_txt.contains("lgdt"), "[t91] Privileged lgdt found in userspace object");
+                assert!(!d_txt.contains("lidt"), "[t91] Privileged lidt found in userspace object");
+                assert!(!d_txt.contains("hlt"), "[t91] Privileged hlt found in userspace object");
+            }
+        }
+    }
+
+    #[test]
+    fn test_92_preemptive_ring3_and_userspace_arena() {
+        let ksrc = r#"module baremetal.preempt_ring3_test;
+
+@component
+pub struct ProcTracker {
+    pub cur_slot: u32,
+    pub switches: u64,
+}
+
+@sealed_sig
+pub fn irq0_preempt(
+    cur_rsp: u64,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    pic1: cap PortIO<0x20>,
+    tr: cap MutColumn<ProcTracker>
+) -> u64 {
+    pic1.out_u8(0, 0x20);
+    let cs: u64 = mmu.read_virt_u64(cur_rsp + 128);
+    if (cs & 3) != 3 {
+        return cur_rsp;
+    }
+    tr[0].switches = tr[0].switches + 1;
+    return cur_rsp;
+}
+
+@kernel_entry
+@link_section(".text.boot")
+@sealed_sig
+pub fn kernel_main(
+    cpu: cap CpuControl,
+    idt: cap InterruptTable,
+    mmu: cap PageTableRoot,
+    arena: cap StaticArena
+) {
+    let tr: cap MutColumn<ProcTracker> = arena.alloc_column(1);
+    tr[0] = ProcTracker { cur_slot: 0, switches: 0 };
+    idt.register_preempt_handler(0x20, irq0_preempt);
+    idt.load(cpu);
+    let ktop: u64 = cpu.proc_kstack_top(0);
+    cpu.set_kernel_stack(ktop);
+    let fr: u64 = cpu.prepare_user_frame(0, 0x00400000, 0x00800FF0);
+    let _rc: u64 = cpu.run_user_frame(fr);
+    while true {
+        cpu.hlt();
+    }
+}
+"#;
+        let (kast_opt, krep) = compile_and_check_baremetal(ksrc, "preempt_ring3_test.rts");
+        assert_eq!(krep.status, "ok", "[t92-kernel] sema failed:\n{}", krep.to_human_terminal());
+        let kast = kast_opt.expect("kernel ast");
+        let kll = codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &kast,
+            codegen_llvm::BaremetalArch::X86_64,
+            4,
+        );
+        assert!(kll.contains("@__rts_proc_kstacks"));
+        assert!(kll.contains("@__rts_active_kstack_top"));
+        assert!(kll.contains("define internal void @__rts_preempt_isr_baremetal_preempt_ring3_test_irq0_preempt("));
+        assert!(kll.contains("define internal void @__rts_set_kernel_stack("));
+        assert!(kll.contains("define internal i64 @__rts_prepare_user_frame("));
+        assert!(kll.contains("define internal i64 @__rts_run_user_frame("));
+        assert!(kll.contains("define internal void @__rts_resume_user_frame("));
+
+        let usrc = r#"module rts_user.proc_arena_test;
+
+@component
+pub struct ProcCell {
+    pub magic: u64,
+}
+
+@sealed_sig
+pub fn main(sys: cap UserSyscall, arena: cap StaticArena) -> u64 {
+    let cell: cap MutColumn<ProcCell> = arena.alloc_column(1);
+    cell[0] = ProcCell { magic: 0x1111111122222222 };
+    let pid: u64 = sys.get_pid();
+    let ticks: u64 = sys.get_ticks();
+    let mut msg: str128 = str128::new();
+    msg.push_str("[proc] pid=");
+    msg.push_u64(pid);
+    msg.push_str(" ticks=");
+    msg.push_u64(ticks);
+    msg.push_str("\n");
+    let _w: u64 = sys.write(msg.as_str());
+    sys.exit(11);
+    return 11;
+}
+"#;
+        let (uast_opt, urep) = compile_and_check_baremetal(usrc, "proc_arena_test.rts");
+        assert_eq!(urep.status, "ok", "[t92-user] sema failed:\n{}", urep.to_human_terminal());
+        let uast = uast_opt.expect("user ast");
+        let ull = codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &uast,
+            codegen_llvm::BaremetalArch::UserspaceX86_64,
+            1,
+        );
+
+        let clang_candidates = [
+            "clang",
+            r"C:\Program Files\LLVM\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+        ];
+        if let Some(clang) = clang_candidates
+            .iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok())
+        {
+            let dir = std::env::temp_dir().join("rtsc_test_92_preempt_obj");
+            let _ = std::fs::create_dir_all(&dir);
+            let kll_p = dir.join("preempt_k.ll");
+            let ko_p = dir.join("preempt_k.o");
+            std::fs::write(&kll_p, &kll).unwrap();
+            let kout = std::process::Command::new(clang)
+                .args([
+                    "-x", "ir", "-target", "x86_64-unknown-none-elf",
+                    "-ffreestanding", "-fno-builtin", "-mno-red-zone",
+                    "-mcmodel=kernel", "-mno-mmx", "-mno-sse", "-mno-sse2", "-O2", "-c",
+                ])
+                .arg(&kll_p).arg("-o").arg(&ko_p)
+                .output().expect("clang preempt kernel");
+            assert!(kout.status.success(), "[t92] kernel clang failed:\n{}", String::from_utf8_lossy(&kout.stderr));
+
+            let ull_p = dir.join("proc_u.ll");
+            let uo_p = dir.join("proc_u.o");
+            std::fs::write(&ull_p, &ull).unwrap();
+            let uout = std::process::Command::new(clang)
+                .args([
+                    "-x", "ir", "-target", "x86_64-unknown-none-elf",
+                    "-ffreestanding", "-fno-builtin", "-mno-red-zone",
+                    "-mcmodel=small", "-mno-mmx", "-mno-sse", "-mno-sse2", "-O2", "-c",
+                ])
+                .arg(&ull_p).arg("-o").arg(&uo_p)
+                .output().expect("clang preempt user");
+            assert!(uout.status.success(), "[t92] user clang failed:\n{}", String::from_utf8_lossy(&uout.stderr));
+
+            let objdump_path = clang.replace("clang", "llvm-objdump");
+            if let Ok(dis) = std::process::Command::new(&objdump_path).args(["-d"]).arg(&ko_p).output() {
+                let d_txt = String::from_utf8_lossy(&dis.stdout);
+                assert!(!d_txt.contains("xmm") && !d_txt.contains("ymm") && !d_txt.contains("zmm"));
+            }
+            if let Ok(dis) = std::process::Command::new(&objdump_path).args(["-d"]).arg(&uo_p).output() {
+                let d_txt = String::from_utf8_lossy(&dis.stdout);
+                assert!(!d_txt.contains("xmm") && !d_txt.contains("ymm") && !d_txt.contains("zmm"));
+                assert!(d_txt.contains("syscall"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_93_userspace_generic_syscall_and_frame_rsp() {
+        let ksrc = r#"module baremetal.syscall_frame_rsp_test;
+
+@sealed_sig
+pub fn syscall_entry(
+    nr: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    cpu: cap CpuControl
+) -> u64 {
+    let f: u64 = cpu.syscall_frame_rsp();
+    return f + nr + a0 + a1 + a2;
+}
+
+@kernel_entry
+@sealed_sig
+pub fn kernel_main(cpu: cap CpuControl) {
+    cpu.init_syscall(syscall_entry);
+    cpu.halt();
+}
+"#;
+        let usrc = r#"module userspace.generic_syscall_test;
+
+@sealed_sig
+pub fn main(sys: cap UserSyscall) -> u64 {
+    let mut buf: str64 = str64::new();
+    buf.push_byte(104 as u8);
+    buf.push_byte(105 as u8);
+    let r1: u64 = sys.call_str(5, buf.as_str(), 42);
+    let r2: u64 = sys.call(7, 0, r1, 0);
+    sys.exit(r2);
+    return r2;
+}
+"#;
+        let (kast_opt, krep) = compile_and_check_baremetal(ksrc, "t93_kernel.rts");
+        assert_eq!(krep.status, "ok", "{}", krep.to_human_terminal());
+        let kast = kast_opt.expect("kernel ast");
+        let kll = codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &kast,
+            codegen_llvm::BaremetalArch::X86_64,
+            1,
+        );
+        assert!(kll.contains("@__rts_active_syscall_frame"));
+        assert!(kll.contains("@__rts_syscall_frame_rsp"));
+        assert!(kll.contains("pushq $$0x1B"));
+        assert!(kll.contains("pushq $$0x23"));
+        assert!(kll.contains("movq %rsp, %gs:16"));
+
+        let (uast_opt, urep) = compile_and_check_baremetal(usrc, "t93_user.rts");
+        assert_eq!(urep.status, "ok", "{}", urep.to_human_terminal());
+        let uast = uast_opt.expect("user ast");
+        let ull = codegen_llvm::LlvmIrCodegen::emit_baremetal_llvm_ir(
+            &uast,
+            codegen_llvm::BaremetalArch::UserspaceX86_64,
+            1,
+        );
+        assert!(ull.contains("call void @__rts_fixed_str_push_byte"));
+        assert!(ull.contains("call i64 asm sideeffect \"syscall\""));
+
+        let clang_candidates = [
+            "clang",
+            r"C:\Program Files\LLVM\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+            r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+        ];
+        if let Some(clang) = clang_candidates
+            .iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok())
+        {
+            let dir = std::env::temp_dir().join("rtsc_test_93_syscall_frame");
+            let _ = std::fs::create_dir_all(&dir);
+            let kll_p = dir.join("t93_k.ll");
+            let ko_p = dir.join("t93_k.o");
+            std::fs::write(&kll_p, &kll).unwrap();
+            let kout = std::process::Command::new(&clang)
+                .args([
+                    "-x", "ir", "-target", "x86_64-unknown-none-elf",
+                    "-ffreestanding", "-fno-builtin", "-mno-red-zone",
+                    "-mcmodel=kernel", "-mno-mmx", "-mno-sse", "-mno-sse2", "-O2", "-c",
+                ])
+                .arg(&kll_p).arg("-o").arg(&ko_p)
+                .output().expect("clang t93 kernel");
+            assert!(kout.status.success(), "[t93] kernel clang failed:\n{}", String::from_utf8_lossy(&kout.stderr));
+
+            let ull_p = dir.join("t93_u.ll");
+            let uo_p = dir.join("t93_u.o");
+            std::fs::write(&ull_p, &ull).unwrap();
+            let uout = std::process::Command::new(&clang)
+                .args([
+                    "-x", "ir", "-target", "x86_64-unknown-none-elf",
+                    "-ffreestanding", "-fno-builtin", "-mno-red-zone",
+                    "-mcmodel=small", "-mno-mmx", "-mno-sse", "-mno-sse2", "-O2", "-c",
+                ])
+                .arg(&ull_p).arg("-o").arg(&uo_p)
+                .output().expect("clang t93 user");
+            assert!(uout.status.success(), "[t93] user clang failed:\n{}", String::from_utf8_lossy(&uout.stderr));
+        }
+    }
+
+    fn compile_c99_and_run(source: &str, tag: &str) -> (String, Option<String>) {
+        let (ast_opt, rep) = compile_and_check(source, &format!("{}.rts", tag));
+        assert_eq!(
+            rep.status,
+            "ok",
+            "[{}] sema failed:\n{}",
+            tag,
+            rep.to_human_terminal()
+        );
+        let checked = ast_opt.expect("AST after check");
+        let c99 = codegen_native::NativeCodegen::emit_c99(&checked);
+
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let stdout_opt = if let Some(clang) = find_test_clang() {
+            let work_dir = std::env::temp_dir().join(format!("rtsc_fase1_{}", tag));
+            let _ = std::fs::create_dir_all(&work_dir);
+            let c_src = work_dir.join(format!("{}.c", tag));
+            let c_exe = work_dir.join(format!("{}.exe", tag));
+            std::fs::write(&c_src, c99.as_bytes()).unwrap();
+
+            let comp = std::process::Command::new(&clang)
+                .args([
+                    "-std=c11",
+                    "-O3",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                ])
+                .arg(&c_src)
+                .arg("-o")
+                .arg(&c_exe)
+                .output()
+                .unwrap();
+            assert!(
+                comp.status.success(),
+                "[{}] clang C11 failed:\n{}",
+                tag,
+                String::from_utf8_lossy(&comp.stderr)
+            );
+
+            let run = std::process::Command::new(&c_exe)
+                .current_dir(&work_dir)
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success(),
+                "[{}] C11 binary exited non-zero ({:?}): stdout={} stderr={}",
+                tag,
+                run.status.code(),
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            Some(String::from_utf8_lossy(&run.stdout).to_string())
+        } else {
+            None
+        };
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        let stdout_opt: Option<String> = None;
+
+        (c99, stdout_opt)
+    }
+
+    #[test]
+    fn test_88_fase1_str_o1_slicing_equality_and_growable_string() {
+        let src = r#"
+module fase1.strings;
+
+pub fn main() {
+    let raw: str = "fn lexer_main(x: i32)";
+    let v: StrView = StrView::from(raw);
+    let kw: StrView = v[0..2];
+    let ident: StrView = raw[3..13];
+    let tail: StrView = v[14..];
+    let head: StrView = v[..2];
+
+    let b0: u8 = raw[0];
+    let b1: u8 = v[1];
+    let kw_ok: bool = (kw == "fn") && (kw == head) && (kw != "let");
+    let ident_ok: bool = (ident == "lexer_main") && ident.starts_with("lexer") && ident.ends_with("main");
+    let tail_ok: bool = (tail == "x: i32)");
+
+    let mut out: String = String::with_capacity(16);
+    let mut i: usize = 0;
+    while i < 60 {
+        out.push_str("int x = ");
+        out.push_i32((i as i32));
+        out.push_byte(59);
+        out.push_byte(10);
+        i = i + 1;
+    }
+    let big_len: usize = out.len();
+    let big_b0: u8 = out[0];
+    let first_line: StrView = out[0..10];
+    let line_ok: bool = (first_line == "int x = 0;");
+
+    let mut copy_s: String = String::from(ident);
+    copy_s.push_str("_ok");
+    let eq_ok: bool = (copy_s == "lexer_main_ok") && (copy_s.as_str() == "lexer_main_ok");
+
+    if kw_ok && ident_ok && tail_ok && line_ok && eq_ok && b0 == 102 && b1 == 110 && big_b0 == 105 && big_len > 500 {
+        io::println("STR_OK");
+        io::print_u32("BIG_LEN", (big_len as u32));
+    }
+    out.free();
+    copy_s.free();
+}
+"#;
+        let (c99, stdout_opt) = compile_c99_and_run(src, "t88_strings");
+        assert!(c99.contains("rts_str_view_t"));
+        assert!(c99.contains("rts_string_t"));
+        assert!(c99.contains("rts_str_view_eq("));
+        if let Some(out) = stdout_opt {
+            assert!(out.contains("STR_OK"), "Unexpected stdout:\n{}", out);
+        }
+
+        // Sema guard: mutating immutable String must trigger RTS-E0405
+        let bad_immut = r#"
+module bad.str_mut;
+pub fn main() {
+    let s: String = String::new();
+    s.push_byte(65);
+}
+"#;
+        let (_, rep) = compile_and_check(bad_immut, "bad_str_mut.rts");
+        assert_eq!(rep.status, "error");
+        assert!(
+            rep.diagnostics.iter().any(|d| d.error_code == "RTS-E0405"),
+            "Expected RTS-E0405 on immutable String mutation, got:\n{}",
+            rep.to_human_terminal()
+        );
+    }
+
+    #[test]
+    fn test_89_fase1_tagged_enums_struct_payloads_and_sequential_match() {
+        // Notice: `enum Expr` references `struct BinExpr` declared AFTER it (topological ordering test)
+        // and `main` performs TWO sequential `match` statements at the same indent level!
+        let src = r#"
+module fase1.enums_match;
+
+pub enum Expr {
+    KwFn,
+    Ident(StrView),
+    IntLit(i64),
+    BinOp(BinExpr),
+}
+
+pub struct BinExpr {
+    pub lhs: i32,
+    pub op: u8,
+    pub rhs: i32,
+}
+
+pub struct StmtNode {
+    pub id: u32,
+    pub expr: Expr,
+}
+
+pub fn eval_expr(e: Expr) -> i32 {
+    let mut acc: i32 = 0;
+    match e {
+        Expr::KwFn => {
+            acc = 1;
+        }
+        Expr::Ident(sv) => {
+            if sv == "main" {
+                acc = 10;
+            } else {
+                acc = (sv.len() as i32);
+            }
+        }
+        Expr::IntLit(n) => {
+            acc = (n as i32);
+        }
+        Expr::BinOp(b) => {
+            if b.op == 43 {
+                acc = b.lhs + b.rhs;
+            } else {
+                acc = b.lhs - b.rhs;
+            }
+        }
+    }
+    return acc;
+}
+
+pub fn main() {
+    let e1: Expr = Expr::Ident(StrView::from("main"));
+    let e2: Expr = Expr::BinOp(BinExpr { lhs: 17, op: 43, rhs: 25 });
+    let node: StmtNode = StmtNode { id: 1, expr: e2 };
+
+    let mut r1: i32 = 0;
+    match e1 {
+        Expr::Ident(name) => {
+            if name == "main" {
+                r1 = 100;
+            }
+        }
+        _ => {
+            r1 = -1;
+        }
+    }
+
+    let mut r2: i32 = 0;
+    match node.expr {
+        Expr::BinOp(b) => {
+            r2 = b.lhs + b.rhs;
+        }
+        _ => {
+            r2 = -1;
+        }
+    }
+
+    let r3: i32 = eval_expr(Expr::IntLit(7));
+    if r1 == 100 && r2 == 42 && r3 == 7 {
+        io::println("ENUM_MATCH_OK");
+    }
+}
+"#;
+        let (c99, stdout_opt) = compile_c99_and_run(src, "t89_enums");
+        // Topological sort must declare BinExpr_t before Expr_t
+        let bin_pos = c99.find("struct BinExpr_s {").expect("BinExpr struct");
+        let expr_pos = c99.find("/* Enum: Expr */").expect("Expr enum");
+        assert!(
+            bin_pos < expr_pos,
+            "BinExpr must be emitted before Expr when Expr holds BinExpr payload"
+        );
+        if let Some(out) = stdout_opt {
+            assert!(out.contains("ENUM_MATCH_OK"), "Unexpected stdout:\n{}", out);
+        }
+
+        // Sema guards: wrong payload type & unknown variant & binding on unit variant
+        let bad_enum = r#"
+module bad.enum_checks;
+pub enum Tok {
+    Eof,
+    Num(i32),
+}
+pub fn main() {
+    let a: Tok = Tok::Num("oops");
+    match a {
+        Tok::Eof(x) => {
+            let _z: i32 = 0;
+        }
+        Tok::Ghost => {
+            let _z: i32 = 0;
+        }
+        _ => {}
+    }
+}
+"#;
+        let (_, rep) = compile_and_check(bad_enum, "bad_enum.rts");
+        assert_eq!(rep.status, "error");
+        let e301 = rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.error_code == "RTS-E0301")
+            .count();
+        assert!(
+            e301 >= 2,
+            "Expected >=2 RTS-E0301 enum payload/variant errors, got:\n{}",
+            rep.to_human_terminal()
+        );
+    }
+
+    #[test]
+    fn test_90_fase1_growable_vec_and_generic_monomorphization() {
+        let src = r#"
+module fase1.vec_generics;
+
+pub struct Pair<A, B> {
+    pub first: A,
+    pub second: B,
+}
+
+pub struct Stack<T> {
+    pub items: Vec<T>,
+}
+
+pub fn identity<T>(x: T) -> T {
+    return x;
+}
+
+pub fn stack_push<T>(s: inout Stack<T>, val: T) {
+    s.items.push(val);
+}
+
+pub fn stack_pop<T>(s: inout Stack<T>) -> T {
+    return s.items.pop();
+}
+
+pub enum Tok {
+    Kw,
+    Num(i32),
+}
+
+pub fn main() {
+    let mut nums: Vec<i32> = Vec::with_capacity(4);
+    let mut i: i32 = 0;
+    while i < 100 {
+        nums.push(i * 2);
+        i = i + 1;
+    }
+    nums[10] = 777;
+    let v10: i32 = nums[10];
+    let popped: i32 = nums.pop();
+    let nlen: usize = nums.len();
+
+    let mut toks: Vec<Tok> = Vec::new();
+    toks.push(Tok::Kw);
+    toks.push(Tok::Num(42));
+    let mut tok_val: i32 = 0;
+    match toks[1] {
+        Tok::Num(n) => {
+            tok_val = n;
+        }
+        Tok::Kw => {
+            tok_val = -1;
+        }
+    }
+
+    let p: Pair<u32, StrView> = Pair { first: 123, second: StrView::from("hello") };
+    let id_int: i32 = identity::<i32>(99);
+    let mut st: Stack<i32> = Stack::<i32> { items: Vec::new() };
+    stack_push(st, 11);
+    stack_push(st, 22);
+    let top: i32 = stack_pop(st);
+
+    if v10 == 777 && popped == 198 && nlen == 99 && tok_val == 42 && p.first == 123 && p.second == "hello" && id_int == 99 && top == 22 {
+        io::println("VEC_MONO_OK");
+    }
+
+    nums.free();
+    toks.free();
+    st.items.free();
+}
+"#;
+        let (c99, stdout_opt) = compile_c99_and_run(src, "t90_vec_mono");
+        assert!(c99.contains("Pair__u32__StrView"));
+        assert!(c99.contains("Stack__i32"));
+        assert!(c99.contains("identity__i32"));
+        assert!(c99.contains("rts_vec_push_"));
+        if let Some(out) = stdout_opt {
+            assert!(out.contains("VEC_MONO_OK"), "Unexpected stdout:\n{}", out);
+        }
+
+        // Sema guard: mutating immutable Vec must trigger RTS-E0405
+        let bad_vec = r#"
+module bad.vec_mut;
+pub fn main() {
+    let v: Vec<i32> = Vec::new();
+    v.push(1);
+}
+"#;
+        let (_, rep) = compile_and_check(bad_vec, "bad_vec.rts");
+        assert_eq!(rep.status, "error");
+        assert!(
+            rep.diagnostics.iter().any(|d| d.error_code == "RTS-E0405"),
+            "Expected RTS-E0405 on immutable Vec mutation, got:\n{}",
+            rep.to_human_terminal()
+        );
+    }
+
+    #[test]
+    fn test_91_fase1_raw_pointers_heap_alloc_and_bump_arena() {
+        let src = r#"
+module fase1.raw_ptrs;
+
+pub struct AstNode {
+    pub kind: i32,
+    pub val: i32,
+    pub next: *mut AstNode,
+}
+
+pub fn sum_list(head: *AstNode) -> i32 {
+    let mut cur: *AstNode = head;
+    let mut sum: i32 = 0;
+    while cur != null {
+        sum = sum + cur->val;
+        cur = (*cur).next;
+    }
+    return sum;
+}
+
+pub fn main() {
+    // 1. Dynamic heap alloc + linked list via *mut AstNode + null + ptr->field + (*ptr).field
+    let n1: *mut AstNode = mem::alloc::<AstNode>(1);
+    let n2: *mut AstNode = mem::alloc::<AstNode>(1);
+    n1->kind = 1;
+    n1->val = 15;
+    n1->next = n2;
+    (*n2).kind = 2;
+    (*n2).val = 27;
+    n2->next = null;
+    let list_sum: i32 = sum_list(n1);
+
+    // 2. Dynamic array alloc + realloc + indexing
+    let mut arr: *mut i32 = mem::alloc::<i32>(2);
+    arr[0] = 10;
+    arr[1] = 20;
+    arr = mem::realloc::<i32>(arr, 4);
+    arr[2] = 30;
+    arr[3] = 40;
+    let arr_sum: i32 = arr[0] + arr[1] + arr[2] + arr[3];
+
+    // 3. Address-of (& / &mut) + deref write (*p = v)
+    let mut local_x: i32 = 5;
+    let px: *mut i32 = &mut local_x;
+    *px = 99;
+    let ro_x: *i32 = &local_x;
+    let deref_val: i32 = *ro_x;
+
+    // 4. Native BumpArena for compiler AST allocation + O(1) reset
+    let mut arena: BumpArena = BumpArena::new(4096);
+    let a1: *mut AstNode = mem::arena_alloc::<AstNode>(arena, 1);
+    let a2: *mut AstNode = mem::arena_alloc::<AstNode>(arena, 1);
+    a1->val = 100;
+    a1->next = a2;
+    a2->val = 200;
+    a2->next = null;
+    let arena_sum: i32 = sum_list(a1);
+    let used_before: usize = arena.used();
+    arena.reset();
+    let used_after: usize = arena.used();
+    let node_sz: usize = mem::size_of::<AstNode>();
+
+    if list_sum == 42 && arr_sum == 100 && deref_val == 99 && arena_sum == 300 && used_before >= node_sz && used_after == 0 && !mem::is_null(n1) {
+        io::println("RAW_PTR_ARENA_OK");
+    }
+
+    mem::free(n1);
+    mem::free(n2);
+    mem::free(arr);
+    arena.free();
+}
+"#;
+        let (c99, stdout_opt) = compile_c99_and_run(src, "t91_raw_ptrs");
+        assert!(c99.contains("typedef struct AstNode_s AstNode_t;"));
+        assert!(c99.contains("rts_bump_arena_t"));
+        assert!(c99.contains("calloc(") && c99.contains("realloc("));
+        if let Some(out) = stdout_opt {
+            assert!(
+                out.contains("RAW_PTR_ARENA_OK"),
+                "Unexpected stdout:\n{}",
+                out
+            );
+        }
+
+        // Sema guard: writing through immutable `*T` must trigger RTS-E0405
+        let bad_ptr = r#"
+module bad.ptr_write;
+pub struct Node { pub v: i32 }
+pub fn touch(p: *Node, x: *i32) {
+    p->v = 10;
+    *x = 20;
+}
+"#;
+        let (_, rep) = compile_and_check(bad_ptr, "bad_ptr.rts");
+        assert_eq!(rep.status, "error");
+        let e405 = rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.error_code == "RTS-E0405")
+            .count();
+        assert!(
+            e405 >= 2,
+            "Expected >=2 RTS-E0405 errors writing through immutable *T, got:\n{}",
+            rep.to_human_terminal()
+        );
+    }
+
+    #[test]
+    fn test_92_fase2_cli_argc_argv_stderr_and_exit() {
+        let src = r#"
+module fase2.cli;
+
+pub fn main(argc: i32, argv: *str) -> i32 {
+    let n: usize = env::args_count();
+    let a1: str = env::arg(1);
+    let a2: str = env::arg(2);
+    let raw1: str = argv[1];
+    let mut all_args: Vec<str> = env::args();
+    let mut env_val: String = env::get("RTS_FASE2_TOKEN");
+    let has_env: bool = env::has("RTS_FASE2_TOKEN");
+
+    io::print("STDOUT_ARGS:");
+    io::println(a1);
+    io::println(a2);
+    io::eprint("STDERR_TAG:");
+    io::eprintln(env_val);
+
+    let ok: bool = (argc == 4)
+        && (n == 4)
+        && (all_args.len() == 4)
+        && (a1 == "--mode")
+        && (raw1 == "--mode")
+        && (a2 == "compile")
+        && (all_args[3] == "hello.rts")
+        && has_env
+        && (env_val == "ok_token_92");
+
+    env_val.free();
+    all_args.free();
+    if ok {
+        process::exit(42);
+    }
+    return 1;
+}
+"#;
+        let (ast_opt, rep) = compile_and_check(src, "t92_cli.rts");
+        assert_eq!(rep.status, "ok", "sema failed:\n{}", rep.to_human_terminal());
+        let checked = ast_opt.unwrap();
+        let c99 = codegen_native::NativeCodegen::emit_c99(&checked);
+        assert!(c99.contains("int main(int argc, char** argv)"));
+        assert!(c99.contains("rts_io_write_view(stderr,"));
+
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if let Some(clang) = find_test_clang() {
+            let work_dir = std::env::temp_dir().join("rtsc_fase2_t92");
+            let _ = std::fs::create_dir_all(&work_dir);
+            let c_src = work_dir.join("t92_cli.c");
+            let c_exe = work_dir.join("t92_cli.exe");
+            std::fs::write(&c_src, c99.as_bytes()).unwrap();
+
+            let comp = std::process::Command::new(&clang)
+                .args(["-std=c11", "-O3", "-Wall", "-Wextra", "-Werror"])
+                .arg(&c_src)
+                .arg("-o")
+                .arg(&c_exe)
+                .output()
+                .unwrap();
+            assert!(
+                comp.status.success(),
+                "[t92] clang failed:\n{}",
+                String::from_utf8_lossy(&comp.stderr)
+            );
+
+            let run = std::process::Command::new(&c_exe)
+                .args(["--mode", "compile", "hello.rts"])
+                .env("RTS_FASE2_TOKEN", "ok_token_92")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert_eq!(
+                run.status.code(),
+                Some(42),
+                "[t92] expected exit code 42, got {:?}\nstdout={}\nstderr={}",
+                run.status.code(),
+                stdout,
+                stderr
+            );
+            assert!(stdout.contains("STDOUT_ARGS:--mode"), "stdout={}", stdout);
+            assert!(stdout.contains("compile"), "stdout={}", stdout);
+            assert!(
+                stderr.contains("STDERR_TAG:ok_token_92"),
+                "stderr={}",
+                stderr
+            );
+        }
+    }
+
+    #[test]
+    fn test_93_fase2_dynamic_fs_string_and_bytes() {
+        let src = r#"
+module fase2.dyn_fs;
+
+pub fn main(fs_cap: cap FileSystem) {
+    let dir_ok: bool = fs::create_dir("dyn_fs_out");
+    let mut payload: String = String::with_capacity(64);
+    let mut i: usize = 0;
+    while i < 300 {
+        payload.push_str("line_");
+        payload.push_u32((i as u32));
+        payload.push_str(": let x = 12345;\n");
+        i = i + 1;
+    }
+
+    let path_txt: str = "dyn_fs_out/sample_big.rts";
+    let wrote: bool = fs::write_string(path_txt, payload);
+    let exists_now: bool = fs::exists(path_txt);
+    let fsz: u64 = fs::file_size(path_txt);
+    let mut loaded: String = fs::read_to_string(path_txt);
+    let mut cap_loaded: String = fs_cap.read_to_string(path_txt);
+
+    let mut bin: Vec<u8> = Vec::new();
+    bin.push(0xDE);
+    bin.push(0xAD);
+    bin.push(0xBE);
+    bin.push(0xEF);
+    let path_bin: str = "dyn_fs_out/sample.bin";
+    let wrote_bin: bool = fs::write_bytes(path_bin, bin);
+    let mut read_bin: Vec<u8> = fs::read_to_bytes(path_bin);
+
+    let ok: bool = dir_ok
+        && wrote
+        && exists_now
+        && (fsz == (payload.len() as u64))
+        && (loaded.len() > 6000)
+        && (loaded == payload)
+        && (cap_loaded == payload)
+        && wrote_bin
+        && (read_bin.len() == 4)
+        && (read_bin[0] == 0xDE)
+        && (read_bin[3] == 0xEF);
+
+    let rm1: bool = fs::remove_file(path_txt);
+    let rm2: bool = fs::remove_file(path_bin);
+    if ok && rm1 && rm2 && !fs::exists(path_txt) {
+        io::println("DYN_FS_OK");
+    }
+
+    payload.free();
+    loaded.free();
+    cap_loaded.free();
+    bin.free();
+    read_bin.free();
+}
+"#;
+        let (c99, stdout_opt) = compile_c99_and_run(src, "t93_dyn_fs");
+        assert!(c99.contains("rts_fs_dyn_read_to_string("));
+        assert!(c99.contains("rts_fs_dyn_read_to_bytes("));
+        if let Some(out) = stdout_opt {
+            assert!(out.contains("DYN_FS_OK"), "Unexpected stdout:\n{}", out);
+        }
+    }
+
+    #[test]
+    fn test_94_fase2_external_process_command_and_baremetal_guard() {
+        // Real mini self-hosted compiler driver in .rts:
+        // Writes a C file to disk, spawns clang via Command::new(...) to build an .exe,
+        // runs that compiled .exe via Command::output(), and verifies its stdout + exit code!
+        let src = r##"
+module fase2.process_driver;
+
+pub fn main() -> i32 {
+    let clang_bin: str = env::arg(1);
+    let c_path: str = "mini_target.c";
+    let exe_path: str = "mini_target.exe";
+
+    let mut c_code: String = String::new();
+    c_code.push_str("#include <stdio.h>\nint main(void) { printf(\"HELLO_FROM_CHILD_EXE\\n\"); return 0; }\n");
+    let wrote: bool = fs::write_string(c_path, c_code);
+    c_code.free();
+    if !wrote {
+        io::eprintln("ERR_WRITE_C");
+        return 2;
+    }
+
+    let mut cc: Command = Command::new(clang_bin);
+    cc.arg("-std=c11");
+    cc.arg(c_path);
+    cc.arg("-o");
+    cc.arg(exe_path);
+    let cc_status: i32 = cc.status();
+    cc.free();
+    if cc_status != 0 {
+        io::eprintln("ERR_CLANG_COMPILE");
+        return 3;
+    }
+
+    let mut child: Command = Command::new(exe_path);
+    let mut child_out: String = child.output();
+    let child_rc: i32 = child.last_exit_code();
+    child.free();
+
+    let ok: bool = (child_rc == 0) && child_out.starts_with("HELLO_FROM_CHILD_EXE");
+    child_out.free();
+    fs::remove_file(c_path);
+    fs::remove_file(exe_path);
+
+    if ok {
+        io::println("PROCESS_PIPELINE_OK");
+        return 0;
+    }
+    return 4;
+}
+"##;
+        let (ast_opt, rep) = compile_and_check(src, "t94_proc.rts");
+        assert_eq!(rep.status, "ok", "sema failed:\n{}", rep.to_human_terminal());
+        let checked = ast_opt.unwrap();
+        let c99 = codegen_native::NativeCodegen::emit_c99(&checked);
+        assert!(c99.contains("rts_command_new("));
+        assert!(c99.contains("rts_command_status("));
+        assert!(c99.contains("rts_command_output("));
+
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if let Some(clang) = find_test_clang() {
+            let work_dir = std::env::temp_dir().join("rtsc_fase2_t94");
+            let _ = std::fs::create_dir_all(&work_dir);
+            let c_src = work_dir.join("t94_proc.c");
+            let c_exe = work_dir.join("t94_proc.exe");
+            std::fs::write(&c_src, c99.as_bytes()).unwrap();
+
+            let comp = std::process::Command::new(&clang)
+                .args(["-std=c11", "-O3", "-Wall", "-Wextra", "-Werror"])
+                .arg(&c_src)
+                .arg("-o")
+                .arg(&c_exe)
+                .output()
+                .unwrap();
+            assert!(
+                comp.status.success(),
+                "[t94] clang failed:\n{}",
+                String::from_utf8_lossy(&comp.stderr)
+            );
+
+            let run = std::process::Command::new(&c_exe)
+                .current_dir(&work_dir)
+                .arg(clang.to_string_lossy().as_ref())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                run.status.success(),
+                "[t94] process driver failed ({:?}): stdout={} stderr={}",
+                run.status.code(),
+                stdout,
+                stderr
+            );
+            assert!(
+                stdout.contains("PROCESS_PIPELINE_OK"),
+                "[t94] unexpected stdout:\n{}",
+                stdout
+            );
+        }
+
+        // Bare-metal guard: env/fs/process/Command must trigger RTS-E0801
+        let bad_bm = r#"
+module bad.bm_sys;
+@kernel_entry
+@sealed_sig
+pub fn kernel_main() {
+    let _a: str = env::arg(0);
+    let _s: String = fs::read_to_string("a.rts");
+    let mut c: Command = Command::new("clang");
+    process::exit(0);
+}
+"#;
+        let (_, bm_rep) = compile_and_check_baremetal(bad_bm, "bad_bm_sys.rts");
+        assert_eq!(bm_rep.status, "error");
+        let e801 = bm_rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.error_code == "RTS-E0801")
+            .count();
+        assert!(
+            e801 >= 4,
+            "Expected >=4 RTS-E0801 bare-metal errors, got:\n{}",
+            bm_rep.to_human_terminal()
+        );
+    }
+
+    #[test]
+    fn test_95_fase3_function_pointers_callbacks_and_structs() {
+        let src = r#"
+module fase3.fn_ptrs;
+
+pub struct Dispatcher {
+    pub transform: fn(i32) -> i32,
+}
+
+pub fn add_pair(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+pub fn mul_pair(a: i32, b: i32) -> i32 {
+    return a * b;
+}
+
+pub fn double_val(x: i32) -> i32 {
+    return x * 2;
+}
+
+pub fn apply_binary(op: fn(i32, i32) -> i32, x: i32, y: i32) -> i32 {
+    return op(x, y);
+}
+
+pub fn main() {
+    let f_add: fn(i32, i32) -> i32 = add_pair;
+    let r1: i32 = apply_binary(f_add, 19, 23);
+    let r2: i32 = apply_binary(mul_pair, 6, 7);
+    let d: Dispatcher = Dispatcher { transform: double_val };
+    let cb: fn(i32) -> i32 = d.transform;
+    let r3: i32 = cb(21);
+
+    if r1 == 42 && r2 == 42 && r3 == 42 {
+        io::println("FNPTR_OK");
+    }
+}
+"#;
+        let (c99, stdout_opt) = compile_c99_and_run(src, "t95_fnptr");
+        assert!(c99.contains("typedef int32_t (*rts_fnptr_"));
+        if let Some(out) = stdout_opt {
+            assert!(out.contains("FNPTR_OK"), "Unexpected stdout:\n{}", out);
+        }
+
+        // Sema guard: calling function pointer with wrong arg count/type must emit RTS-E0301
+        let bad_fp = r#"
+module bad.fnptr;
+pub fn bad_call(cb: fn(i32) -> i32) -> i32 {
+    let a: i32 = cb(1, 2);
+    let b: i32 = cb("nope");
+    return a + b;
+}
+"#;
+        let (_, rep) = compile_and_check(bad_fp, "bad_fnptr.rts");
+        assert_eq!(rep.status, "error");
+        let e301 = rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.error_code == "RTS-E0301")
+            .count();
+        assert!(
+            e301 >= 2,
+            "Expected >=2 RTS-E0301 fnptr call errors, got:\n{}",
+            rep.to_human_terminal()
+        );
+    }
+
+    #[test]
+    fn test_96_fase3_threads_and_atomics_lock_free_stress() {
+        let src = r#"
+module fase3.threads_atomics;
+
+pub struct SharedCounters {
+    pub count32: AtomicU32,
+    pub count64: AtomicU64,
+    pub started: AtomicBool,
+}
+
+pub fn atomic_worker(raw: *mut u8) {
+    let st: *mut SharedCounters = (raw as *mut SharedCounters);
+    st->started.store(true);
+    let mut i: u32 = 0;
+    while i < 10000 {
+        let _p32: u32 = st->count32.fetch_add(1);
+        let _p64: u64 = st->count64.fetch_add(2);
+        i = i + 1;
+    }
+    atomic::fence();
+}
+
+pub fn main() {
+    let st: *mut SharedCounters = mem::alloc::<SharedCounters>(1);
+    st->count32 = AtomicU32::new(0);
+    st->count64 = AtomicU64::new(0);
+    st->started = AtomicBool::new(false);
+
+    let t1: ThreadHandle = thread::spawn(atomic_worker, (st as *mut u8));
+    let t2: ThreadHandle = thread::spawn(atomic_worker, (st as *mut u8));
+    let t3: ThreadHandle = thread::spawn(atomic_worker, (st as *mut u8));
+    let t4: ThreadHandle = thread::spawn(atomic_worker, (st as *mut u8));
+
+    let j1: bool = t1.join();
+    let j2: bool = t2.join();
+    let j3: bool = thread::join(t3);
+    let j4: bool = thread::join(t4);
+
+    let total32: u32 = st->count32.load();
+    let total64: u64 = st->count64.load();
+    let cas_ok: bool = st->count32.compare_exchange(40000, 42000);
+    let after_cas: u32 = st->count32.load();
+    let prev_bool: bool = st->started.swap(false);
+    let cpus: u32 = thread::hardware_concurrency();
+    let tid: u64 = thread::current_id();
+
+    if j1 && j2 && j3 && j4 && total32 == 40000 && total64 == 80000 && cas_ok && after_cas == 42000 && prev_bool && !st->started.load() && cpus >= 1 && tid != 0 {
+        io::println("THREADS_ATOMICS_OK");
+    }
+    mem::free(st);
+}
+"#;
+        let (c99, stdout_opt) = compile_c99_and_run(src, "t96_threads_atomics");
+        assert!(c99.contains("rts_thread_spawn("));
+        assert!(c99.contains("rts_atomic_u32_fetch_add("));
+        assert!(c99.contains("rts_atomic_u64_fetch_add("));
+        if let Some(out) = stdout_opt {
+            assert!(
+                out.contains("THREADS_ATOMICS_OK"),
+                "Unexpected stdout:\n{}",
+                out
+            );
+        }
+
+        // Bare-metal guard: Atomics allowed, thread/Mutex/Condvar blocked with RTS-E0801
+        let bm_atomics_ok = r#"
+module bm.atomics;
+@kernel_entry
+@sealed_sig
+pub fn kernel_main() {
+    let a: AtomicU32 = AtomicU32::new(1);
+    let _v: u32 = a.fetch_add(1);
+    atomic::fence();
+}
+"#;
+        let (_, ok_rep) = compile_and_check_baremetal(bm_atomics_ok, "bm_atomics.rts");
+        assert_eq!(
+            ok_rep.status,
+            "ok",
+            "Atomics should be allowed in bare-metal:\n{}",
+            ok_rep.to_human_terminal()
+        );
+
+        let bm_threads_bad = r#"
+module bm.threads_bad;
+@kernel_entry
+@sealed_sig
+pub fn kernel_main() {
+    let _m: Mutex = Mutex::new();
+    let _cv: Condvar = Condvar::new();
+    let _c: u32 = thread::hardware_concurrency();
+}
+"#;
+        let (_, bad_rep) = compile_and_check_baremetal(bm_threads_bad, "bm_threads_bad.rts");
+        assert_eq!(bad_rep.status, "error");
+        let e801 = bad_rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.error_code == "RTS-E0801")
+            .count();
+        assert!(
+            e801 >= 3,
+            "Expected >=3 RTS-E0801 errors for Mutex/Condvar/thread in bare-metal, got:\n{}",
+            bad_rep.to_human_terminal()
+        );
+    }
+
+    #[test]
+    fn test_97_fase3_mutex_and_condvar_producer_consumer() {
+        let src = r#"
+module fase3.mutex_condvar;
+
+pub struct WorkQueue {
+    pub lock: Mutex,
+    pub cv: Condvar,
+    pub ready: bool,
+    pub done: bool,
+    pub items: Vec<i32>,
+    pub sum: i32,
+}
+
+pub fn consumer_worker(raw: *mut u8) {
+    let q: *mut WorkQueue = (raw as *mut WorkQueue);
+    q->lock.lock();
+    while !q->ready {
+        q->cv.wait(&mut q->lock);
+    }
+    let mut i: usize = 0;
+    let mut acc: i32 = 0;
+    while i < q->items.len() {
+        acc = acc + q->items[i];
+        i = i + 1;
+    }
+    q->sum = acc;
+    q->done = true;
+    q->cv.notify_all();
+    q->lock.unlock();
+}
+
+pub fn main() {
+    let q: *mut WorkQueue = mem::alloc::<WorkQueue>(1);
+    q->lock = Mutex::new();
+    q->cv = Condvar::new();
+    q->ready = false;
+    q->done = false;
+    q->items = Vec::new();
+    q->sum = 0;
+
+    let worker: ThreadHandle = thread::spawn(consumer_worker, (q as *mut u8));
+
+    // Give worker a moment to enter cv.wait, then produce items under the mutex
+    thread::sleep_ms(10);
+    q->lock.lock();
+    q->items.push(10);
+    q->items.push(20);
+    q->items.push(30);
+    q->items.push(40);
+    q->ready = true;
+    q->cv.notify_one();
+    while !q->done {
+        q->cv.wait(&mut q->lock);
+    }
+    let final_sum: i32 = q->sum;
+    q->lock.unlock();
+
+    let joined: bool = worker.join();
+    q->items.free();
+    q->cv.destroy();
+    q->lock.destroy();
+    mem::free(q);
+
+    if joined && final_sum == 100 {
+        io::println("MUTEX_CONDVAR_OK");
+    }
+}
+"#;
+        let (c99, stdout_opt) = compile_c99_and_run(src, "t97_mutex_cv");
+        assert!(c99.contains("rts_mutex_lock("));
+        assert!(c99.contains("rts_condvar_wait("));
+        assert!(c99.contains("rts_condvar_notify_one("));
+        if let Some(out) = stdout_opt {
+            assert!(
+                out.contains("MUTEX_CONDVAR_OK"),
+                "Unexpected stdout:\n{}",
+                out
             );
         }
     }

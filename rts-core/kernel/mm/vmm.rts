@@ -1,0 +1,460 @@
+module rts_core.mm.vmm;
+
+import pmm;
+
+// =============================================================================
+// rts-core v0.2.0 — Gerenciador de Memória Virtual (PML4 x86_64 4 Níveis + W^X Estrito)
+//
+// Papel no microkernel:
+//   - Controla tabelas de páginas x86_64 de 4 níveis (PML4 -> PDPT -> PD -> PT),
+//     impondo política W^X (Write XOR Execute) via bit NX (IA32_EFER.NXE).
+//   - Realiza mapeamento/desmapeamento de páginas 4 KiB, tradução virtual->física,
+//     validação de ponteiros Ring 3 (leitura/escrita) e clonagem/destruição segura
+//     de espaços de endereçamento de processos preservando frames estrangeiros (SHM/MMIO).
+//   - Acessa tabelas físicas exclusivamente via HHDM do Limine usando as capacidades
+//     infalsificáveis `cap PageTableRoot` e `cap CpuControl`.
+// =============================================================================
+
+const PTE_PRESENT: u64 = 1;
+const PTE_WRITABLE: u64 = 2;
+const PTE_USER: u64 = 4;
+const PTE_WRITE_THROUGH: u64 = 8;  // PWT (bit 3)
+const PTE_CACHE_DISABLE: u64 = 16; // PCD (bit 4)
+const PTE_HUGE: u64 = 128;
+const PTE_OS_FOREIGN: u64 = 512; // Bit 9: OS-available bit for SHM/MMIO frames not owned by this PML4
+const PTE_NO_EXECUTE: u64 = 0x8000000000000000;
+const PTE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000;
+const PTE_PDPT_1G_MASK: u64 = 0x000FFFFFC0000000;
+const PTE_PD_2M_MASK: u64 = 0x000FFFFFFFE00000;
+
+const IA32_EFER_MSR: u32 = 0xC0000080;
+const IA32_EFER_NXE: u64 = 2048; // Bit 11
+
+const PAGE_PERM_RO: u32 = 1;
+const PAGE_PERM_RW: u32 = 2;
+const PAGE_PERM_RX: u32 = 3;
+const PAGE_PERM_USER_RO: u32 = 4;
+const PAGE_PERM_USER_RW: u32 = 5;
+const PAGE_PERM_USER_RX: u32 = 6;
+const PAGE_PERM_USER_RW_FOREIGN: u32 = 7;
+const PAGE_PERM_MMIO_RW: u32 = 8;
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Garante que o bit NXE (bit 11) do MSR `IA32_EFER` esteja habilitado na CPU (`cpu`),
+// permitindo o uso do bit No-Execute (bit 63) nas PTEs. Retorna `true` se confirmado.
+@sealed_sig
+pub fn vmm_ensure_nxe(cpu: cap CpuControl) -> bool {
+    let efer: u64 = cpu.read_msr(IA32_EFER_MSR);
+    if (efer & IA32_EFER_NXE) == 0 {
+        cpu.write_msr(IA32_EFER_MSR, efer | IA32_EFER_NXE);
+    }
+    let verified: u64 = cpu.read_msr(IA32_EFER_MSR);
+    return (verified & IA32_EFER_NXE) != 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Traduz uma constante lógica de permissão (`PAGE_PERM_*`) para a máscara de bits x86_64 da PTE,
+// garantindo W^X (nunca combinando WRITABLE com executável). Retorna 0 para permissão inválida.
+@sealed_sig
+fn vmm_perm_flags(perm: u32) -> u64 {
+    if perm == PAGE_PERM_RO {
+        return PTE_PRESENT | PTE_NO_EXECUTE;
+    }
+    if perm == PAGE_PERM_RW {
+        return PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE;
+    }
+    if perm == PAGE_PERM_RX {
+        return PTE_PRESENT;
+    }
+    if perm == PAGE_PERM_USER_RO {
+        return PTE_PRESENT | PTE_USER | PTE_NO_EXECUTE;
+    }
+    if perm == PAGE_PERM_USER_RW {
+        return PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NO_EXECUTE;
+    }
+    if perm == PAGE_PERM_USER_RX {
+        return PTE_PRESENT | PTE_USER;
+    }
+    if perm == PAGE_PERM_USER_RW_FOREIGN {
+        return PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NO_EXECUTE | PTE_OS_FOREIGN;
+    }
+    if perm == PAGE_PERM_MMIO_RW {
+        return PTE_PRESENT | PTE_WRITABLE | PTE_WRITE_THROUGH | PTE_CACHE_DISABLE | PTE_NO_EXECUTE;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Obtém o endereço físico da sub-tabela no índice `idx` de `table_phys`; se não estiver presente,
+// aloca um novo frame zerado no PMM e grava a entrada. Se `allow_user` for `true`, promove `PTE_USER`.
+// Retorna o endereço físico da sub-tabela ou `0` em falha (ou se encontrar huge page).
+@sealed_sig
+fn vmm_get_or_alloc_table(
+    mmu: cap PageTableRoot,
+    hhdm: u64,
+    table_phys: u64,
+    idx: u64,
+    allow_user: bool,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) -> u64 {
+    let entry_phys: u64 = table_phys + idx * 8;
+    let entry: u64 = mmu.read_phys_u64(hhdm, entry_phys);
+    if (entry & PTE_PRESENT) != 0 {
+        if (entry & PTE_HUGE) != 0 {
+            return 0;
+        }
+        if allow_user && (entry & PTE_USER) == 0 {
+            mmu.write_phys_u64(hhdm, entry_phys, entry | PTE_USER);
+        }
+        return entry & PTE_ADDR_MASK;
+    }
+
+    let new_frame: u64 = pmm_alloc_frame(words, stats);
+    if new_frame == 0 {
+        return 0;
+    }
+    mmu.zero_phys_page(hhdm, new_frame);
+    let mut table_flags: u64 = PTE_PRESENT | PTE_WRITABLE;
+    if allow_user {
+        table_flags = table_flags | PTE_USER;
+    }
+    mmu.write_phys_u64(hhdm, entry_phys, new_frame | table_flags);
+    return new_frame;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Mapeia a página virtual de 4 KiB `virt` para o frame físico `phys` na hierarquia `pml4_phys`
+// com a permissão `perm`, alocando tabelas intermediárias sob demanda e invalidando a TLB (`invlpg`).
+// Retorna `true` em sucesso ou `false` se a permissão for inválida ou faltar memória no PMM.
+@sealed_sig
+pub fn vmm_map_page(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    virt: u64,
+    phys: u64,
+    perm: u32,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) -> bool {
+    let flags: u64 = vmm_perm_flags(perm);
+    if flags == 0 {
+        return false;
+    }
+    let allow_user: bool = (flags & PTE_USER) != 0;
+    let pml4_i: u64 = (virt >> 39) & 0x1FF;
+    let pdpt_i: u64 = (virt >> 30) & 0x1FF;
+    let pd_i: u64 = (virt >> 21) & 0x1FF;
+    let pt_i: u64 = (virt >> 12) & 0x1FF;
+
+    let pdpt: u64 = vmm_get_or_alloc_table(mmu, hhdm, pml4_phys & PTE_ADDR_MASK, pml4_i, allow_user, words, stats);
+    if pdpt == 0 {
+        return false;
+    }
+    let pd: u64 = vmm_get_or_alloc_table(mmu, hhdm, pdpt, pdpt_i, allow_user, words, stats);
+    if pd == 0 {
+        return false;
+    }
+    let pt: u64 = vmm_get_or_alloc_table(mmu, hhdm, pd, pd_i, allow_user, words, stats);
+    if pt == 0 {
+        return false;
+    }
+
+    let pte: u64 = (phys & PTE_ADDR_MASK) | flags;
+    mmu.write_phys_u64(hhdm, pt + pt_i * 8, pte);
+    mmu.invlpg(virt);
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Remove o mapeamento de 4 KiB do endereço virtual `virt` na tabela `pml4_phys` (zera a PTE folha)
+// e invalida a entrada correspondente na TLB (`invlpg`). Retorna `true` se a PTE existia.
+@sealed_sig
+pub fn vmm_unmap_page(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    virt: u64
+) -> bool {
+    let pml4_i: u64 = (virt >> 39) & 0x1FF;
+    let pdpt_i: u64 = (virt >> 30) & 0x1FF;
+    let pd_i: u64 = (virt >> 21) & 0x1FF;
+    let pt_i: u64 = (virt >> 12) & 0x1FF;
+
+    let pml4_e: u64 = mmu.read_phys_u64(hhdm, (pml4_phys & PTE_ADDR_MASK) + pml4_i * 8);
+    if (pml4_e & PTE_PRESENT) == 0 {
+        return false;
+    }
+    let pdpt_e: u64 = mmu.read_phys_u64(hhdm, (pml4_e & PTE_ADDR_MASK) + pdpt_i * 8);
+    if (pdpt_e & PTE_PRESENT) == 0 || (pdpt_e & PTE_HUGE) != 0 {
+        return false;
+    }
+    let pd_e: u64 = mmu.read_phys_u64(hhdm, (pdpt_e & PTE_ADDR_MASK) + pd_i * 8);
+    if (pd_e & PTE_PRESENT) == 0 || (pd_e & PTE_HUGE) != 0 {
+        return false;
+    }
+    let pt_phys: u64 = pd_e & PTE_ADDR_MASK;
+    mmu.write_phys_u64(hhdm, pt_phys + pt_i * 8, 0);
+    mmu.invlpg(virt);
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Percorre a tabela de páginas `pml4_phys` (suportando páginas de 1 GiB, 2 MiB e 4 KiB) para
+// traduzir o endereço virtual `virt` no endereço físico correspondente, ou retorna `0` se não mapeado.
+@sealed_sig
+pub fn vmm_translate(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    virt: u64
+) -> u64 {
+    let pml4_i: u64 = (virt >> 39) & 0x1FF;
+    let pdpt_i: u64 = (virt >> 30) & 0x1FF;
+    let pd_i: u64 = (virt >> 21) & 0x1FF;
+    let pt_i: u64 = (virt >> 12) & 0x1FF;
+
+    let pml4_e: u64 = mmu.read_phys_u64(hhdm, (pml4_phys & PTE_ADDR_MASK) + pml4_i * 8);
+    if (pml4_e & PTE_PRESENT) == 0 {
+        return 0;
+    }
+    let pdpt_e: u64 = mmu.read_phys_u64(hhdm, (pml4_e & PTE_ADDR_MASK) + pdpt_i * 8);
+    if (pdpt_e & PTE_PRESENT) == 0 {
+        return 0;
+    }
+    if (pdpt_e & PTE_HUGE) != 0 {
+        return (pdpt_e & PTE_PDPT_1G_MASK) | (virt & 0x3FFFFFFF);
+    }
+    let pd_e: u64 = mmu.read_phys_u64(hhdm, (pdpt_e & PTE_ADDR_MASK) + pd_i * 8);
+    if (pd_e & PTE_PRESENT) == 0 {
+        return 0;
+    }
+    if (pd_e & PTE_HUGE) != 0 {
+        return (pd_e & PTE_PD_2M_MASK) | (virt & 0x1FFFFF);
+    }
+    let pt_e: u64 = mmu.read_phys_u64(hhdm, (pd_e & PTE_ADDR_MASK) + pt_i * 8);
+    if (pt_e & PTE_PRESENT) == 0 {
+        return 0;
+    }
+    return (pt_e & PTE_ADDR_MASK) | (virt & 0xFFF);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Valida se o intervalo de memória de usuário `[virt, virt + len)` (máx. 4096 bytes, abaixo do
+// limite canônico) está integralmente mapeado com `PTE_PRESENT | PTE_USER` em todos os 4 níveis.
+// Retorna `true` se o kernel puder ler o buffer de usuário com segurança.
+@sealed_sig
+pub fn vmm_is_user_readable(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    virt: u64,
+    len: u64
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if len > 4096 || virt >= 0x0000800000000000 {
+        return false;
+    }
+    let end_excl: u64 = virt + len;
+    if end_excl < virt || end_excl > 0x0000800000000000 {
+        return false;
+    }
+
+    let first_page: u64 = virt & 0xFFFFFFFFFFFFF000;
+    let last_page: u64 = (end_excl - 1) & 0xFFFFFFFFFFFFF000;
+    let req_bits: u64 = PTE_PRESENT | PTE_USER;
+    let mut cur_page: u64 = first_page;
+    let mut done: bool = false;
+
+    while !done {
+        let pml4_i: u64 = (cur_page >> 39) & 0x1FF;
+        let pdpt_i: u64 = (cur_page >> 30) & 0x1FF;
+        let pd_i: u64 = (cur_page >> 21) & 0x1FF;
+        let pt_i: u64 = (cur_page >> 12) & 0x1FF;
+
+        let pml4_e: u64 = mmu.read_phys_u64(hhdm, (pml4_phys & PTE_ADDR_MASK) + pml4_i * 8);
+        if (pml4_e & req_bits) != req_bits {
+            return false;
+        }
+        let pdpt_e: u64 = mmu.read_phys_u64(hhdm, (pml4_e & PTE_ADDR_MASK) + pdpt_i * 8);
+        if (pdpt_e & req_bits) != req_bits || (pdpt_e & PTE_HUGE) != 0 {
+            return false;
+        }
+        let pd_e: u64 = mmu.read_phys_u64(hhdm, (pdpt_e & PTE_ADDR_MASK) + pd_i * 8);
+        if (pd_e & req_bits) != req_bits || (pd_e & PTE_HUGE) != 0 {
+            return false;
+        }
+        let pt_e: u64 = mmu.read_phys_u64(hhdm, (pd_e & PTE_ADDR_MASK) + pt_i * 8);
+        if (pt_e & req_bits) != req_bits {
+            return false;
+        }
+
+        if cur_page == last_page {
+            done = true;
+        } else {
+            cur_page = cur_page + 4096;
+        }
+    }
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Valida se o intervalo de usuário `[virt, virt + len)` (máx. 4096 bytes) está mapeado como
+// acessível em Ring 3 nos 4 níveis e gravável (`PTE_WRITABLE`) na PTE folha.
+// Retorna `true` se o kernel puder escrever no buffer de usuário com segurança.
+@sealed_sig
+pub fn vmm_is_user_writable(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    virt: u64,
+    len: u64
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if len > 4096 || virt >= 0x0000800000000000 {
+        return false;
+    }
+    let end_excl: u64 = virt + len;
+    if end_excl < virt || end_excl > 0x0000800000000000 {
+        return false;
+    }
+
+    let first_page: u64 = virt & 0xFFFFFFFFFFFFF000;
+    let last_page: u64 = (end_excl - 1) & 0xFFFFFFFFFFFFF000;
+    let req_upper: u64 = PTE_PRESENT | PTE_USER;
+    let req_leaf: u64 = PTE_PRESENT | PTE_USER | PTE_WRITABLE;
+    let mut cur_page: u64 = first_page;
+    let mut done: bool = false;
+
+    while !done {
+        let pml4_i: u64 = (cur_page >> 39) & 0x1FF;
+        let pdpt_i: u64 = (cur_page >> 30) & 0x1FF;
+        let pd_i: u64 = (cur_page >> 21) & 0x1FF;
+        let pt_i: u64 = (cur_page >> 12) & 0x1FF;
+
+        let pml4_e: u64 = mmu.read_phys_u64(hhdm, (pml4_phys & PTE_ADDR_MASK) + pml4_i * 8);
+        if (pml4_e & req_upper) != req_upper {
+            return false;
+        }
+        let pdpt_e: u64 = mmu.read_phys_u64(hhdm, (pml4_e & PTE_ADDR_MASK) + pdpt_i * 8);
+        if (pdpt_e & req_upper) != req_upper || (pdpt_e & PTE_HUGE) != 0 {
+            return false;
+        }
+        let pd_e: u64 = mmu.read_phys_u64(hhdm, (pdpt_e & PTE_ADDR_MASK) + pd_i * 8);
+        if (pd_e & req_upper) != req_upper || (pd_e & PTE_HUGE) != 0 {
+            return false;
+        }
+        let pt_e: u64 = mmu.read_phys_u64(hhdm, (pd_e & PTE_ADDR_MASK) + pt_i * 8);
+        if (pt_e & req_leaf) != req_leaf {
+            return false;
+        }
+
+        if cur_page == last_page {
+            done = true;
+        } else {
+            cur_page = cur_page + 4096;
+        }
+    }
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Aloca uma nova PML4 zerada para um processo Ring 3 e copia as entradas da metade superior
+// (índices 256..511) da `kernel_pml4_phys`, compartilhando o mapeamento do kernel e HHDM.
+// Retorna o endereço físico da nova PML4 ou `0` em falha de alocação.
+@sealed_sig
+pub fn vmm_clone_kernel_pml4(
+    mmu: cap PageTableRoot,
+    kernel_pml4_phys: u64,
+    hhdm: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) -> u64 {
+    let new_pml4: u64 = pmm_alloc_frame(words, stats);
+    if new_pml4 == 0 {
+        return 0;
+    }
+    mmu.zero_phys_page(hhdm, new_pml4);
+    let src_root: u64 = kernel_pml4_phys & PTE_ADDR_MASK;
+    let mut idx: u64 = 256;
+    while idx < 512 {
+        let ent: u64 = mmu.read_phys_u64(hhdm, src_root + idx * 8);
+        if ent != 0 {
+            mmu.write_phys_u64(hhdm, new_pml4 + idx * 8, ent);
+        }
+        idx += 1;
+    }
+    return new_pml4;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Percorre toda a metade inferior (índices 0..255) da `user_pml4_phys` de um processo encerrado,
+// devolvendo ao PMM todos os frames de páginas folha próprios (pulando PTEs com `PTE_OS_FOREIGN`
+// como SHM/MMIO) e todas as tabelas PT, PD, PDPT e a própria PML4.
+@sealed_sig
+pub fn vmm_free_user_pml4(
+    mmu: cap PageTableRoot,
+    user_pml4_phys: u64,
+    hhdm: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) {
+    let root: u64 = user_pml4_phys & PTE_ADDR_MASK;
+    if root == 0 {
+        return;
+    }
+    let mut p4_i: u64 = 0;
+    while p4_i < 256 {
+        let p4_e: u64 = mmu.read_phys_u64(hhdm, root + p4_i * 8);
+        if (p4_e & PTE_PRESENT) != 0 && (p4_e & PTE_HUGE) == 0 {
+            let pdpt: u64 = p4_e & PTE_ADDR_MASK;
+            let mut p3_i: u64 = 0;
+            while p3_i < 512 {
+                let p3_e: u64 = mmu.read_phys_u64(hhdm, pdpt + p3_i * 8);
+                if (p3_e & PTE_PRESENT) != 0 && (p3_e & PTE_HUGE) == 0 {
+                    let pd: u64 = p3_e & PTE_ADDR_MASK;
+                    let mut p2_i: u64 = 0;
+                    while p2_i < 512 {
+                        let p2_e: u64 = mmu.read_phys_u64(hhdm, pd + p2_i * 8);
+                        if (p2_e & PTE_PRESENT) != 0 && (p2_e & PTE_HUGE) == 0 {
+                            let pt: u64 = p2_e & PTE_ADDR_MASK;
+                            let mut p1_i: u64 = 0;
+                            while p1_i < 512 {
+                                let p1_e: u64 = mmu.read_phys_u64(hhdm, pt + p1_i * 8);
+                                if (p1_e & PTE_PRESENT) != 0 {
+                                    let leaf: u64 = p1_e & PTE_ADDR_MASK;
+                                    if leaf != 0 && (p1_e & PTE_OS_FOREIGN) == 0 {
+                                        let _f0: bool = pmm_free_frame(leaf, words, stats);
+                                    }
+                                }
+                                p1_i += 1;
+                            }
+                            let _f1: bool = pmm_free_frame(pt, words, stats);
+                        }
+                        p2_i += 1;
+                    }
+                    let _f2: bool = pmm_free_frame(pd, words, stats);
+                }
+                p3_i += 1;
+            }
+            let _f3: bool = pmm_free_frame(pdpt, words, stats);
+        }
+        p4_i += 1;
+    }
+    let _f4: bool = pmm_free_frame(root, words, stats);
+}

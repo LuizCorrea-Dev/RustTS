@@ -1,0 +1,1596 @@
+module rts_core.boot.kernel_main;
+
+import fb_console;
+import pmm;
+import mm.vmm;
+import mm.shm;
+import abi.constants;
+import arch.pic;
+import arch.pit;
+import arch.ps2_kbd;
+import arch.ps2_mouse;
+import arch.apic_smp;
+import shell;
+import sched.sched;
+import sched.proc;
+import ipc.ipc;
+import sec.cspace;
+import drivers.pci;
+import drivers.virtio_blk;
+import drivers.ahci;
+import drivers.virtio_net;
+import drivers.e1000;
+import syscall.dispatch;
+import user.fb_delegate;
+import tests.selftest;
+import fs.ramfs;
+import user.elf_loader;
+
+// =============================================================================
+// rts-core v1.5.0-rts — Ponto de Entrada Principal do Microkernel em RustTS Puro
+//
+// Papel no microkernel:
+//   - Orquestra o bring-up completo no higher-half x86_64 após o boot Limine v8:
+//     1. Console serial COM1 + Framebuffer bitmap 8x8
+//     2. GDT 64 bits + TSS64 (RSP0/IST1) + IDT 16 bytes (#DE/#BP/#DF/#GP/#PF)
+//     3. PMM de 4 KiB + alocador DMA contíguo + VMM 4-level (NXE + W^X)
+//     4. Local APIC + IOAPIC + SMP multi-core (-smp 2) + IPI TLB Shootdown
+//     5. Timer periódico LAPIC 100 Hz + teclado/mouse PS/2 + shell Ring 0
+//     6. Transição Ring 3 via SYSCALL/SYSRETQ + RAMFS USTAR + carregador ELF64
+//     7. CSpace (Zero Ambient Authority) + IPC com transferência de capacidades
+//     8. Drivers PCI (VirtIO-Blk / AHCI SATA, VirtIO-Net / Intel e1000)
+//     9. Lançamento do shell/compositor interativo em Ring 3 (`rts-sh.elf`/`rts-wm.elf`)
+// =============================================================================
+
+// Bloco de informações de boot preenchido pelo stub `_start` a partir das respostas do Limine v8.
+// @repr_c: força layout de memória idêntico à ABI C (usado na interface com o bootloader Limine).
+@repr_c
+pub struct BootInfo {
+    pub magic: u64,
+    pub hhdm_offset: u64,
+    pub fb_addr: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_pitch: u32,
+    pub fb_bpp: u32,
+    pub mem_map_entries: u32,
+    pub acpi_rsdp_phys: u64,
+    pub initrd_addr: u64,
+    pub initrd_size: u64,
+    pub smp_cpu_count: u32,
+    pub smp_resp_addr: u64,
+}
+
+// Contexto persistente de boot com o offset HHDM e o endereço físico da PML4 do kernel.
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct BootContext {
+    pub hhdm_offset: u64,
+    pub pml4_phys: u64,
+}
+
+// Frame de interrupção empilhado automaticamente pela CPU x86_64 ao disparar exceção/IRQ.
+// @repr_c: força layout de memória idêntico à ABI C (usado na interface com o hardware x86_64 / bootloader Limine).
+@repr_c
+pub struct InterruptFrame {
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+// Contadores de diagnóstico de exceções de CPU (#BP, falhas Ring 0 e processos Ring 3 encerrados por #PF).
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct ExceptionState {
+    pub bp_count: u64,
+    pub last_bp_rip: u64,
+    pub fault_count: u64,
+    pub user_pf_kills: u64,
+}
+
+// Contadores globais de ticks de timer (IRQ0/LAPIC) e interrupções espúrias do PIC 8259.
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct KernelTickState {
+    pub tick_count: u64,
+    pub spurious_count: u64,
+}
+
+// Inicializa o controlador UART 16550 da porta serial COM1 (0x3F8) em 38400 baud 8N1 com FIFO.
+// Parâmetros: `com1` (capacidade PortIO<0x3F8>).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn uart_init(com1: cap PortIO<0x3F8>) {
+    com1.out_u8(1, 0x00); // Disable UART IRQs
+    com1.out_u8(3, 0x80); // DLAB = 1
+    com1.out_u8(0, 0x03); // 38400 baud (low)
+    com1.out_u8(1, 0x00); // 38400 baud (high)
+    com1.out_u8(3, 0x03); // 8N1
+    com1.out_u8(2, 0xC7); // FIFO enabled
+    com1.out_u8(4, 0x0B); // IRQs + RTS/DSR
+}
+
+// Escreve uma string na porta serial COM1 (0x3F8) com timeout de segurança.
+// Se o hardware físico/VM não tiver UART presente (LSR retornando 0x00), aborta
+// após `UART_TX_TIMEOUT` iterações para nunca travar o boot antes do framebuffer.
+// Parâmetros: `com1` (PortIO<0x3F8>), `msg` (texto a enviar).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn uart_write_str(com1: cap PortIO<0x3F8>, msg: str) {
+    let n: usize = msg.len();
+    let mut i: usize = 0;
+    while i < n {
+        let mut g: u32 = 0;
+        while (com1.in_u8(5) & 0x20) == 0 && g < UART_TX_TIMEOUT {
+            g += 1;
+        }
+        if g < UART_TX_TIMEOUT {
+            com1.out_u8(0, msg.byte_at(i));
+        }
+        i += 1;
+    }
+}
+
+// Registra uma mensagem de log do kernel simultaneamente na serial COM1 e no console framebuffer.
+// Parâmetros: `com1`, `fb`, `con` (ConsoleState) e `msg` (texto).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn klog(
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    msg: str
+) {
+    uart_write_str(com1, msg);
+    fb_console_write(fb, con, msg);
+}
+
+// Limpa o framebuffer com a cor de fundo e desenha a barra superior de banner do kernel.
+// Parâmetros: `fb`, `width`, `height`, `bg_argb` (fundo) e `bar_argb` (cor da barra superior).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn fb_clear_and_banner(
+    fb: cap Framebuffer,
+    width: u32,
+    height: u32,
+    bg_argb: u32,
+    bar_argb: u32
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    fb.fill_rect(0, 0, width, height, bg_argb);
+    let bar_h: u32 = if height > 32 { 32 } else { height };
+    fb.fill_rect(0, 0, width, bar_h, bar_argb);
+    fb_console_draw_banner_text(
+        fb,
+        12,
+        12,
+        "rts-core v1.5.0-rts [Pure RustTS Microkernel: SMP + LAPIC/IOAPIC + CSpace]",
+        0xFFFFFFFF,
+        bar_argb
+    );
+}
+
+// Tratador da exceção `#DE` (Divide Error, vetor 0): registra o RIP na serial e paralisa a CPU.
+// Parâmetros: `frame` (InterruptFrame), `com1`, `cpu` e `exc` (ExceptionState).
+// Retorno: nenhum (entra em loop `hlt`).
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn isr_divide_error(
+    frame: InterruptFrame,
+    com1: cap PortIO<0x3F8>,
+    cpu: cap CpuControl,
+    exc: cap MutColumn<ExceptionState>
+) {
+    exc[0].fault_count = exc[0].fault_count + 1;
+    let mut msg: str128 = str128::new();
+    msg.push_str("[EXC #DE] vector=0 rip_lo=");
+    msg.push_hex(frame.rip as u32);
+    msg.push_str("\n");
+    uart_write_str(com1, msg.as_str());
+    cpu.cli();
+    while true {
+        cpu.hlt();
+    }
+}
+
+// Tratador da exceção `#BP` (Breakpoint / `int3`, vetor 3): contabiliza o disparo e retorna via `iretq`.
+// Parâmetros: `frame` (InterruptFrame), `com1` e `exc` (ExceptionState).
+// Retorno: nenhum.
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn isr_breakpoint(
+    frame: InterruptFrame,
+    com1: cap PortIO<0x3F8>,
+    exc: cap MutColumn<ExceptionState>
+) {
+    exc[0].bp_count = exc[0].bp_count + 1;
+    exc[0].last_bp_rip = frame.rip;
+    let mut msg: str128 = str128::new();
+    msg.push_str("[EXC #BP] vector=3 caught & iretq OK rip_lo=");
+    msg.push_hex(frame.rip as u32);
+    msg.push_str("\n");
+    uart_write_str(com1, msg.as_str());
+}
+
+// Tratador da exceção `#DF` (Double Fault, vetor 8): imprime código de erro/RIP e paralisa a CPU.
+// Parâmetros: `frame`, `err_code`, `com1` e `cpu`.
+// Retorno: nenhum (entra em loop `hlt`).
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn isr_double_fault(
+    frame: InterruptFrame,
+    err_code: u64,
+    com1: cap PortIO<0x3F8>,
+    cpu: cap CpuControl
+) {
+    let mut msg: str128 = str128::new();
+    msg.push_str("[EXC #DF] vector=8 err=");
+    msg.push_u64(err_code);
+    msg.push_str(" rip_lo=");
+    msg.push_hex(frame.rip as u32);
+    msg.push_str("\n");
+    uart_write_str(com1, msg.as_str());
+    cpu.cli();
+    while true {
+        cpu.hlt();
+    }
+}
+
+// Tratador da exceção `#GP` (General Protection Fault, vetor 13): imprime erro/RIP e paralisa a CPU.
+// Parâmetros: `frame`, `err_code`, `com1` e `cpu`.
+// Retorno: nenhum (entra em loop `hlt`).
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn isr_general_protection(
+    frame: InterruptFrame,
+    err_code: u64,
+    com1: cap PortIO<0x3F8>,
+    cpu: cap CpuControl
+) {
+    let mut msg: str128 = str128::new();
+    msg.push_str("[EXC #GP] vector=13 err=");
+    msg.push_u64(err_code);
+    msg.push_str(" rip_lo=");
+    msg.push_hex(frame.rip as u32);
+    msg.push_str("\n");
+    uart_write_str(com1, msg.as_str());
+    cpu.cli();
+    while true {
+        cpu.hlt();
+    }
+}
+
+// Trata exceção `#PF` (Page Fault, vetor 14).
+// Se a falha ocorreu em Ring 3 (`(frame.cs & 3) == 3`) com o escalonador ativo,
+// encerra APENAS o processo infrator com código `139` (`128 + SIGSEGV`), acorda
+// o pai em `SYS_WAIT`, libera sua PML4 após trocar `CR3` e continua executando.
+// Falhas em Ring 0 continuam paralisando o kernel com diagnóstico completo.
+// Parâmetros: `frame`, `err_code`, capacidades de hardware e colunas de processos/PMM/CSpace/FB.
+// Retorno: nenhum.
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn isr_page_fault(
+    frame: InterruptFrame,
+    err_code: u64,
+    com1: cap PortIO<0x3F8>,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    bctx: cap MutColumn<BootContext>,
+    exc: cap MutColumn<ExceptionState>,
+    psched: cap MutColumn<PreemptSchedState>,
+    procs: cap MutColumn<ProcSlot>,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    caps: cap MutColumn<CapSlot>,
+    fb_del: cap MutColumn<FbDelegation>
+) {
+    let cr2: u64 = cpu.read_cr2();
+    if (frame.cs & 3) == 3 && psched[0].active {
+        let cur: u32 = psched[0].current_slot;
+        let exiting_pid: u32 = procs[cur as usize].pid;
+        let exiting_pml4: u64 = procs[cur as usize].pml4_phys;
+        exc[0].user_pf_kills = exc[0].user_pf_kills + 1;
+
+        let mut umsg: str128 = str128::new();
+        umsg.push_str("[EXC #PF Ring3] killed pid=");
+        umsg.push_u32(exiting_pid);
+        umsg.push_str(" cr2_lo=");
+        umsg.push_hex(cr2 as u32);
+        umsg.push_str(" err=");
+        umsg.push_u64(err_code);
+        umsg.push_str(" -> exit=139 (kernel alive)\n");
+        uart_write_str(com1, umsg.as_str());
+
+        fb_del_release_if_owner(fb_del, cur);
+        procs[cur as usize].state = PROC_EXITED;
+        procs[cur as usize].exit_code = 139;
+
+        let mut reaped: bool = false;
+        let mut w: u32 = 0;
+        while w < MAX_PROCS {
+            if procs[w as usize].state == PROC_BLOCKED_WAIT && procs[w as usize].wait_target == exiting_pid {
+                proc_wake_slot(mmu, procs, w, 139);
+                reaped = true;
+            }
+            w += 1;
+        }
+
+        let next: i32 = proc_pick_next_runnable(procs, cur);
+        if next >= 0 {
+            let nu: u32 = next as u32;
+            psched[0].current_slot = nu;
+            cpu.set_kernel_stack(procs[nu as usize].kstack_top);
+            mmu.switch_root_phys(procs[nu as usize].pml4_phys);
+            if reaped && exiting_pml4 != 0 && exiting_pml4 != psched[0].kernel_pml4_phys {
+                cspace_clear_proc(caps, cur);
+                procs[cur as usize].pml4_phys = 0;
+                procs[cur as usize].state = PROC_UNUSED;
+                vmm_free_user_pml4(mmu, exiting_pml4, bctx[0].hhdm_offset, pmm_words, pmm_stats);
+            }
+            cpu.resume_user_frame(procs[nu as usize].saved_rsp);
+            return;
+        }
+    }
+
+    let mut msg: str128 = str128::new();
+    msg.push_str("[EXC #PF] vector=14 err=");
+    msg.push_u64(err_code);
+    msg.push_str(" cr2_lo=");
+    msg.push_hex(cr2 as u32);
+    msg.push_str(" rip_lo=");
+    msg.push_hex(frame.rip as u32);
+    msg.push_str("\n");
+    uart_write_str(com1, msg.as_str());
+    cpu.cli();
+    while true {
+        cpu.hlt();
+    }
+}
+
+// Tratador preemptivo do vetor 0x20 (Timer LAPIC 100 Hz): incrementa `tick_count`,
+// drena bytes pendentes do i8042, envia EOI ao LAPIC e delega a preempção ao escalonador Ring 3.
+// Parâmetros: `cur_rsp` (ponteiro do TrapFrame atual), capacidades de hardware e colunas de estado.
+// Retorno: novo `RSP` do TrapFrame a restaurar ao sair da interrupção.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn irq0_preempt_handler(
+    cur_rsp: u64,
+    mmu: cap PageTableRoot,
+    cpu: cap CpuControl,
+    pic1: cap PortIO<0x20>,
+    kbd: cap PortIO<0x60>,
+    lapic: cap MmioRegion<0xFFFFFFFF90010000>,
+    ticks: cap MutColumn<KernelTickState>,
+    kbd_state: cap MutColumn<KbdState>,
+    kbd_ring: cap MutColumn<KbdRingSlot>,
+    mouse: cap MutColumn<MouseState>,
+    sched: cap MutColumn<SchedState>,
+    psched: cap MutColumn<PreemptSchedState>,
+    procs: cap MutColumn<ProcSlot>
+) -> u64 {
+    ticks[0].tick_count = ticks[0].tick_count + 1;
+    if ((kbd.in_u8(4) as u32) & 0x01) != 0 {
+        let _dr0: u32 = ps2_drain_i8042(kbd, kbd_state, kbd_ring, mouse, cpu, 4);
+    }
+    lapic_send_eoi(lapic);
+    return proc_handle_timer_preempt(cur_rsp, mmu, cpu, pic1, sched, psched, procs);
+}
+
+// Tratador de IRQ1 (vetor 0x21 — Teclado PS/2): drena o i8042, acorda processo bloqueado em
+// `PROC_BLOCKED_READ` se houver caractere disponível e envia EOI ao LAPIC e PIC Master.
+// Parâmetros: `frame`, capacidades de hardware (`kbd`, `pic1`, `lapic`, `cpu`, `mmu`) e colunas de entrada/processos.
+// Retorno: nenhum.
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn irq_kbd_handler(
+    frame: InterruptFrame,
+    kbd: cap PortIO<0x60>,
+    pic1: cap PortIO<0x20>,
+    lapic: cap MmioRegion<0xFFFFFFFF90010000>,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    kbd_state: cap MutColumn<KbdState>,
+    kbd_ring: cap MutColumn<KbdRingSlot>,
+    mouse: cap MutColumn<MouseState>,
+    psched: cap MutColumn<PreemptSchedState>,
+    procs: cap MutColumn<ProcSlot>
+) {
+    kbd_state[0].irq_count = kbd_state[0].irq_count + 1;
+    psched[0].yielded_mask = 0;
+    let _dr: u32 = ps2_drain_i8042(kbd, kbd_state, kbd_ring, mouse, cpu, 16);
+    if psched[0].active {
+        let rd: i32 = proc_find_blocked_read(procs);
+        if rd >= 0 {
+            let kch: u8 = ps2_kbd_pop(kbd_state, kbd_ring, cpu);
+            if (kch as u32) != 0 {
+                proc_wake_slot(mmu, procs, rd as u32, kch as u64);
+            }
+        }
+    }
+    lapic_send_eoi(lapic);
+    pic_send_eoi_master(pic1);
+}
+
+// Tratador de IRQ12 (vetor 0x2C — Mouse PS/2): drena pacotes do i8042, acorda eventual leitor
+// de teclado se bytes de teclado chegaram juntos e envia EOI ao LAPIC e PIC Slave/Master.
+// Parâmetros: `frame`, capacidades de hardware e colunas de entrada/processos.
+// Retorno: nenhum.
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn irq_mouse_handler(
+    frame: InterruptFrame,
+    kbd: cap PortIO<0x60>,
+    pic1: cap PortIO<0x20>,
+    pic2: cap PortIO<0xA0>,
+    lapic: cap MmioRegion<0xFFFFFFFF90010000>,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    kbd_state: cap MutColumn<KbdState>,
+    kbd_ring: cap MutColumn<KbdRingSlot>,
+    mouse: cap MutColumn<MouseState>,
+    psched: cap MutColumn<PreemptSchedState>,
+    procs: cap MutColumn<ProcSlot>
+) {
+    mouse[0].irq_count = mouse[0].irq_count + 1;
+    psched[0].yielded_mask = 0;
+    let _dr: u32 = ps2_drain_i8042(kbd, kbd_state, kbd_ring, mouse, cpu, 16);
+    if psched[0].active {
+        let rd: i32 = proc_find_blocked_read(procs);
+        if rd >= 0 {
+            let kch: u8 = ps2_kbd_pop(kbd_state, kbd_ring, cpu);
+            if (kch as u32) != 0 {
+                proc_wake_slot(mmu, procs, rd as u32, kch as u64);
+            }
+        }
+    }
+    lapic_send_eoi(lapic);
+    pic_send_eoi_slave(pic1, pic2);
+}
+
+// Tratador de IPI de TLB Shootdown (vetor 0xFE): recarrega CR3 no núcleo destino para invalidar
+// a TLB, incrementa o contador compartilhado de shootdowns e envia EOI ao LAPIC.
+// Parâmetros: `frame`, `cpu`, `mmu` e `lapic`.
+// Retorno: nenhum.
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn isr_tlb_shootdown(
+    frame: InterruptFrame,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    lapic: cap MmioRegion<0xFFFFFFFF90010000>
+) {
+    let cur_cr3: u64 = mmu.current_root_phys() & 0x000FFFFFFFFFF000;
+    mmu.switch_root_phys(cur_cr3);
+    let cfg: u64 = cpu.smp_ring3_cfg_addr();
+    let cur: u64 = mmu.read_virt_u64(cfg + 56);
+    mmu.write_virt_u64(cfg + 56, cur + 1);
+    lapic_send_eoi(lapic);
+}
+
+// Tratador de IRQ7 (vetor 0x27 — Espúria do PIC Master): checa o ISR do PIC; se for espúria real,
+// apenas contabiliza sem enviar EOI.
+// Parâmetros: `frame`, `pic1` e `ticks`.
+// Retorno: nenhum.
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn irq_spurious_master_handler(
+    frame: InterruptFrame,
+    pic1: cap PortIO<0x20>,
+    ticks: cap MutColumn<KernelTickState>
+) {
+    let isr: u8 = pic_read_isr_master(pic1);
+    if ((isr as u32) & 0x80) == 0 {
+        ticks[0].spurious_count = ticks[0].spurious_count + 1;
+        return; // Real spurious IRQ7: send NO EOI to Master PIC
+    }
+    pic_send_eoi_master(pic1);
+}
+
+// Tratador de IRQ15 (vetor 0x2F — Espúria do PIC Slave): se for espúria real, contabiliza e
+// envia EOI apenas ao PIC Master (nunca ao Slave).
+// Parâmetros: `frame`, `pic1`, `pic2` e `ticks`.
+// Retorno: nenhum.
+// @interrupt_handler: instrui o compilador a gerar prólogo/epílogo de interrupção x86_64 (salvamento de registradores e retorno via `iretq` sem corromper o contexto interrompido).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@interrupt_handler
+@sealed_sig
+pub fn irq_spurious_slave_handler(
+    frame: InterruptFrame,
+    pic1: cap PortIO<0x20>,
+    pic2: cap PortIO<0xA0>,
+    ticks: cap MutColumn<KernelTickState>
+) {
+    let isr: u8 = pic_read_isr_slave(pic2);
+    if ((isr as u32) & 0x80) == 0 {
+        ticks[0].spurious_count = ticks[0].spurious_count + 1;
+        pic_send_eoi_master(pic1); // Spurious IRQ15: send EOI only to Master, never Slave
+        return;
+    }
+    pic_send_eoi_slave(pic1, pic2);
+}
+
+// Tarefa trabalhadora A de Ring 0 usada no self-test de troca de contexto (Stage 7).
+// Parâmetros: `cpu`, `sched` e `tasks`.
+// Retorno: nenhum (loop infinito com `sched_yield`).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn task_worker_a(
+    cpu: cap CpuControl,
+    sched: cap MutColumn<SchedState>,
+    tasks: cap MutColumn<TaskControlBlock>
+) {
+    while true {
+        tasks[1].run_count = tasks[1].run_count + 1;
+        let mut wg: u32 = 0;
+        while !sched[0].need_resched && wg < 200000 {
+            cpu.barrier();
+            wg += 1;
+        }
+        sched_yield(cpu, sched, tasks);
+    }
+}
+
+// Tarefa trabalhadora B de Ring 0 usada no self-test de troca de contexto (Stage 7).
+// Parâmetros: `cpu`, `sched` e `tasks`.
+// Retorno: nenhum (loop infinito com `sched_yield`).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn task_worker_b(
+    cpu: cap CpuControl,
+    sched: cap MutColumn<SchedState>,
+    tasks: cap MutColumn<TaskControlBlock>
+) {
+    while true {
+        tasks[2].run_count = tasks[2].run_count + 1;
+        let mut wg: u32 = 0;
+        while !sched[0].need_resched && wg < 200000 {
+            cpu.barrier();
+            wg += 1;
+        }
+        sched_yield(cpu, sched, tasks);
+    }
+}
+
+// Ponto de entrada de `SYSCALL` registrado via `cpu.init_syscall`: lê o CR3 ativo e encaminha
+// a chamada (`nr`, `a0..a2`) ao roteador central `ring3_handle_syscall`.
+// Parâmetros: `nr`, `a0`, `a1`, `a2`, capacidades de hardware e colunas ECS do kernel.
+// Retorno: valor `u64` retornado em RAX ao espaço de usuário.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn syscall_dispatch(
+    nr: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    bctx: cap MutColumn<BootContext>,
+    com1: cap PortIO<0x3F8>,
+    kbd: cap PortIO<0x60>,
+    io_bus: cap PortIO<0x0000>,
+    ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>,
+    e1000_mmio: cap MmioRegion<0xFFFFFFFF90040000>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    ticks: cap MutColumn<KernelTickState>,
+    r3: cap MutColumn<Ring3Stats>,
+    psched: cap MutColumn<PreemptSchedState>,
+    procs: cap MutColumn<ProcSlot>,
+    kbd_state: cap MutColumn<KbdState>,
+    kbd_ring: cap MutColumn<KbdRingSlot>,
+    fs_state: cap MutColumn<RamfsState>,
+    fs_entries: cap MutColumn<RamfsEntry>,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    ipc_chans: cap MutColumn<IpcChannel>,
+    ipc_msgs: cap MutColumn<IpcMsg>,
+    ipc_stats: cap MutColumn<IpcStats>,
+    caps: cap MutColumn<CapSlot>,
+    cap_stats: cap MutColumn<CSpaceStats>,
+    blk_state: cap MutColumn<VirtioBlkState>,
+    ahci_state: cap MutColumn<AhciState>,
+    vnet_state: cap MutColumn<VirtioNetState>,
+    e1000_state: cap MutColumn<E1000State>,
+    shms: cap MutColumn<ShmRegion>,
+    fb_del: cap MutColumn<FbDelegation>,
+    mouse: cap MutColumn<MouseState>
+) -> u64 {
+    let active_pml4: u64 = mmu.current_root_phys() & 0x000FFFFFFFFFF000;
+    return ring3_handle_syscall(
+        nr,
+        a0,
+        a1,
+        a2,
+        cpu,
+        mmu,
+        active_pml4,
+        bctx[0].hhdm_offset,
+        com1,
+        kbd,
+        io_bus,
+        ahci_mmio,
+        e1000_mmio,
+        fb,
+        con,
+        r3,
+        psched,
+        procs,
+        kbd_state,
+        kbd_ring,
+        fs_state,
+        fs_entries,
+        pmm_words,
+        pmm_stats,
+        ipc_chans,
+        ipc_msgs,
+        ipc_stats,
+        caps,
+        cap_stats,
+        blk_state,
+        ahci_state,
+        vnet_state,
+        e1000_state,
+        shms,
+        fb_del,
+        mouse,
+        ticks[0].tick_count
+    );
+}
+
+// Tratador global de pânico do runtime bare-metal: imprime o código de erro na COM1,
+// sinaliza `debug_exit` (0x11) para encerrar o QEMU em modo CI e paralisa a CPU.
+// Parâmetros: `code` (código numérico do pânico), `cpu`, `com1` e `debug_exit`.
+// Retorno: nenhum (loop infinito `hlt`).
+// @panic_handler: registra o tratador global de pânico do runtime bare-metal RustTS (`rts_panic_handler`).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@panic_handler
+@sealed_sig
+pub fn rts_panic_handler(
+    code: u32,
+    cpu: cap CpuControl,
+    com1: cap PortIO<0x3F8>,
+    debug_exit: cap PortIO<0xF4>
+) {
+    let mut msg: str64 = str64::new();
+    msg.push_str("[rts-core] PANIC code=");
+    msg.push_u32(code);
+    msg.push_str("\n");
+    uart_write_str(com1, msg.as_str());
+    debug_exit.out_u32(0, 0x11);
+
+    cpu.cli();
+    while true {
+        cpu.hlt();
+    }
+}
+
+// Função principal de inicialização do microkernel `rts-core`: aloca colunas ECS na `StaticArena`,
+// executa todos os estágios de bring-up/self-test (IDT, PMM, VMM, SMP/APIC, Timer, PS/2, Ring 3,
+// ELF64, CSpace, PCI VirtIO/AHCI/e1000) e lança o ambiente Ring 3 (`rts-sh.elf` / `rts-wm.elf`).
+// Parâmetros: `boot` (`BootInfo` do Limine), `kernel_arena` e capacidades raiz de hardware do kernel.
+// Retorno: nenhum (encerra paralisando a CPU após o término da sessão interativa).
+// @kernel_entry: marca o ponto de entrada principal do kernel (`kernel_main`) chamado pelo stub `_start` após o boot Limine.
+// @link_section(".text.boot"): posiciona o código da função na seção ELF `.text.boot` (início do segmento executável `r-x` no higher-half).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@kernel_entry
+@link_section(".text.boot")
+@sealed_sig
+pub fn kernel_main(
+    boot: BootInfo,
+    kernel_arena: cap StaticArena,
+    cpu: cap CpuControl,
+    idt: cap InterruptTable,
+    mmu: cap PageTableRoot,
+    com1: cap PortIO<0x3F8>,
+    debug_exit: cap PortIO<0xF4>,
+    pic1: cap PortIO<0x20>,
+    pic2: cap PortIO<0xA0>,
+    pit: cap PortIO<0x40>,
+    kbd: cap PortIO<0x60>,
+    io_delay: cap PortIO<0x80>,
+    pci_cfg: cap PortIO<0xCF8>,
+    io_bus: cap PortIO<0x0000>,
+    lapic: cap MmioRegion<0xFFFFFFFF90010000>,
+    ioapic: cap MmioRegion<0xFFFFFFFF90020000>,
+    ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>,
+    e1000_mmio: cap MmioRegion<0xFFFFFFFF90040000>,
+    fb: cap Framebuffer,
+    memmap: cap ReadSlice<MemMapEntry>
+) {
+    cpu.cli();
+    uart_init(com1);
+
+    let bg_color: u32 = 0xFF0E141B;
+    let bar_color: u32 = 0xFF1F6FEB;
+    let fg_color: u32 = 0xFFE6EDF3;
+
+    let con: cap MutColumn<ConsoleState> = kernel_arena.alloc_column(1);
+    let exc: cap MutColumn<ExceptionState> = kernel_arena.alloc_column(1);
+    let ticks: cap MutColumn<KernelTickState> = kernel_arena.alloc_column(1);
+    let sched: cap MutColumn<SchedState> = kernel_arena.alloc_column(1);
+    let tasks: cap MutColumn<TaskControlBlock> = kernel_arena.alloc_column(8);
+    let kbd_state: cap MutColumn<KbdState> = kernel_arena.alloc_column(1);
+    let kbd_ring: cap MutColumn<KbdRingSlot> = kernel_arena.alloc_column(1024);
+    let mouse: cap MutColumn<MouseState> = kernel_arena.alloc_column(1);
+    let shell_state: cap MutColumn<ShellState> = kernel_arena.alloc_column(1);
+    let shell_buf: cap MutColumn<ShellChar> = kernel_arena.alloc_column(128);
+    let pmm_words: cap MutColumn<PmmBitmapWord> = kernel_arena.alloc_column(4096);
+    let pmm_stats: cap MutColumn<PmmStats> = kernel_arena.alloc_column(1);
+    let r3: cap MutColumn<Ring3Stats> = kernel_arena.alloc_column(1);
+    let bctx: cap MutColumn<BootContext> = kernel_arena.alloc_column(1);
+    let fs_state: cap MutColumn<RamfsState> = kernel_arena.alloc_column(1);
+    let fs_entries: cap MutColumn<RamfsEntry> = kernel_arena.alloc_column(32);
+    let elf_loader: cap MutColumn<ElfLoaderState> = kernel_arena.alloc_column(1);
+    let elf_pages: cap MutColumn<ElfMappedPage> = kernel_arena.alloc_column(64);
+    let psched: cap MutColumn<PreemptSchedState> = kernel_arena.alloc_column(1);
+    let procs: cap MutColumn<ProcSlot> = kernel_arena.alloc_column(8);
+    let ipc_chans: cap MutColumn<IpcChannel> = kernel_arena.alloc_column(16);
+    let ipc_msgs: cap MutColumn<IpcMsg> = kernel_arena.alloc_column(128);
+    let ipc_stats: cap MutColumn<IpcStats> = kernel_arena.alloc_column(1);
+    let caps: cap MutColumn<CapSlot> = kernel_arena.alloc_column(192);
+    let cap_stats: cap MutColumn<CSpaceStats> = kernel_arena.alloc_column(1);
+    let pci_dev: cap MutColumn<PciDevice> = kernel_arena.alloc_column(1);
+    let blk_state: cap MutColumn<VirtioBlkState> = kernel_arena.alloc_column(1);
+    let ahci_state: cap MutColumn<AhciState> = kernel_arena.alloc_column(1);
+    let vnet_state: cap MutColumn<VirtioNetState> = kernel_arena.alloc_column(1);
+    let e1000_state: cap MutColumn<E1000State> = kernel_arena.alloc_column(1);
+    let shms: cap MutColumn<ShmRegion> = kernel_arena.alloc_column(8);
+    let fb_del: cap MutColumn<FbDelegation> = kernel_arena.alloc_column(1);
+    let smp: cap MutColumn<SmpState> = kernel_arena.alloc_column(1);
+
+    bctx[0] = BootContext {
+        hhdm_offset: boot.hhdm_offset,
+        pml4_phys: 0,
+    };
+    exc[0] = ExceptionState {
+        bp_count: 0,
+        last_bp_rip: 0,
+        fault_count: 0,
+        user_pf_kills: 0,
+    };
+    ticks[0] = KernelTickState {
+        tick_count: 0,
+        spurious_count: 0,
+    };
+    sched_init(sched, tasks);
+    ps2_kbd_init(kbd, kbd_state);
+    ps2_mouse_init(kbd, mouse, boot.fb_width, boot.fb_height);
+    ring3_init_stats(r3);
+    elf_init_state(elf_loader);
+    proc_sched_init(psched, procs, 0);
+    ipc_init(ipc_chans, ipc_msgs, ipc_stats);
+    cspace_init_all(caps, cap_stats);
+
+    fb_clear_and_banner(fb, boot.fb_width, boot.fb_height, bg_color, bar_color);
+    fb_console_init(con, boot.fb_width, boot.fb_height, 44, fg_color, bg_color);
+
+    klog(com1, fb, con, "[rts-core] v1.5.0-rts higher-half x86_64 boot OK\n");
+
+    let mut boot_line: str128 = str128::new();
+    boot_line.push_str("[rts-core] FB=");
+    boot_line.push_u32(boot.fb_width);
+    boot_line.push_str("x");
+    boot_line.push_u32(boot.fb_height);
+    boot_line.push_str(" pitch=");
+    boot_line.push_u32(boot.fb_pitch);
+    boot_line.push_str(" mem_entries=");
+    boot_line.push_u32(boot.mem_map_entries);
+    boot_line.push_str("\n");
+    klog(com1, fb, con, boot_line.as_str());
+
+    // Stage 2: Load real 64-bit GDT + 16-byte IDT and run controlled #BP exception test
+    idt.register_handler(0, isr_divide_error);
+    idt.register_handler(3, isr_breakpoint);
+    idt.register_handler(8, isr_double_fault);
+    idt.register_handler(13, isr_general_protection);
+    idt.register_handler(14, isr_page_fault);
+    idt.register_preempt_handler(0x20, irq0_preempt_handler);
+    idt.register_handler(0x21, irq_kbd_handler);
+    idt.register_handler(0x27, irq_spurious_master_handler);
+    idt.register_handler(0x2C, irq_mouse_handler);
+    idt.register_handler(0x2F, irq_spurious_slave_handler);
+    idt.register_handler(0xFE, isr_tlb_shootdown);
+    idt.load(cpu);
+
+    cpu.breakpoint();
+
+    if exc[0].bp_count == 1 && exc[0].last_bp_rip != 0 {
+        let mut idt_msg: str128 = str128::new();
+        idt_msg.push_str("[rts-core] GDT+IDT exception test PASS (bp_count=");
+        idt_msg.push_u64(exc[0].bp_count);
+        idt_msg.push_str(", rip_lo=");
+        idt_msg.push_hex(exc[0].last_bp_rip as u32);
+        idt_msg.push_str(")\n");
+        klog(com1, fb, con, idt_msg.as_str());
+    } else {
+        klog(com1, fb, con, "[rts-core] GDT+IDT exception test FAIL\n");
+        debug_exit.out_u32(0, 0x12);
+        while true {
+            cpu.hlt();
+        }
+    }
+
+    // Stage 3: Initialize 4 KiB PMM from Limine memory map and run alloc/free self-test
+    pmm_init(memmap, pmm_words, pmm_stats);
+
+    let mut pmm_msg: str128 = str128::new();
+    pmm_msg.push_str("[rts-core] PMM regions=");
+    pmm_msg.push_u64(pmm_stats[0].usable_regions);
+    pmm_msg.push_str(" usable_mib=");
+    pmm_msg.push_u64(pmm_stats[0].usable_bytes / 1048576);
+    pmm_msg.push_str(" free_frames=");
+    pmm_msg.push_u64(pmm_stats[0].free_frames);
+    pmm_msg.push_str("\n");
+    klog(com1, fb, con, pmm_msg.as_str());
+
+    // Stages 3 & 4: PMM + VMM/NXE/W^X self-tests (extraídos para kernel/tests/selftest.rts)
+    let pml4_phys: u64 = mmu.read_cr3() & 0x000FFFFFFFFFF000;
+    bctx[0].pml4_phys = pml4_phys;
+    psched[0].kernel_pml4_phys = pml4_phys;
+    if !selftest_pmm_and_vmm(cpu, mmu, pml4_phys, boot.hhdm_offset, com1, fb, con, pmm_words, pmm_stats) {
+        debug_exit.out_u32(0, 0x15);
+        while true { cpu.hlt(); }
+    }
+
+    // Stage 4b: Local APIC + Multi-Core SMP (-smp 2) + Hardware Spinlock (lock cmpxchg)
+    let smp_ok: bool = apic_smp_init_and_verify(
+        cpu,
+        mmu,
+        lapic,
+        pit,
+        kbd,
+        pml4_phys,
+        boot.hhdm_offset,
+        boot.smp_resp_addr,
+        boot.smp_cpu_count,
+        pmm_words,
+        pmm_stats,
+        smp
+    );
+    if smp_ok {
+        let mut smp_msg: str128 = str128::new();
+        smp_msg.push_str("[rts-core] Local APIC + SMP PASS (cpus=");
+        smp_msg.push_u32(smp[0].cpu_count);
+        smp_msg.push_str(", bsp=");
+        smp_msg.push_u32(smp[0].bsp_lapic_id);
+        smp_msg.push_str(", ap=");
+        smp_msg.push_u32(smp[0].ap_lapic_id);
+        smp_msg.push_str(", lapic_dt=");
+        smp_msg.push_u32(smp[0].lapic_timer_delta);
+        smp_msg.push_str(", spinlock=");
+        smp_msg.push_u64(smp[0].spinlock_total);
+        smp_msg.push_str(")\n");
+        klog(com1, fb, con, smp_msg.as_str());
+
+        let mut cal_msg: str128 = str128::new();
+        cal_msg.push_str("[rts-core] LAPIC Calib (window=");
+        cal_msg.push_u32(smp[0].lapic_cal_window_ms);
+        cal_msg.push_str("ms, total_dt=");
+        cal_msg.push_u32(smp[0].lapic_cal_total);
+        cal_msg.push_str(", icr_10ms=");
+        cal_msg.push_u32(smp[0].lapic_timer_delta);
+        cal_msg.push_str(")\n");
+        klog(com1, fb, con, cal_msg.as_str());
+    } else {
+        klog(com1, fb, con, "[rts-core] Local APIC + SMP FAIL\n");
+        debug_exit.out_u32(0, 0x15);
+        while true {
+            cpu.hlt();
+        }
+    }
+
+    // Stage 5: Mask legacy 8259 PIC + IOAPIC GSI 0/2; use Local APIC Periodic Timer (100 Hz)
+    // as the SOLE source for vector 0x20. Wait via atomic cli -> check -> sti; hlt + rdtsc timeout.
+    pic_remap_and_mask(pic1, pic2, io_delay);
+    pit_init_100hz(pit);
+    ioapic_set_timer_irq0(ioapic, smp[0].bsp_lapic_id, true);
+    ioapic_route_irq(ioapic, 1, 0x21, smp[0].bsp_lapic_id, true);
+    ioapic_route_irq(ioapic, 12, 0x2C, smp[0].bsp_lapic_id, true);
+    lapic_timer_start_periodic(lapic, smp[0].lapic_timer_delta);
+
+    let reg_dcr: u32 = lapic.read_u32_volatile(0x3E0);
+    let reg_lvt: u32 = lapic.read_u32_volatile(0x320);
+    let reg_icr: u32 = lapic.read_u32_volatile(0x380);
+    let mut tcfg_msg: str128 = str128::new();
+    tcfg_msg.push_str("[rts-core] LAPIC Timer armed (DCR=");
+    tcfg_msg.push_hex(reg_dcr);
+    tcfg_msg.push_str(", LVT=");
+    tcfg_msg.push_hex(reg_lvt);
+    tcfg_msg.push_str(", ICR=");
+    tcfg_msg.push_u32(reg_icr);
+    tcfg_msg.push_str(")\n");
+    klog(com1, fb, con, tcfg_msg.as_str());
+
+    let tsc_start: u64 = cpu.rdtsc();
+    let mut hlt_wakeups: u64 = 0;
+    while hlt_wakeups < 200 {
+        cpu.cli();
+        if ticks[0].tick_count >= 10 {
+            break;
+        }
+        cpu.sti();
+        cpu.hlt();
+        hlt_wakeups += 1;
+        if (cpu.rdtsc() - tsc_start) > 15000000000 {
+            break;
+        }
+    }
+    cpu.cli();
+    lapic_timer_stop(lapic);
+    pic_mask_all(pic1, pic2);
+
+    if ticks[0].tick_count >= 10 {
+        let mut irq_msg: str128 = str128::new();
+        irq_msg.push_str("[rts-core] Timer IRQ test PASS (ticks=");
+        irq_msg.push_u64(ticks[0].tick_count);
+        irq_msg.push_str(", spurious=");
+        irq_msg.push_u64(ticks[0].spurious_count);
+        irq_msg.push_str(")\n");
+        klog(com1, fb, con, irq_msg.as_str());
+    } else {
+        klog(com1, fb, con, "[rts-core] Timer IRQ test FAIL\n");
+        debug_exit.out_u32(0, 0x16);
+        while true {
+            cpu.hlt();
+        }
+    }
+
+    // Stage 6: PS/2 Keyboard Ring Buffer + Ring-0 Shell Self-Test ("help\n", "mem\n")
+    shell_init(shell_state, com1, fb, con);
+
+    // Feed PS/2 Scan Code Set 1 bytes for "help\n" and "mem\n"
+    ps2_kbd_push_scancode(0x23, kbd_state, kbd_ring, cpu); // h
+    ps2_kbd_push_scancode(0x12, kbd_state, kbd_ring, cpu); // e
+    ps2_kbd_push_scancode(0x26, kbd_state, kbd_ring, cpu); // l
+    ps2_kbd_push_scancode(0x19, kbd_state, kbd_ring, cpu); // p
+    ps2_kbd_push_scancode(0x1C, kbd_state, kbd_ring, cpu); // \n
+    ps2_kbd_push_scancode(0x32, kbd_state, kbd_ring, cpu); // m
+    ps2_kbd_push_scancode(0x12, kbd_state, kbd_ring, cpu); // e
+    ps2_kbd_push_scancode(0x32, kbd_state, kbd_ring, cpu); // m
+    ps2_kbd_push_scancode(0x1C, kbd_state, kbd_ring, cpu); // \n
+
+    let mut ch: u8 = ps2_kbd_pop(kbd_state, kbd_ring, cpu);
+    while (ch as u32) != 0 {
+        shell_handle_char(
+            ch,
+            shell_state,
+            shell_buf,
+            com1,
+            fb,
+            con,
+            boot.fb_width,
+            boot.fb_height,
+            pml4_phys,
+            pmm_stats,
+            sched,
+            tasks,
+            r3,
+            cpu,
+            mmu,
+            boot.hhdm_offset,
+            pmm_words,
+            fs_state,
+            fs_entries,
+            elf_loader,
+            elf_pages,
+            psched,
+            procs,
+            ticks[0].tick_count,
+            ticks[0].spurious_count,
+            kbd_state[0].irq_count
+        );
+        ch = ps2_kbd_pop(kbd_state, kbd_ring, cpu);
+    }
+
+    if shell_state[0].cmd_count == 2 {
+        let mut sh_msg: str128 = str128::new();
+        sh_msg.push_str("\n[rts-core] PS/2 + Shell self-test PASS (cmds=");
+        sh_msg.push_u64(shell_state[0].cmd_count);
+        sh_msg.push_str(")\n");
+        klog(com1, fb, con, sh_msg.as_str());
+    } else {
+        klog(com1, fb, con, "\n[rts-core] PS/2 + Shell self-test FAIL\n");
+        debug_exit.out_u32(0, 0x17);
+        while true {
+            cpu.hlt();
+        }
+    }
+
+    // Habilita IOAPIC GSI 1 (teclado) e GSI 12 (mouse) + drena i8042 cedo no boot
+    // para evitar overflow (VERR_PDM_NO_QUEUE_ITEMS) caso o mouse mova durante os self-tests.
+    ioapic_route_irq(ioapic, 1, 0x21, smp[0].bsp_lapic_id, false);
+    ioapic_route_irq(ioapic, 12, 0x2C, smp[0].bsp_lapic_id, false);
+    let _dr_early: u32 = ps2_drain_i8042(kbd, kbd_state, kbd_ring, mouse, cpu, 32);
+
+    // Stage 7: VMM Guard-Paged Task Stacks + Naked Context Switch + LAPIC 100Hz Round-Robin
+    let stack_a_base: u64 = 0xFFFFFFFFA0001000;
+    let stack_a_top: u64 = 0xFFFFFFFFA0002000;
+    let stack_b_base: u64 = 0xFFFFFFFFA0003000;
+    let stack_b_top: u64 = 0xFFFFFFFFA0004000;
+
+    let stack_a_phys: u64 = sched_alloc_stack(
+        mmu,
+        pml4_phys,
+        boot.hhdm_offset,
+        stack_a_base,
+        pmm_words,
+        pmm_stats
+    );
+    let stack_b_phys: u64 = sched_alloc_stack(
+        mmu,
+        pml4_phys,
+        boot.hhdm_offset,
+        stack_b_base,
+        pmm_words,
+        pmm_stats
+    );
+
+    if stack_a_phys != 0 && stack_b_phys != 0 {
+        let rsp_a: u64 = cpu.prepare_task_stack(1, stack_a_top, task_worker_a);
+        let rsp_b: u64 = cpu.prepare_task_stack(2, stack_b_top, task_worker_b);
+        sched_register_task(1, rsp_a, stack_a_phys, sched, tasks);
+        sched_register_task(2, rsp_b, stack_b_phys, sched, tasks);
+
+        lapic_timer_start_periodic(lapic, smp[0].lapic_timer_delta);
+        cpu.sti();
+        let mut sw_guard: u64 = 0;
+        while (tasks[1].run_count < 4 || tasks[2].run_count < 4) && sw_guard < 100 {
+            sched_yield(cpu, sched, tasks);
+            sw_guard += 1;
+        }
+        cpu.cli();
+        lapic_timer_stop(lapic);
+        pic_mask_all(pic1, pic2);
+    }
+
+    if tasks[1].run_count >= 4 && tasks[2].run_count >= 4 && sched[0].total_switches >= 8 {
+        let mut sched_msg: str128 = str128::new();
+        sched_msg.push_str("[rts-core] Scheduler context-switch PASS (switches=");
+        sched_msg.push_u64(sched[0].total_switches);
+        sched_msg.push_str(", taskA=");
+        sched_msg.push_u64(tasks[1].run_count);
+        sched_msg.push_str(", taskB=");
+        sched_msg.push_u64(tasks[2].run_count);
+        sched_msg.push_str(")\n");
+        klog(com1, fb, con, sched_msg.as_str());
+    } else {
+        klog(com1, fb, con, "[rts-core] Scheduler context-switch FAIL\n");
+        debug_exit.out_u32(0, 0x18);
+        while true {
+            cpu.hlt();
+        }
+    }
+
+    // Stages 8, 9, 10 & 10b: SYSCALL Ring-3, RAMFS/ELF64, Preempção e SMP Ring-3 + IPI
+    cpu.init_syscall(syscall_dispatch);
+    // Garante STAR[63:48] = 0x0013 (RPL=3) para que SYSRETQ sempre carregue SS=0x1B (evita #GP(0x18) em AMD/WHPX)
+    cpu.write_msr(0xC0000081, 0x0013000800000000);
+    if !selftest_ring3_and_elf(
+        cpu, mmu, pml4_phys, boot.hhdm_offset, boot.initrd_addr, boot.initrd_size,
+        com1, fb, con, pmm_words, pmm_stats, r3, fs_state, fs_entries, elf_loader, elf_pages, caps, cap_stats
+    ) {
+        debug_exit.out_u32(0, 0x1B);
+        while true { cpu.hlt(); }
+    }
+    if !selftest_preempt_and_smp_ring3(
+        cpu, mmu, pml4_phys, boot.hhdm_offset, com1, pic1, pic2, lapic, ioapic, fb, con,
+        pmm_words, pmm_stats, fs_state, fs_entries, psched, procs, caps, cap_stats, smp
+    ) {
+        debug_exit.out_u32(0, 0x1D);
+        while true { cpu.hlt(); }
+    }
+
+    // Stage 11: PCI Bus Enumeration + Legacy VirtIO-Blk (with real-hardware fallback)
+    let vblk_ok: bool = virtio_blk_init(
+        pci_cfg,
+        io_bus,
+        mmu,
+        cpu,
+        boot.hhdm_offset,
+        pmm_words,
+        pmm_stats,
+        pci_dev,
+        blk_state
+    );
+    let mut blk_rw_ok: bool = false;
+    if vblk_ok {
+        virtio_blk_clear_buf(mmu, boot.hhdm_offset, blk_state);
+        let rd0: bool = virtio_blk_rw(io_bus, mmu, cpu, boot.hhdm_offset, blk_state, 0, false);
+        let hdr_ok: bool = virtio_blk_buf_matches_str(mmu, boot.hhdm_offset, blk_state, "RTS-DISK-V1");
+
+        virtio_blk_buf_write_str(mmu, boot.hhdm_offset, blk_state, "RTS-CORE v1.0.0 VIRTIO-BLK PERSIST OK!");
+        let wr1: bool = virtio_blk_rw(io_bus, mmu, cpu, boot.hhdm_offset, blk_state, 1, true);
+        virtio_blk_clear_buf(mmu, boot.hhdm_offset, blk_state);
+        let rd1: bool = virtio_blk_rw(io_bus, mmu, cpu, boot.hhdm_offset, blk_state, 1, false);
+        let sec1_ok: bool = virtio_blk_buf_matches_str(mmu, boot.hhdm_offset, blk_state, "RTS-CORE v1.0.0 VIRTIO-BLK PERSIST OK!");
+        blk_rw_ok = rd0 && hdr_ok && wr1 && rd1 && sec1_ok;
+    }
+
+    if vblk_ok && blk_rw_ok {
+        let mut bmsg: str128 = str128::new();
+        bmsg.push_str("[rts-core] PCI + VirtIO-Blk PASS (bus=");
+        bmsg.push_u32(pci_dev[0].bus);
+        bmsg.push_str(", dev=");
+        bmsg.push_u32(pci_dev[0].dev);
+        bmsg.push_str(", bar0=");
+        bmsg.push_hex(pci_dev[0].bar0);
+        bmsg.push_str(", sectors=");
+        bmsg.push_u64(blk_state[0].capacity_sectors);
+        bmsg.push_str(", rw_ok=1)\n");
+        klog(com1, fb, con, bmsg.as_str());
+    } else {
+        klog(com1, fb, con, "[rts-core] VirtIO-Blk not present (real hardware / RAMFS-only mode)\n");
+        let ahci_ok: bool = ahci_init(
+            pci_cfg,
+            com1,
+            ahci_mmio,
+            mmu,
+            pml4_phys,
+            cpu,
+            boot.hhdm_offset,
+            pmm_words,
+            pmm_stats,
+            pci_dev,
+            ahci_state
+        );
+        if ahci_ok {
+            // Auto-mount RTSFS v3, migração segura v2 -> v3, ou auto-format v3 no disco dedicado AHCI (Porta >= 1)
+            let mut sb_magic: u64 = 0;
+            let mut sb_next_sec: u64 = 18;
+            if ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 16, false) {
+                sb_magic = mmu.read_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 0);
+                sb_next_sec = mmu.read_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 8);
+            }
+            if sb_magic == 0x3330305346535452 {
+                let mut mm: str128 = str128::new();
+                mm.push_str("[rts-core] Mounted persisted RTSFS v3 on AHCI port ");
+                mm.push_u32(ahci_state[0].port);
+                mm.push_str("\n");
+                klog(com1, fb, con, mm.as_str());
+            } else if sb_magic == 0x3230305346535452 {
+                // Migração segura RTSFS v2 -> v3: copia entradas do setor 17 para setor 12 (setores 12..15 = 64 entradas)
+                // preservando 100% os dados de arquivo existentes a partir do setor 18!
+                if sb_next_sec < 18 {
+                    sb_next_sec = 18;
+                }
+                let mut next_id: u64 = 1;
+                let mut preserved: u64 = 0;
+                if ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 17, false) {
+                    let mut e: u64 = 0;
+                    while e < 16 {
+                        let eoff: u64 = ahci_state[0].dma_phys + e * 32;
+                        let meta: u64 = mmu.read_phys_u64(boot.hhdm_offset, eoff);
+                        if (meta & 0xFF) == 1 {
+                            let new_meta: u64 = (meta & 0xFFFFFFFF0000FFFF) | ((next_id & 0xFF) << 16);
+                            mmu.write_phys_u64(boot.hhdm_offset, eoff, new_meta);
+                            next_id += 1;
+                            preserved += 1;
+                        }
+                        e += 1;
+                    }
+                    let _wm0: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 12, true);
+                }
+                mmu.zero_phys_page(boot.hhdm_offset, ahci_state[0].dma_phys);
+                let _wm1: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 13, true);
+                let _wm2: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 14, true);
+                let _wm3: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 15, true);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 0, 0x3330305346535452);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 8, sb_next_sec);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 16, 3);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 24, 64);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 32, next_id);
+                let _ws_m: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 16, true);
+                let _fl_m: bool = ahci_flush(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state);
+                let mut mg: str128 = str128::new();
+                mg.push_str("[rts-core] Migrated RTSFS v2 -> v3 on AHCI port ");
+                mg.push_u32(ahci_state[0].port);
+                mg.push_str(" (preserved ");
+                mg.push_u64(preserved);
+                mg.push_str(" root files)\n");
+                klog(com1, fb, con, mg.as_str());
+            } else {
+                // Disco de dados zerado no primeiro boot: formata superbloco RTSFS v3 + tabela vazia (setores 12..15)
+                mmu.zero_phys_page(boot.hhdm_offset, ahci_state[0].dma_phys);
+                let _wt0: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 12, true);
+                let _wt1: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 13, true);
+                let _wt2: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 14, true);
+                let _wt3: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 15, true);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 0, 0x3330305346535452);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 8, 18);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 16, 3);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 24, 64);
+                mmu.write_phys_u64(boot.hhdm_offset, ahci_state[0].dma_phys + 32, 1);
+                let _ws0: bool = ahci_rw_sector(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state, 16, true);
+                let _fl0: bool = ahci_flush(ahci_mmio, mmu, cpu, boot.hhdm_offset, ahci_state);
+                let mut fm: str128 = str128::new();
+                fm.push_str("[rts-core] Auto-formatted fresh RTSFS v3 on AHCI port ");
+                fm.push_u32(ahci_state[0].port);
+                fm.push_str("\n");
+                klog(com1, fb, con, fm.as_str());
+            }
+        }
+    }
+
+    // Stage 12: Initialize VirtIO-Net PCI hardware (with real-hardware offline fallback)
+    let vnet_ok: bool = virtio_net_init(
+        pci_cfg,
+        io_bus,
+        com1,
+        mmu,
+        cpu,
+        boot.hhdm_offset,
+        pmm_words,
+        pmm_stats,
+        pci_dev,
+        vnet_state
+    );
+    if vnet_ok {
+        let mut nmsg: str128 = str128::new();
+        nmsg.push_str("[rts-core] PCI + VirtIO-Net hw PASS (bar0=");
+        nmsg.push_hex(pci_dev[0].bar0);
+        nmsg.push_str(")\n");
+        klog(com1, fb, con, nmsg.as_str());
+    } else {
+        let e1k_ok: bool = e1000_init(
+            pci_cfg,
+            com1,
+            e1000_mmio,
+            mmu,
+            pml4_phys,
+            cpu,
+            boot.hhdm_offset,
+            pmm_words,
+            pmm_stats,
+            pci_dev,
+            e1000_state
+        );
+        if e1k_ok {
+            let mut emsg: str128 = str128::new();
+            emsg.push_str("[rts-core] PCI + Intel e1000 hw PASS (dev=");
+            emsg.push_hex(e1000_state[0].dev_id);
+            emsg.push_str(")\n");
+            klog(com1, fb, con, emsg.as_str());
+        } else {
+            klog(com1, fb, con, "[rts-core] VirtIO-Net not present (real hardware / offline mode)\n");
+            pci_log_bus0_summary(pci_cfg, com1);
+        }
+    }
+
+    // Inicializa pool SHM (mm.shm) e delegação GOP (user.fb_delegate)
+    shm_init_pool(mmu, boot.hhdm_offset, pmm_words, pmm_stats, shms);
+    let fb_phys: u64 = vmm_translate(mmu, pml4_phys, boot.hhdm_offset, boot.fb_addr);
+    fb_del_init(fb_del, fb_phys, boot.fb_width, boot.fb_height, boot.fb_pitch);
+    // Position mouse cursor in LOWER HALF of 1280x800 screen (640+40=680, 400+220=620) to verify full 4MiB GOP mapping!
+    ps2_mouse_apply_delta(mouse, 40, 220, 1);
+
+    // Detect Boot #1 (fresh disk) vs Boot #2 (persisted RTSFS v3/v2 already on Sector 16!)
+    let mut is_persisted_boot: bool = false;
+    if blk_state[0].ready {
+        virtio_blk_clear_buf(mmu, boot.hhdm_offset, blk_state);
+        let _chk_s16: bool = virtio_blk_rw(io_bus, mmu, cpu, boot.hhdm_offset, blk_state, 16, false);
+        is_persisted_boot = virtio_blk_buf_matches_str(mmu, boot.hhdm_offset, blk_state, "RTSFS003")
+            || virtio_blk_buf_matches_str(mmu, boot.hhdm_offset, blk_state, "RTSFS002");
+    }
+
+    // Stage 13: rts-os v1.5.0 Ring-3 Shell + Multi-Window WM + TCP/HTTP + Reliable UDP + SMP
+    proc_sched_init(psched, procs, pml4_phys);
+    ipc_init(ipc_chans, ipc_msgs, ipc_stats);
+    cspace_init_all(caps, cap_stats);
+    r3[0].spawn_calls = 0;
+    r3[0].blocked_waits = 0;
+    r3[0].mmap_pages = 0;
+    r3[0].mmap_rejected = 0;
+
+    let mut drain: u8 = ps2_kbd_pop(kbd_state, kbd_ring, cpu);
+    while (drain as u32) != 0 {
+        drain = ps2_kbd_pop(kbd_state, kbd_ring, cpu);
+    }
+
+    // Ativa layout PT-PT ISO 105 como padrão no ambiente interativo Ring-3
+    // (após o self-test PS/2 de boot em US já ter passado).
+    kbd_state[0].layout = 1;
+
+    if !blk_state[0].ready {
+        // Real hardware (USB UEFI boot without VirtIO): boot straight into interactive Ring-3 Desktop!
+        ps2_kbd_push_ascii_str("wmstart\n", kbd_state, kbd_ring, cpu);
+    } else if !is_persisted_boot {
+        ps2_kbd_push_ascii_str("caps\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("mmaptest\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("capxfer\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fsformat\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fswrite note.txt\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("mkdir\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("edit\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("exec\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("exe /bin/hello.elf\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("cd /inexistente\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("mkdir /bin\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("mkdir /docs\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("mkdir /tmp\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("write /tmp/a.txt ok_tmp\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("rm /tmp/a.txt\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("rmdir /tmp\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("cd /docs\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("pwd\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("write nota.txt linha1\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("cd /docs/nota.txt\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("cd /\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("cp /initrd/hello.elf /bin/hello.elf\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("write persist.txt hello_fase2_disk\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("sync\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fsinstall hello.elf\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("diskinfo\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fsls\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("cat persist.txt\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fscat note.txt\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fsexec hello.elf\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("dhcp\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("netping\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("dns nonexistent.invalid\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("dns example.com\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("httpget example.com /\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("wget example.com / /docs/index.html\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("netudp\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("nethttp\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("netget netapp.elf\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fsexec netapp.elf\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("wmstart\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("clear\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("keymap\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("netinfo\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("wmprint rts-os_v1.5.0_MultiWindow_SMP\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("wmmouse\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("faulttest\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("ipc\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("exit\n", kbd_state, kbd_ring, cpu);
+    } else {
+        klog(com1, fb, con, "[rts-core] Detected persisted RTSFS003 on disk.img -> Boot #2 persistence check\n");
+        ps2_kbd_push_ascii_str("diskinfo\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("ls /docs\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("cat /docs/nota.txt\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("cat /docs/index.html\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("exec /bin/hello.elf\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fsls\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("cat persist.txt\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fscat note.txt\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fsexec hello.elf\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("fsexec netapp.elf\n", kbd_state, kbd_ring, cpu);
+        ps2_kbd_push_ascii_str("exit\n", kbd_state, kbd_ring, cpu);
+    }
+
+    let sh_idx: i32 = ramfs_find_str(mmu, fs_state, fs_entries, "rts-sh.elf");
+    if sh_idx < 0 {
+        klog(com1, fb, con, "[rts-core] rts-sh.elf lookup FAIL\n");
+        debug_exit.out_u32(0, 0x1F);
+        while true {
+            cpu.hlt();
+        }
+    }
+
+    let pml4_sh: u64 = vmm_clone_kernel_pml4(mmu, pml4_phys, boot.hhdm_offset, pmm_words, pmm_stats);
+    let entry_sh: u64 = elf_load_into_pml4(
+        mmu,
+        pml4_sh,
+        boot.hhdm_offset,
+        fs_entries[sh_idx as usize].data_va,
+        fs_entries[sh_idx as usize].size,
+        pmm_words,
+        pmm_stats
+    );
+    if pml4_sh == 0 || entry_sh == 0 {
+        if pml4_sh != 0 {
+            vmm_free_user_pml4(mmu, pml4_sh, boot.hhdm_offset, pmm_words, pmm_stats);
+        }
+        klog(com1, fb, con, "[rts-core] rts-sh.elf load FAIL\n");
+        debug_exit.out_u32(0, 0x1F);
+        while true {
+            cpu.hlt();
+        }
+    }
+
+    let kstack_sh: u64 = cpu.proc_kstack_top(0);
+    let frame_sh: u64 = cpu.prepare_user_frame(0, entry_sh, ELF_STACK_TOP);
+    procs[0] = ProcSlot {
+        state: PROC_RUNNABLE,
+        pid: 0,
+        parent_pid: 0,
+        wait_target: 0xFFFFFFFF,
+        ipc_wait_ch: 0xFFFFFFFF,
+        pml4_phys: pml4_sh,
+        kstack_top: kstack_sh,
+        saved_rsp: frame_sh,
+        exit_code: 0,
+        ticks_ran: 0,
+    };
+    cspace_grant(caps, cap_stats, 0, 0, CAP_CONSOLE, RIGHT_WRITE | RIGHT_READ, 0);
+    cspace_grant(caps, cap_stats, 0, 1, CAP_RAMFS, RIGHT_READ, 0);
+    cspace_grant(caps, cap_stats, 0, 2, CAP_PROC_SPAWN, RIGHT_SPAWN, 0);
+    cspace_grant(caps, cap_stats, 0, 3, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 0);
+    cspace_grant(caps, cap_stats, 0, 4, CAP_BLK_DEVICE, RIGHT_READ | RIGHT_WRITE, 0);
+    cspace_grant(caps, cap_stats, 0, 5, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 1);
+    cspace_grant(caps, cap_stats, 0, 6, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 2);
+    cspace_grant(caps, cap_stats, 0, 7, CAP_NET_DEVICE, RIGHT_READ | RIGHT_WRITE, 0);
+    cspace_grant(caps, cap_stats, 0, 8, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 0);
+    cspace_grant(caps, cap_stats, 0, 9, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 1);
+    cspace_grant(caps, cap_stats, 0, 10, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 3);
+    cspace_grant(caps, cap_stats, 0, 11, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 4);
+    cspace_grant(caps, cap_stats, 0, 12, CAP_FRAMEBUFFER, RIGHT_WRITE, 0);
+    cspace_grant(caps, cap_stats, 0, 13, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 5);
+    cspace_grant(caps, cap_stats, 0, 14, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 6);
+    cspace_grant(caps, cap_stats, 0, 15, CAP_FACTORY, RIGHT_WRITE, 0);
+
+    psched[0].active = true;
+    psched[0].current_slot = 0;
+    psched[0].proc_count = 1;
+    psched[0].preempt_switches = 0;
+
+    cpu.set_kernel_stack(kstack_sh);
+    mmu.switch_root_phys(pml4_sh);
+    ioapic_route_irq(ioapic, 1, 0x21, smp[0].bsp_lapic_id, false);
+    ioapic_route_irq(ioapic, 12, 0x2C, smp[0].bsp_lapic_id, false);
+    let _dr_s13: u32 = ps2_drain_i8042(kbd, kbd_state, kbd_ring, mouse, cpu, 32);
+    lapic_timer_start_periodic(lapic, smp[0].lapic_timer_delta);
+    let _sh_last: u64 = cpu.run_user_frame(frame_sh);
+
+    cpu.cli();
+    lapic_timer_stop(lapic);
+    ioapic_route_irq(ioapic, 1, 0x21, smp[0].bsp_lapic_id, true);
+    ioapic_route_irq(ioapic, 12, 0x2C, smp[0].bsp_lapic_id, true);
+    pic_mask_all(pic1, pic2);
+    mmu.switch_root_phys(pml4_phys);
+    cpu.set_kernel_stack(cpu.proc_kstack_top(255));
+    vmm_free_user_pml4(mmu, pml4_sh, boot.hhdm_offset, pmm_words, pmm_stats);
+
+    if is_persisted_boot {
+        if procs[0].exit_code == 0 && r3[0].spawn_calls >= 3 && smp[0].core0_exit == 11 && smp[0].core1_exit == 22 {
+            klog(com1, fb, con, "[rts-core] rts-os v1.5.0 REBOOT-PERSIST PASS\n");
+        } else {
+            klog(com1, fb, con, "[rts-core] rts-os v1.5.0 REBOOT-PERSIST FAIL\n");
+            debug_exit.out_u32(0, 0x1F);
+            while true { cpu.hlt(); }
+        }
+    } else if blk_state[0].ready {
+        if procs[0].exit_code == 0
+            && cap_stats[0].denials >= 6
+            && r3[0].spawn_calls >= 6
+            && r3[0].mmap_pages >= 2
+            && r3[0].mmap_rejected >= 3
+            && exc[0].user_pf_kills >= 1
+            && ipc_stats[0].cap_transfers >= 2
+            && fb_del[0].map_calls >= 1
+            && (vnet_state[0].rx_packets + e1000_state[0].rx_packets) >= 12
+            && smp[0].spinlock_total == 2000
+            && smp[0].core0_exit == 11
+            && smp[0].core1_exit == 22
+            && smp[0].ipi_shootdowns >= 1
+        {
+            let mut s13_msg: str128 = str128::new();
+            s13_msg.push_str("[rts-core] rts-os v1.5.0 PASS (smp_r3=11/22, ipi=");
+            s13_msg.push_u64(smp[0].ipi_shootdowns);
+            s13_msg.push_str(", denials=");
+            s13_msg.push_u64(cap_stats[0].denials);
+            s13_msg.push_str(", mmap_rej=");
+            s13_msg.push_u64(r3[0].mmap_rejected);
+            s13_msg.push_str(", rx=");
+            s13_msg.push_u64(vnet_state[0].rx_packets + e1000_state[0].rx_packets);
+            s13_msg.push_str(")\n");
+            klog(com1, fb, con, s13_msg.as_str());
+        } else {
+            let mut s13_fail: str128 = str128::new();
+            s13_fail.push_str("[rts-core] rts-os v1.5.0 FAIL (exit=");
+            s13_fail.push_u64(procs[0].exit_code);
+            s13_fail.push_str(", c0=");
+            s13_fail.push_u64(smp[0].core0_exit);
+            s13_fail.push_str(", c1=");
+            s13_fail.push_u64(smp[0].core1_exit);
+            s13_fail.push_str(", ipi=");
+            s13_fail.push_u64(smp[0].ipi_shootdowns);
+            s13_fail.push_str(", rx=");
+            s13_fail.push_u64(vnet_state[0].rx_packets + e1000_state[0].rx_packets);
+            s13_fail.push_str(")\n");
+            klog(com1, fb, con, s13_fail.as_str());
+            debug_exit.out_u32(0, 0x1F);
+            while true { cpu.hlt(); }
+        }
+    }
+
+    klog(com1, fb, con, "[rts-core] v1.5.0-rts ready. Signaling debug-exit / interactive Ring-3 desktop.\n");
+    debug_exit.out_u32(0, 0x10);
+
+    // Interactive Ring-3 Desktop Session (auto-launches persistent 1280x800 rts-wm.elf in -RunQemu)
+    ps2_kbd_push_ascii_str("wmstart\n", kbd_state, kbd_ring, cpu);
+    proc_sched_init(psched, procs, pml4_phys);
+    cspace_init_all(caps, cap_stats);
+    let pml4_live: u64 = vmm_clone_kernel_pml4(mmu, pml4_phys, boot.hhdm_offset, pmm_words, pmm_stats);
+    let entry_live: u64 = elf_load_into_pml4(
+        mmu,
+        pml4_live,
+        boot.hhdm_offset,
+        fs_entries[sh_idx as usize].data_va,
+        fs_entries[sh_idx as usize].size,
+        pmm_words,
+        pmm_stats
+    );
+    if pml4_live != 0 && entry_live != 0 {
+        let kstack_live: u64 = cpu.proc_kstack_top(0);
+        let frame_live: u64 = cpu.prepare_user_frame(0, entry_live, ELF_STACK_TOP);
+        procs[0] = ProcSlot {
+            state: PROC_RUNNABLE,
+            pid: 0,
+            parent_pid: 0,
+            wait_target: 0xFFFFFFFF,
+            ipc_wait_ch: 0xFFFFFFFF,
+            pml4_phys: pml4_live,
+            kstack_top: kstack_live,
+            saved_rsp: frame_live,
+            exit_code: 0,
+            ticks_ran: 0,
+        };
+        cspace_grant(caps, cap_stats, 0, 0, CAP_CONSOLE, RIGHT_WRITE | RIGHT_READ, 0);
+        cspace_grant(caps, cap_stats, 0, 1, CAP_RAMFS, RIGHT_READ, 0);
+        cspace_grant(caps, cap_stats, 0, 2, CAP_PROC_SPAWN, RIGHT_SPAWN, 0);
+        cspace_grant(caps, cap_stats, 0, 3, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 0);
+        cspace_grant(caps, cap_stats, 0, 4, CAP_BLK_DEVICE, RIGHT_READ | RIGHT_WRITE, 0);
+        cspace_grant(caps, cap_stats, 0, 5, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 1);
+        cspace_grant(caps, cap_stats, 0, 6, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 2);
+        cspace_grant(caps, cap_stats, 0, 7, CAP_NET_DEVICE, RIGHT_READ | RIGHT_WRITE, 0);
+        cspace_grant(caps, cap_stats, 0, 8, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 0);
+        cspace_grant(caps, cap_stats, 0, 9, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 1);
+        cspace_grant(caps, cap_stats, 0, 10, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 3);
+        cspace_grant(caps, cap_stats, 0, 11, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 4);
+        cspace_grant(caps, cap_stats, 0, 12, CAP_FRAMEBUFFER, RIGHT_WRITE, 0);
+        cspace_grant(caps, cap_stats, 0, 13, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 5);
+        cspace_grant(caps, cap_stats, 0, 14, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, 6);
+        cspace_grant(caps, cap_stats, 0, 15, CAP_FACTORY, RIGHT_WRITE, 0);
+        psched[0].active = true;
+        psched[0].current_slot = 0;
+        psched[0].proc_count = 1;
+        cpu.set_kernel_stack(kstack_live);
+        mmu.switch_root_phys(pml4_live);
+        ioapic_route_irq(ioapic, 1, 0x21, smp[0].bsp_lapic_id, false);
+        ioapic_route_irq(ioapic, 12, 0x2C, smp[0].bsp_lapic_id, false);
+        let _dr_live: u32 = ps2_drain_i8042(kbd, kbd_state, kbd_ring, mouse, cpu, 32);
+        lapic_timer_start_periodic(lapic, smp[0].lapic_timer_delta);
+        let _live_exit: u64 = cpu.run_user_frame(frame_live);
+        cpu.cli();
+        lapic_timer_stop(lapic);
+        ioapic_route_irq(ioapic, 1, 0x21, smp[0].bsp_lapic_id, true);
+        ioapic_route_irq(ioapic, 12, 0x2C, smp[0].bsp_lapic_id, true);
+        pic_mask_all(pic1, pic2);
+        mmu.switch_root_phys(pml4_phys);
+        cpu.set_kernel_stack(cpu.proc_kstack_top(255));
+        vmm_free_user_pml4(mmu, pml4_live, boot.hhdm_offset, pmm_words, pmm_stats);
+    }
+
+    cpu.cli();
+    pic_mask_all(pic1, pic2);
+    while true {
+        cpu.hlt();
+    }
+}

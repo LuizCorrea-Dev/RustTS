@@ -2,9 +2,9 @@
   <img src="./rustts_language_logo.png" alt="RustTS Logo" width="220">
 </p>
 
-# Manual Oficial de Tipos e Referência da Linguagem — RustTS (`rtsc v2.3.1-rts`)
+# Manual Oficial de Tipos e Referência da Linguagem — RustTS (`rtsc v2.4.0-rts`)
 
-Este manual documenta todas as categorias de tipos, aliases ergonômicos (TypeScript / C / C# / Unreal Engine 5), estruturas de memória, tokens de capacidade (`cap`), atributos declarativos e intrínsecos da linguagem **RustTS (`.rts`)** na versão **`v2.3.1-rts`**.
+Este manual documenta todas as categorias de tipos, aliases ergonômicos (TypeScript / C / C# / Unreal Engine 5), estruturas de memória, tokens de capacidade (`cap` — incluindo capacidades bare-metal/OS-dev), atributos declarativos, monomorfização de genéricos e intrínsecos da linguagem **RustTS (`.rts`)** na versão **`v2.4.0-rts`**.
 
 ---
 
@@ -261,11 +261,21 @@ Nenhuma função pode acessar hardware, rede, banco de dados, relógio ou arenas
 * `cap SqlRead<Tabela>`, `cap SqlWrite<Tabela>`
 * `cap GpuQueue`, `cap WebGpuDevice`, `cap CanvasContext`, `cap AudioBuffer`, `cap StdIO`
 
+### 6.4. Capacidades Bare-Metal & OS-Dev (`--target=baremetal-x86_64` / `userspace-x86_64` — `v2.4.0-rts`)
+
+* `cap CpuControl`: controle de CPU (`cli`, `sti`, `hlt`, `barrier`, MSRs, `SYSCALL`, troca de pilhas/frames Ring 0 ↔ Ring 3).
+* `cap InterruptTable`: registro de vetores na IDT64 (`#DE`, `#BP`, `#DF`, `#GP`, `#PF`, IRQs).
+* `cap PageTableRoot`: controle da MMU/PML4 (`switch_root_phys`, `invlpg`, leitura/escrita física HHDM).
+* `cap PortIO<BASE>`: acesso isolado por porta base x86 (`in_u8/16/32`, `out_u8/16/32`).
+* `cap MmioRegion<VA>`: acesso volátil tipado a regiões MMIO mapeadas (`read_u8/16/32/64_volatile`, `write_u8/16/32/64_volatile`).
+* `cap Framebuffer`: acesso seguro ao framebuffer gráfico UEFI GOP.
+* `cap UserSyscall`: interface Ring 3 (`sys.call`, `sys.call_str`, `sys.write`, `sys.get_ticks`, `sys.get_pid`, `sys.exit`).
+
 ---
 
 ## 7. Atributos Declarativos e Intrínsecos (`core.math` / `core.io`)
 
-* **Atributos Fixos:** `@component`, `@system(stage = "...")`, `@parallel_system(stage = "...")`, `@sealed_sig`, `@open_sig`, `@repr_c`, `@unreal_actor(replicate = bool, category = "...")`, `@unreal_impl(Struct)`, `@uproperty(...)`, `@route("METHOD", "/path")`, `@gpu_kernel`, `@vertex_shader`, `@fragment_shader`, `@shader_shared`.
+* **Atributos Fixos:** `@component`, `@system(stage = "...")`, `@parallel_system(stage = "...")`, `@sealed_sig`, `@open_sig`, `@repr_c`, `@align(N)`, `@kernel_entry`, `@link_section("...")`, `@interrupt_handler`, `@panic_handler`, `@unreal_actor(replicate = bool, category = "...")`, `@unreal_impl(Struct)`, `@uproperty(...)`, `@route("METHOD", "/path")`, `@gpu_kernel`, `@vertex_shader`, `@fragment_shader`, `@shader_shared`.
 * **Matemática (`core.math`):** `math::clamp`, `math::lerp`, `math::min`, `math::max`, `math::abs`, `math::sqrt`, `math::sin`, `math::cos`, `math::atan2`, `math::floor`, `math::ceil`.
 * **Saída Determinística (`core.io`):** `io::println(str)`, `io::print_f32(str, f32)`, `io::print_i32(str, i32)`, `io::print_u32(str, u32)`.
 * **Domínios Web Tradicionais Banidos (`RTS-E0900`):** `DOM`, `DOMNode`, `Document`, `HtmlElement`, `CssStyle`, `VirtualDom`, `ReactComponent`, `WindowDom`.

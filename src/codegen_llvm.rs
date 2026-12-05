@@ -1,13 +1,20 @@
 use crate::ast::*;
 use std::collections::{HashMap, HashSet};
 
-/// Gerador Direto de LLVM IR SSA (`rtsc --target=llvm-ir` — v2.3.1-rts Cycle 2 Phase 7).
+/// Gerador Direto de LLVM IR SSA (`rtsc --target=llvm-ir` Ã¢â‚¬â€ v2.4.0-rts Cycle 2 Phase 7).
 /// Compila a AST tipada da RustTS diretamente para LLVM IR moderno (opaque pointers `ptr`,
-/// LLVM 15–22+), emitindo:
+/// LLVM 15Ã¢â‚¬â€œ22+), emitindo:
 /// 1. Ponteiros `ptr noalias nocapture noundef align 64` para colunas SoA de 64 bytes.
-/// 2. Instruções `fadd fast`, `fmul fast`, intrínsecos `@llvm.sqrt.f32`, `@llvm.sin.f32`,
-///    `@llvm.cos.f32`, `@llvm.fabs.f32` e metadados de vetorização `!llvm.loop.vectorize.width = 8`.
-/// 3. Código `.ll` 100% compatível com compilação direta via `clang -x ir -O3 -mavx2 -mfma` sem C99.
+/// 2. InstruÃƒÂ§ÃƒÂµes `fadd fast`, `fmul fast`, intrÃƒÂ­nsecos `@llvm.sqrt.f32`, `@llvm.sin.f32`,
+///    `@llvm.cos.f32`, `@llvm.fabs.f32` e metadados de vetorizaÃƒÂ§ÃƒÂ£o `!llvm.loop.vectorize.width = 8`.
+/// 3. CÃƒÂ³digo `.ll` 100% compatÃƒÂ­vel com compilaÃƒÂ§ÃƒÂ£o direta via `clang -x ir -O3 -mavx2 -mfma` sem C99.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaremetalArch {
+    X86_64,
+    Aarch64,
+    UserspaceX86_64,
+}
+
 pub struct LlvmIrCodegen;
 
 #[derive(Clone, Default)]
@@ -23,6 +30,8 @@ struct LlvmLoweringCtx {
     struct_field_indices: HashMap<(String, String), (usize, String)>,
     struct_field_slice_elems: HashMap<(String, String), String>,
     component_soa_fields: HashMap<(String, String), usize>,
+    component_soa_field_types: HashMap<(String, String), String>,
+    component_soa_lanes: HashMap<String, Vec<(usize, String)>>,
     var_ptrs: HashMap<String, (String, String)>,
     param_vals: HashMap<String, (String, String)>,
     local_struct_names: HashMap<String, String>,
@@ -30,6 +39,12 @@ struct LlvmLoweringCtx {
     inout_params: HashSet<String>,
     slice_elems: HashMap<String, String>,
     hw_caps: HashMap<String, CapabilityKind>,
+    hw_cap_addrs: HashMap<String, u64>,
+    interrupt_handler_syms: HashMap<String, String>,
+    task_entry_syms: HashMap<String, String>,
+    syscall_entry_syms: HashMap<String, String>,
+    preempt_handler_syms: HashMap<String, String>,
+    baremetal_arch: Option<BaremetalArch>,
     const_scalars: HashMap<String, (String, String)>,
     const_arrays: HashMap<String, (String, String)>,
     unsigned_vars: HashSet<String>,
@@ -74,6 +89,22 @@ impl LlvmIrCodegen {
     }
 
     pub fn emit_llvm_ir_with_arena_mb(module: &Module, static_arena_mb: usize) -> String {
+        Self::emit_llvm_ir_internal(module, static_arena_mb, None)
+    }
+
+    pub fn emit_baremetal_llvm_ir(
+        module: &Module,
+        arch: BaremetalArch,
+        static_arena_mb: usize,
+    ) -> String {
+        Self::emit_llvm_ir_internal(module, static_arena_mb, Some(arch))
+    }
+
+    fn emit_llvm_ir_internal(
+        module: &Module,
+        static_arena_mb: usize,
+        baremetal: Option<BaremetalArch>,
+    ) -> String {
         let mut out = String::new();
         let clamped_mb = static_arena_mb.clamp(1, 1024);
         let static_arena_bytes = clamped_mb * 1024 * 1024;
@@ -83,26 +114,47 @@ impl LlvmIrCodegen {
             module.path.join("_")
         };
 
-        let (datalayout, triple) = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-            (
-                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
-                "x86_64-pc-windows-msvc",
-            )
-        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            (
-                "e-m:o-i64:64-i128:128-n32:64-S128",
-                "aarch64-apple-darwin",
-            )
-        } else {
-            (
+        let (datalayout, triple) = match baremetal {
+            Some(BaremetalArch::X86_64) | Some(BaremetalArch::UserspaceX86_64) => (
                 "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
-                "x86_64-unknown-linux-gnu",
-            )
+                "x86_64-unknown-none-elf",
+            ),
+            Some(BaremetalArch::Aarch64) => (
+                "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+                "aarch64-unknown-none-elf",
+            ),
+            None => {
+                if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+                    (
+                        "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+                        "x86_64-pc-windows-msvc",
+                    )
+                } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                    (
+                        "e-m:o-i64:64-i128:128-n32:64-S128",
+                        "aarch64-apple-darwin",
+                    )
+                } else {
+                    (
+                        "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+                        "x86_64-unknown-linux-gnu",
+                    )
+                }
+            }
+        };
+
+        let target_banner = match baremetal {
+            Some(BaremetalArch::X86_64) => "--target=baremetal-x86_64 (Freestanding ELF64 Kernel)",
+            Some(BaremetalArch::Aarch64) => "--target=baremetal-aarch64 (Freestanding ELF64 Kernel)",
+            Some(BaremetalArch::UserspaceX86_64) => {
+                "--target=userspace-x86_64 (Freestanding ELF64 Ring-3 Binary)"
+            }
+            None => "--target=llvm-ir (Direct SSA & SIMD LLVM IR)",
         };
 
         out.push_str(&format!(
             "; ==========================================================================\n\
-             ; Generated by rtsc 2.3.1-rts --target=llvm-ir (Direct SSA & SIMD LLVM IR)\n\
+             ; Generated by rtsc 2.4.0-rts {}\n\
              ; Source Module: {}\n\
              ; Guarantees:\n\
              ;   1. Opaque Pointers (`ptr noalias align 64`) for 64B SoA Descriptors\n\
@@ -112,6 +164,7 @@ impl LlvmIrCodegen {
              source_filename = \"{}.rts\"\n\
              target datalayout = \"{}\"\n\
              target triple = \"{}\"\n\n",
+            target_banner,
             module.path.join("."),
             mod_name,
             datalayout,
@@ -127,28 +180,34 @@ impl LlvmIrCodegen {
         out.push_str("%rts_str64_t = type { i32, [64 x i8] }\n");
         out.push_str("%rts_str128_t = type { i32, [128 x i8] }\n");
         out.push_str("%rts_str256_t = type { i32, [256 x i8] }\n");
-        out.push_str("%rts_window_host_t = type { ptr, ptr, i32, i32, i32, i8, i8, i8, i8, i8, i8 }\n");
-        out.push_str("%rts_input_device_t = type { [256 x i8], [256 x i8], i32, i32, i8, i8, i8, float, float, float, float, i8, i8, i16, i16, ptr, ptr, i8, i32, i32, i32, i32, i32, i8, i8, i8, i32, i32, float, float }\n");
-        out.push_str("%rts_filesystem_t = type { i8 }\n");
-        out.push_str("%rts_audio_device_t = type { i32, i8 }\n");
-        out.push_str("%rts_audio_input_t = type { i32, i8, i8, ptr }\n");
-        out.push_str("%rts_network_socket_t = type { i8, ptr }\n");
         out.push_str("%rts_arena_t = type { ptr, i64, i64, i64 }\n");
-        out.push_str("%rts_monotonic_clock_t = type { i64, i64, i64, float, i8 }\n");
-        out.push_str("%rts_wndclassexa_t = type { i32, i32, ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n");
-        out.push_str("%rts_msg_t = type { ptr, i32, i64, i64, i32, { i32, i32 } }\n");
-        out.push_str("%rts_bmiheader_t = type { i32, i32, i32, i16, i16, i32, i32, i32, i32, i32, i32 }\n");
-        out.push_str("%rts_point_t = type { i32, i32 }\n");
-        out.push_str("%rts_rect_t = type { i32, i32, i32, i32 }\n");
-        out.push_str("%rts_xinput_state_t = type { i32, i16, i8, i8, i16, i16, i16, i16 }\n");
-        out.push_str("%rts_xinput_vib_t = type { i16, i16 }\n\n");
+        out.push_str("%rts_framebuffer_t = type { ptr, i32, i32, i32 }\n");
+        if baremetal.is_none() {
+            out.push_str("%rts_window_host_t = type { ptr, ptr, i32, i32, i32, i8, i8, i8, i8, i8, i8 }\n");
+            out.push_str("%rts_input_device_t = type { [256 x i8], [256 x i8], i32, i32, i8, i8, i8, float, float, float, float, i8, i8, i16, i16, ptr, ptr, i8, i32, i32, i32, i32, i32, i8, i8, i8, i32, i32, float, float }\n");
+            out.push_str("%rts_filesystem_t = type { i8 }\n");
+            out.push_str("%rts_audio_device_t = type { i32, i8 }\n");
+            out.push_str("%rts_audio_input_t = type { i32, i8, i8, ptr }\n");
+            out.push_str("%rts_network_socket_t = type { i8, ptr }\n");
+            out.push_str("%rts_monotonic_clock_t = type { i64, i64, i64, float, i8 }\n");
+            out.push_str("%rts_wndclassexa_t = type { i32, i32, ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n");
+            out.push_str("%rts_msg_t = type { ptr, i32, i64, i64, i32, { i32, i32 } }\n");
+            out.push_str("%rts_bmiheader_t = type { i32, i32, i32, i16, i16, i32, i32, i32, i32, i32, i32 }\n");
+            out.push_str("%rts_point_t = type { i32, i32 }\n");
+            out.push_str("%rts_rect_t = type { i32, i32, i32, i32 }\n");
+            out.push_str("%rts_xinput_state_t = type { i32, i16, i8, i8, i16, i16, i16, i16 }\n");
+            out.push_str("%rts_xinput_vib_t = type { i16, i16 }\n");
+        }
+        out.push('\n');
 
         let mut struct_field_indices: HashMap<(String, String), (usize, String)> = HashMap::new();
         let mut struct_field_slice_elems: HashMap<(String, String), String> = HashMap::new();
         let mut unsigned_struct_fields: HashSet<(String, String)> = HashSet::new();
         let mut component_soa_fields: HashMap<(String, String), usize> = HashMap::new();
+        let mut component_soa_field_types: HashMap<(String, String), String> = HashMap::new();
+        let mut component_soa_lanes: HashMap<String, Vec<(usize, String)>> = HashMap::new();
 
-        // 1. Emissão de Tipos de Structs e Descritores SoA de 64 Bytes
+        // 1. EmissÃƒÂ£o de Tipos de Structs e Descritores SoA de 64 Bytes
         for item in &module.items {
             if let Item::Struct(s) = item {
                 let mut field_tys = Vec::new();
@@ -183,6 +242,7 @@ impl LlvmIrCodegen {
                     .any(|a| matches!(a, Attribute::Component | Attribute::ShaderShared));
                 if is_comp {
                     let mut soa_ptrs = Vec::new();
+                    let mut lanes_info: Vec<(usize, String)> = Vec::new();
                     let mut ptr_idx = 0usize;
                     for f in &s.fields {
                         match &f.ty {
@@ -193,21 +253,30 @@ impl LlvmIrCodegen {
                                     _ => &["x", "y", "z", "w"][..],
                                 };
                                 for lane in lanes {
-                                    component_soa_fields.insert(
-                                        (s.name.clone(), format!("{}.{}", f.name, lane)),
-                                        ptr_idx,
-                                    );
+                                    let fq = format!("{}.{}", f.name, lane);
+                                    component_soa_fields.insert((s.name.clone(), fq.clone()), ptr_idx);
+                                    component_soa_field_types
+                                        .insert((s.name.clone(), fq), "float".to_string());
                                     if *lane == "x" {
                                         component_soa_fields
                                             .insert((s.name.clone(), f.name.clone()), ptr_idx);
+                                        component_soa_field_types.insert(
+                                            (s.name.clone(), f.name.clone()),
+                                            "float".to_string(),
+                                        );
                                     }
+                                    lanes_info.push((ptr_idx, "float".to_string()));
                                     soa_ptrs.push("ptr".to_string());
                                     ptr_idx += 1;
                                 }
                             }
                             _ => {
+                                let f_ll = Self::map_llvm_type(&f.ty);
                                 component_soa_fields
                                     .insert((s.name.clone(), f.name.clone()), ptr_idx);
+                                component_soa_field_types
+                                    .insert((s.name.clone(), f.name.clone()), f_ll.clone());
+                                lanes_info.push((ptr_idx, f_ll));
                                 soa_ptrs.push("ptr".to_string());
                                 ptr_idx += 1;
                             }
@@ -217,102 +286,115 @@ impl LlvmIrCodegen {
                     soa_ptrs.push("ptr".to_string());
                     soa_ptrs.push("i64".to_string());
                     soa_ptrs.push("i64".to_string());
+                    component_soa_lanes.insert(s.name.clone(), lanes_info);
                     out.push_str(&format!(
                         "%{}_soa_column_t = type {{ {} }}\n",
                         s.name,
                         soa_ptrs.join(", ")
                     ));
+                    if baremetal.is_some() {
+                        out.push_str(&format!(
+                            "@__rts_global_soa_col_{} = internal global ptr null, align 8\n",
+                            s.name
+                        ));
+                    }
                 }
             }
         }
         out.push('\n');
 
-        // 2. Declarações Intrínsecas LLVM e C Runtime
+        // 2. DeclaraÃƒÂ§ÃƒÂµes IntrÃƒÂ­nsecas LLVM e C Runtime (ou somente LLVM intrinsics em bare-metal)
         out.push_str("; --- LLVM Hardware & Math Intrinsics ---\n");
-        out.push_str("declare i32 @printf(ptr nocapture noundef readonly, ...)\n");
-        out.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n");
-        out.push_str("declare ptr @calloc(i64, i64)\n");
-        out.push_str("declare void @free(ptr)\n");
-        out.push_str("declare noalias ptr @_aligned_malloc(i64, i64)\n");
-        out.push_str("declare void @_aligned_free(ptr)\n");
-        out.push_str("declare ptr @fopen(ptr, ptr)\n");
-        out.push_str("declare i32 @fseek(ptr, i32, i32)\n");
-        out.push_str("declare i32 @ftell(ptr)\n");
-        out.push_str("declare i64 @fread(ptr, i64, i64, ptr)\n");
-        out.push_str("declare i64 @fwrite(ptr, i64, i64, ptr)\n");
-        out.push_str("declare i32 @fclose(ptr)\n");
-        out.push_str("declare i64 @strlen(ptr)\n");
-        out.push_str("declare i32 @strcmp(ptr, ptr)\n");
-        out.push_str("declare i32 @memcmp(ptr, ptr, i64)\n");
-        out.push_str("declare i32 @CreateDirectoryA(ptr, ptr)\n");
-        out.push_str("declare i32 @GetFileAttributesA(ptr)\n");
-        out.push_str("declare ptr @FindFirstFileA(ptr, ptr)\n");
-        out.push_str("declare i32 @FindNextFileA(ptr, ptr)\n");
-        out.push_str("declare i32 @FindClose(ptr)\n");
-        out.push_str("declare i32 @GetLastError()\n");
-        out.push_str("declare i32 @GetSystemMetrics(i32)\n");
-        out.push_str("declare ptr @GetModuleHandleA(ptr)\n");
-        out.push_str("declare i64 @DefWindowProcA(ptr, i32, i64, i64)\n");
-        out.push_str("declare void @PostQuitMessage(i32)\n");
-        out.push_str("declare i16 @RegisterClassExA(ptr)\n");
-        out.push_str("declare i32 @AdjustWindowRect(ptr, i32, i32)\n");
-        out.push_str("declare ptr @CreateWindowExA(i32, ptr, ptr, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr)\n");
-        out.push_str("declare i64 @SetWindowLongPtrA(ptr, i32, i64)\n");
-        out.push_str("declare i32 @SetWindowPos(ptr, ptr, i32, i32, i32, i32, i32)\n");
-        out.push_str("declare i32 @ClipCursor(ptr)\n");
-        out.push_str("declare i32 @ShowCursor(i32)\n");
-        out.push_str("declare i32 @SetCursorPos(i32, i32)\n");
-        out.push_str("declare i32 @GetClientRect(ptr, ptr)\n");
-        out.push_str("declare i32 @ClientToScreen(ptr, ptr)\n");
-        out.push_str("declare ptr @GetForegroundWindow()\n");
-        out.push_str("declare i32 @RegisterRawInputDevices(ptr, i32, i32)\n");
-        out.push_str("declare i32 @GetRawInputData(ptr, i32, ptr, ptr, i32)\n");
-        out.push_str("declare ptr @GetDC(ptr)\n");
-        out.push_str("declare i32 @ReleaseDC(ptr, ptr)\n");
-        out.push_str("declare i32 @DestroyWindow(ptr)\n");
-        out.push_str("declare i32 @PeekMessageA(ptr, ptr, i32, i32, i32)\n");
-        out.push_str("declare i32 @TranslateMessage(ptr)\n");
-        out.push_str("declare i64 @DispatchMessageA(ptr)\n");
-        out.push_str("declare i32 @StretchDIBits(ptr, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i32, i32)\n");
-        out.push_str("declare ptr @CreateSolidBrush(i32)\n");
-        out.push_str("declare i32 @FillRect(ptr, ptr, ptr)\n");
-        out.push_str("declare i32 @DeleteObject(ptr)\n");
-        out.push_str("declare ptr @CreateFontA(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr)\n");
-        out.push_str("declare ptr @SelectObject(ptr, ptr)\n");
-        out.push_str("declare i32 @SetBkMode(ptr, i32)\n");
-        out.push_str("declare i32 @SetTextColor(ptr, i32)\n");
-        out.push_str("declare i32 @TextOutA(ptr, i32, i32, ptr, i32)\n");
-        out.push_str("declare i16 @GetAsyncKeyState(i32)\n");
-        out.push_str("declare i32 @GetCursorPos(ptr)\n");
-        out.push_str("declare ptr @LoadLibraryA(ptr)\n");
-        out.push_str("declare ptr @GetProcAddress(ptr, ptr)\n");
-        out.push_str("declare i32 @PlaySoundA(ptr, ptr, i32)\n");
-        out.push_str("declare i32 @QueryPerformanceFrequency(ptr)\n");
-        out.push_str("declare i32 @QueryPerformanceCounter(ptr)\n");
-        out.push_str("declare void @Sleep(i32)\n");
-        out.push_str("declare ptr @GetCommandLineA()\n");
-        out.push_str("declare ptr @strstr(ptr, ptr)\n");
-        out.push_str("declare ptr @getenv(ptr)\n");
-        out.push_str("declare float @llvm.sqrt.f32(float)\n");
-        out.push_str("declare float @llvm.exp.f32(float)\n");
-        out.push_str("declare float @llvm.sin.f32(float)\n");
         out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
         out.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");
-        out.push_str("declare float @llvm.cos.f32(float)\n");
-        out.push_str("declare float @llvm.fabs.f32(float)\n");
-        out.push_str("declare float @llvm.floor.f32(float)\n");
-        out.push_str("declare float @tanf(float)\n");
-        out.push_str("declare float @tanhf(float)\n");
-        out.push_str("declare float @asinf(float)\n");
-        out.push_str("declare float @acosf(float)\n");
-        out.push_str("declare float @atanf(float)\n");
-        out.push_str("declare float @atan2f(float, float)\n");
-        out.push_str("declare float @logf(float)\n");
-        out.push_str("declare float @powf(float, float)\n");
-        out.push_str("declare float @llvm.ceil.f32(float)\n");
-        out.push_str("declare float @llvm.round.f32(float)\n");
-        out.push_str("declare float @llvm.fmuladd.f32(float, float, float)\n");
-        out.push_str("declare <8 x float> @llvm.fmuladd.v8f32(<8 x float>, <8 x float>, <8 x float>)\n");
+        if baremetal.is_none() {
+            out.push_str("declare i32 @printf(ptr nocapture noundef readonly, ...)\n");
+            out.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n");
+            out.push_str("declare ptr @calloc(i64, i64)\n");
+            out.push_str("declare void @free(ptr)\n");
+            out.push_str("declare noalias ptr @_aligned_malloc(i64, i64)\n");
+            out.push_str("declare void @_aligned_free(ptr)\n");
+            out.push_str("declare ptr @fopen(ptr, ptr)\n");
+            out.push_str("declare i32 @fseek(ptr, i32, i32)\n");
+            out.push_str("declare i32 @ftell(ptr)\n");
+            out.push_str("declare i64 @fread(ptr, i64, i64, ptr)\n");
+            out.push_str("declare i64 @fwrite(ptr, i64, i64, ptr)\n");
+            out.push_str("declare i32 @fclose(ptr)\n");
+            out.push_str("declare i64 @strlen(ptr)\n");
+            out.push_str("declare i32 @strcmp(ptr, ptr)\n");
+            out.push_str("declare i32 @memcmp(ptr, ptr, i64)\n");
+            out.push_str("declare i32 @CreateDirectoryA(ptr, ptr)\n");
+            out.push_str("declare i32 @GetFileAttributesA(ptr)\n");
+            out.push_str("declare ptr @FindFirstFileA(ptr, ptr)\n");
+            out.push_str("declare i32 @FindNextFileA(ptr, ptr)\n");
+            out.push_str("declare i32 @FindClose(ptr)\n");
+            out.push_str("declare i32 @GetLastError()\n");
+            out.push_str("declare i32 @GetSystemMetrics(i32)\n");
+            out.push_str("declare ptr @GetModuleHandleA(ptr)\n");
+            out.push_str("declare i64 @DefWindowProcA(ptr, i32, i64, i64)\n");
+            out.push_str("declare void @PostQuitMessage(i32)\n");
+            out.push_str("declare i16 @RegisterClassExA(ptr)\n");
+            out.push_str("declare i32 @AdjustWindowRect(ptr, i32, i32)\n");
+            out.push_str("declare ptr @CreateWindowExA(i32, ptr, ptr, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr)\n");
+            out.push_str("declare i64 @SetWindowLongPtrA(ptr, i32, i64)\n");
+            out.push_str("declare i32 @SetWindowPos(ptr, ptr, i32, i32, i32, i32, i32)\n");
+            out.push_str("declare i32 @ClipCursor(ptr)\n");
+            out.push_str("declare i32 @ShowCursor(i32)\n");
+            out.push_str("declare i32 @SetCursorPos(i32, i32)\n");
+            out.push_str("declare i32 @GetClientRect(ptr, ptr)\n");
+            out.push_str("declare i32 @ClientToScreen(ptr, ptr)\n");
+            out.push_str("declare ptr @GetForegroundWindow()\n");
+            out.push_str("declare i32 @RegisterRawInputDevices(ptr, i32, i32)\n");
+            out.push_str("declare i32 @GetRawInputData(ptr, i32, ptr, ptr, i32)\n");
+            out.push_str("declare ptr @GetDC(ptr)\n");
+            out.push_str("declare i32 @ReleaseDC(ptr, ptr)\n");
+            out.push_str("declare i32 @DestroyWindow(ptr)\n");
+            out.push_str("declare i32 @PeekMessageA(ptr, ptr, i32, i32, i32)\n");
+            out.push_str("declare i32 @TranslateMessage(ptr)\n");
+            out.push_str("declare i64 @DispatchMessageA(ptr)\n");
+            out.push_str("declare i32 @StretchDIBits(ptr, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i32, i32)\n");
+            out.push_str("declare ptr @CreateSolidBrush(i32)\n");
+            out.push_str("declare i32 @FillRect(ptr, ptr, ptr)\n");
+            out.push_str("declare i32 @DeleteObject(ptr)\n");
+            out.push_str("declare ptr @CreateFontA(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr)\n");
+            out.push_str("declare ptr @SelectObject(ptr, ptr)\n");
+            out.push_str("declare i32 @SetBkMode(ptr, i32)\n");
+            out.push_str("declare i32 @SetTextColor(ptr, i32)\n");
+            out.push_str("declare i32 @TextOutA(ptr, i32, i32, ptr, i32)\n");
+            out.push_str("declare i16 @GetAsyncKeyState(i32)\n");
+            out.push_str("declare i32 @GetCursorPos(ptr)\n");
+            out.push_str("declare ptr @LoadLibraryA(ptr)\n");
+            out.push_str("declare ptr @GetProcAddress(ptr, ptr)\n");
+            out.push_str("declare i32 @PlaySoundA(ptr, ptr, i32)\n");
+            out.push_str("declare i32 @QueryPerformanceFrequency(ptr)\n");
+            out.push_str("declare i32 @QueryPerformanceCounter(ptr)\n");
+            out.push_str("declare void @Sleep(i32)\n");
+            out.push_str("declare ptr @GetCommandLineA()\n");
+            out.push_str("declare ptr @strstr(ptr, ptr)\n");
+            out.push_str("declare ptr @getenv(ptr)\n");
+            out.push_str("declare float @llvm.sqrt.f32(float)\n");
+            out.push_str("declare float @llvm.exp.f32(float)\n");
+            out.push_str("declare float @llvm.sin.f32(float)\n");
+            out.push_str("declare float @llvm.cos.f32(float)\n");
+            out.push_str("declare float @llvm.fabs.f32(float)\n");
+            out.push_str("declare float @llvm.floor.f32(float)\n");
+            out.push_str("declare float @tanf(float)\n");
+            out.push_str("declare float @tanhf(float)\n");
+            out.push_str("declare float @asinf(float)\n");
+            out.push_str("declare float @acosf(float)\n");
+            out.push_str("declare float @atanf(float)\n");
+            out.push_str("declare float @atan2f(float, float)\n");
+            out.push_str("declare float @logf(float)\n");
+            out.push_str("declare float @powf(float, float)\n");
+            out.push_str("declare float @llvm.ceil.f32(float)\n");
+            out.push_str("declare float @llvm.round.f32(float)\n");
+            out.push_str("declare float @llvm.fmuladd.f32(float, float, float)\n");
+            out.push_str("declare <8 x float> @llvm.fmuladd.v8f32(<8 x float>, <8 x float>, <8 x float>)\n");
+        } else {
+            out.push_str("declare float @llvm.sqrt.f32(float)\n");
+            out.push_str("declare float @llvm.fabs.f32(float)\n");
+            out.push_str("declare float @llvm.floor.f32(float)\n");
+        }
 
         let mut module_fn_names: HashSet<String> = HashSet::new();
         let mut unsigned_fns: HashSet<String> = HashSet::new();
@@ -1401,13 +1483,13 @@ entry:
         out.push('\n');
 
         let mut global_string_pool: Vec<(String, String, usize)> = Vec::new();
-        // Format strings padrão para `io::println`, `io::print_f32`, `io::print_i32`, `io::print_u32`
+        // Format strings padrÃƒÂ£o para `io::println`, `io::print_f32`, `io::print_i32`, `io::print_u32`
         global_string_pool.push(("@.str.fmt_ln".to_string(), "%s\n".to_string(), 4));
         global_string_pool.push(("@.str.fmt_f32".to_string(), "%s%.2f\n".to_string(), 8));
         global_string_pool.push(("@.str.fmt_i32".to_string(), "%s%d\n".to_string(), 6));
         global_string_pool.push(("@.str.fmt_u32".to_string(), "%s%u\n".to_string(), 6));
 
-        // 2.5. Emissão de Constantes de Módulo (`const NAME: Type = Expr;`)
+        // 2.5. EmissÃƒÂ£o de Constantes de MÃƒÂ³dulo (`const NAME: Type = Expr;`)
         let mut const_scalars: HashMap<String, (String, String)> = HashMap::new();
         let mut const_arrays: HashMap<String, (String, String)> = HashMap::new();
         let mut const_unsigned: HashSet<String> = HashSet::new();
@@ -1438,17 +1520,19 @@ entry:
                             out.push_str("; --- Module Immutable Constants ---\n");
                             emitted_const_header = true;
                         }
+                        let elem_align = Self::llvm_align_for_ty(&elem_ll);
                         if elem_entries.len() == *len {
                             out.push_str(&format!(
-                                "{} = internal constant {} [{}], align 4\n",
+                                "{} = internal constant {} [{}], align {}\n",
                                 glob_name,
                                 arr_ll_ty,
-                                elem_entries.join(", ")
+                                elem_entries.join(", "),
+                                elem_align
                             ));
                         } else {
                             out.push_str(&format!(
-                                "{} = internal constant {} zeroinitializer, align 4\n",
-                                glob_name, arr_ll_ty
+                                "{} = internal constant {} zeroinitializer, align {}\n",
+                                glob_name, arr_ll_ty, elem_align
                             ));
                         }
                         const_arrays.insert(c.name.clone(), (glob_name, arr_ll_ty));
@@ -1493,10 +1577,31 @@ entry:
         }
 
         let mut functions_ir = String::new();
-        Self::emit_fixed_string_helpers(&mut functions_ir);
-        Self::emit_hal_helpers(&mut functions_ir, static_arena_bytes);
+        let mut interrupt_handler_syms: HashMap<String, String> = HashMap::new();
+        let mut task_entry_syms: HashMap<String, String> = HashMap::new();
+        let mut syscall_entry_syms: HashMap<String, String> = HashMap::new();
+        let mut preempt_handler_syms: HashMap<String, String> = HashMap::new();
+        if baremetal.is_none() {
+            Self::emit_fixed_string_helpers(&mut functions_ir);
+            Self::emit_hal_helpers(&mut functions_ir, static_arena_bytes);
+        } else {
+            Self::emit_baremetal_helpers(&mut functions_ir, static_arena_bytes, baremetal.unwrap());
+            for item in &module.items {
+                if let Item::Function(f) = item {
+                    if f.is_interrupt_handler() {
+                        interrupt_handler_syms.insert(
+                            f.name.clone(),
+                            format!("@__rts_isr_{}_{}", mod_name, f.name),
+                        );
+                    }
+                    Self::collect_task_entry_syms_in_stmts(&f.body, &mod_name, &mut task_entry_syms);
+                    Self::collect_syscall_entry_syms_in_stmts(&f.body, &mod_name, &mut syscall_entry_syms);
+                    Self::collect_preempt_handler_syms_in_stmts(&f.body, &mod_name, &mut preempt_handler_syms);
+                }
+            }
+        }
 
-        // 3. Emissão de Funções (`define dso_local ...`)
+        // 3. EmissÃƒÂ£o de FunÃƒÂ§ÃƒÂµes (`define dso_local ...`)
         for item in &module.items {
             if let Item::Function(f) = item {
                 let mut ctx = LlvmLoweringCtx {
@@ -1511,6 +1616,13 @@ entry:
                     struct_field_indices: struct_field_indices.clone(),
                     struct_field_slice_elems: struct_field_slice_elems.clone(),
                     component_soa_fields: component_soa_fields.clone(),
+                    component_soa_field_types: component_soa_field_types.clone(),
+                    component_soa_lanes: component_soa_lanes.clone(),
+                    interrupt_handler_syms: interrupt_handler_syms.clone(),
+                    task_entry_syms: task_entry_syms.clone(),
+                    syscall_entry_syms: syscall_entry_syms.clone(),
+                    preempt_handler_syms: preempt_handler_syms.clone(),
+                    baremetal_arch: baremetal,
                     const_scalars: const_scalars.clone(),
                     const_arrays: const_arrays.clone(),
                     unsigned_vars: const_unsigned.clone(),
@@ -1520,14 +1632,16 @@ entry:
                     ..Default::default()
                 };
 
-                let is_main = f.name == "main";
-                let fn_sym = if is_main {
+                let is_hosted_main = baremetal.is_none() && f.name == "main";
+                let fn_sym = if f.is_kernel_entry() || f.is_panic_handler() {
+                    f.name.clone()
+                } else if is_hosted_main {
                     "main".to_string()
                 } else {
                     format!("{}_{}", mod_name, f.name)
                 };
 
-                let ret_ll = if is_main && f.return_type.is_none() {
+                let ret_ll = if is_hosted_main && f.return_type.is_none() {
                     Some("i32".to_string())
                 } else {
                     f.return_type.as_ref().map(Self::map_llvm_type)
@@ -1535,7 +1649,7 @@ entry:
                 let ret_sig = ret_ll.clone().unwrap_or_else(|| "void".to_string());
 
                 let mut param_sigs = Vec::new();
-                if !is_main {
+                if !is_hosted_main {
                     for p in &f.params {
                         if Self::is_unsigned_type_expr(&p.ty) {
                             ctx.unsigned_vars.insert(p.name.clone());
@@ -1562,6 +1676,11 @@ entry:
                                 }
                                 _ => {
                                     ctx.hw_caps.insert(p.name.clone(), cap.kind.clone());
+                                    if let Some(CapGenericArg::HardwareAddress(addr)) =
+                                        cap.generic_arg
+                                    {
+                                        ctx.hw_cap_addrs.insert(p.name.clone(), addr);
+                                    }
                                     param_sigs.push(format!("ptr noalias noundef {}", p_reg));
                                 }
                             }
@@ -1582,17 +1701,28 @@ entry:
                     }
                 }
 
+                let mut fn_attrs_suffix = String::new();
+                if let Some(sec) = f.link_section() {
+                    fn_attrs_suffix.push_str(&format!(" section \"{}\"", sec));
+                }
+                if let Some(align_b) = f.align_bytes() {
+                    if align_b > 0 {
+                        fn_attrs_suffix.push_str(&format!(" align {}", align_b));
+                    }
+                }
+
                 functions_ir.push_str(&format!(
-                    "define dso_local {} @{}({}) #0 {{\nentry:\n",
+                    "define dso_local {} @{}({}) #0{} {{\nentry:\n",
                     ret_sig,
                     fn_sym,
-                    param_sigs.join(", ")
+                    param_sigs.join(", "),
+                    fn_attrs_suffix
                 ));
 
                 let mut body_ir = String::new();
 
-                // Promove parâmetros escalares/structs para stack slots (`alloca`) no bloco entry
-                if is_main {
+                // Promove parÃƒÂ¢metros escalares/structs para stack slots (`alloca`) no bloco entry
+                if is_hosted_main {
                     for p in &f.params {
                         if let Some(cap) = &p.capability {
                             if matches!(cap.kind, CapabilityKind::ScopedArena(ArenaScope::Static)) {
@@ -1624,6 +1754,15 @@ entry:
                     }
                 } else {
                     for p in &f.params {
+                        if matches!(
+                            p.capability.as_ref().map(|c| &c.kind),
+                            Some(CapabilityKind::ScopedArena(ArenaScope::Static))
+                        ) {
+                            ctx.param_vals.insert(
+                                p.name.clone(),
+                                ("@__rts_static_arena_hdr".to_string(), "ptr".to_string()),
+                            );
+                        }
                         if !p.is_cap && !p.is_inout {
                             let p_ty = Self::map_param_llvm_type(p);
                             let p_align = Self::llvm_align_for_ty(&p_ty);
@@ -1665,27 +1804,115 @@ entry:
                 functions_ir.push_str(&ctx.entry_allocas);
                 functions_ir.push_str(&body_ir);
                 functions_ir.push_str("}\n\n");
+
+                if baremetal.is_some() && f.is_interrupt_handler() {
+                    Self::emit_baremetal_isr_trampoline(
+                        &mut functions_ir,
+                        f,
+                        &fn_sym,
+                        &mod_name,
+                        baremetal.unwrap(),
+                    );
+                }
+
+                if baremetal.is_some() && task_entry_syms.contains_key(&f.name) {
+                    Self::emit_baremetal_task_trampoline(
+                        &mut functions_ir,
+                        f,
+                        &fn_sym,
+                        &mod_name,
+                        baremetal.unwrap(),
+                    );
+                }
+
+                if baremetal.is_some() && syscall_entry_syms.contains_key(&f.name) {
+                    Self::emit_baremetal_syscall_trampoline(
+                        &mut functions_ir,
+                        f,
+                        &fn_sym,
+                        &mod_name,
+                    );
+                }
+
+                if baremetal.is_some() && preempt_handler_syms.contains_key(&f.name) {
+                    Self::emit_baremetal_preempt_trampoline(
+                        &mut functions_ir,
+                        f,
+                        &fn_sym,
+                        &mod_name,
+                        baremetal.unwrap(),
+                    );
+                }
+
+                if let Some(arch) = baremetal {
+                    if arch == BaremetalArch::UserspaceX86_64 && f.name == "main" {
+                        Self::emit_userspace_entry(&mut functions_ir, f, &fn_sym);
+                    } else if f.is_kernel_entry() && arch != BaremetalArch::UserspaceX86_64 {
+                        Self::emit_baremetal_limine_entry(
+                            &mut functions_ir,
+                            f,
+                            &fn_sym,
+                            &struct_field_indices,
+                            arch,
+                        );
+                    }
+                }
+
                 global_string_pool = ctx.string_pool;
             }
         }
 
-        // 4. Emissão da Tabela de Strings Constantes (`@.str.*`)
-        out.push_str("; --- Constant UTF-8 String Pool ---\n");
-        for (glob, content, byte_len) in &global_string_pool {
-            let escaped = Self::escape_llvm_string(content);
-            out.push_str(&format!(
-                "{} = private unnamed_addr constant [{} x i8] c\"{}\\00\", align 1\n",
-                glob, byte_len, escaped
-            ));
+        // 4. EmissÃƒÂ£o da Tabela de Strings Constantes (`@.str.*`)
+        if baremetal.is_none() || !global_string_pool.is_empty() {
+            out.push_str("; --- Constant UTF-8 String Pool ---\n");
+            for (glob, content, byte_len) in &global_string_pool {
+                if baremetal.is_some()
+                    && matches!(
+                        glob.as_str(),
+                        "@.str.fmt_ln" | "@.str.fmt_f32" | "@.str.fmt_i32" | "@.str.fmt_u32"
+                    )
+                {
+                    continue;
+                }
+                let escaped = Self::escape_llvm_string(content);
+                out.push_str(&format!(
+                    "{} = private unnamed_addr constant [{} x i8] c\"{}\\00\", align 1\n",
+                    glob, byte_len, escaped
+                ));
+            }
+            out.push('\n');
         }
-        out.push('\n');
 
         out.push_str(&functions_ir);
 
-        out.push_str("attributes #0 = { nounwind uwtable \"frame-pointer\"=\"none\" \"target-cpu\"=\"x86-64-v3\" }\n\n");
-        out.push_str("!0 = distinct !{!0, !1, !2}\n");
-        out.push_str("!1 = !{!\"llvm.loop.vectorize.enable\", i1 true}\n");
-        out.push_str("!2 = !{!\"llvm.loop.vectorize.width\", i32 8}\n");
+        match baremetal {
+            None => {
+                out.push_str("attributes #0 = { nounwind uwtable \"frame-pointer\"=\"none\" \"target-cpu\"=\"x86-64-v3\" }\n\n");
+                out.push_str("!0 = distinct !{!0, !1, !2}\n");
+                out.push_str("!1 = !{!\"llvm.loop.vectorize.enable\", i1 true}\n");
+                out.push_str("!2 = !{!\"llvm.loop.vectorize.width\", i32 8}\n");
+            }
+            Some(BaremetalArch::X86_64) => {
+                out.push_str("attributes #0 = { nounwind nobuiltin noredzone \"frame-pointer\"=\"none\" \"no-builtins\" \"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2\" }\n");
+                out.push_str("attributes #1 = { naked noinline nounwind nobuiltin noredzone \"no-builtins\" \"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2\" }\n\n");
+                out.push_str("!0 = distinct !{!0, !1}\n");
+                out.push_str("!1 = !{!\"llvm.loop.vectorize.enable\", i1 false}\n");
+                out.push_str("!llvm.module.flags = !{!3}\n");
+                out.push_str("!3 = !{i32 1, !\"Code Model\", i32 4}\n");
+            }
+            Some(BaremetalArch::Aarch64) => {
+                out.push_str("attributes #0 = { nounwind nobuiltin \"frame-pointer\"=\"none\" \"no-builtins\" }\n");
+                out.push_str("attributes #1 = { noinline nounwind nobuiltin \"no-builtins\" }\n\n");
+                out.push_str("!0 = distinct !{!0, !1}\n");
+                out.push_str("!1 = !{!\"llvm.loop.vectorize.enable\", i1 false}\n");
+            }
+            Some(BaremetalArch::UserspaceX86_64) => {
+                out.push_str("attributes #0 = { nounwind nobuiltin noredzone \"frame-pointer\"=\"none\" \"no-builtins\" \"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2\" }\n");
+                out.push_str("attributes #1 = { naked noinline nounwind nobuiltin noredzone \"no-builtins\" \"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2\" }\n\n");
+                out.push_str("!0 = distinct !{!0, !1}\n");
+                out.push_str("!1 = !{!\"llvm.loop.vectorize.enable\", i1 false}\n");
+            }
+        }
 
         out
     }
@@ -1736,6 +1963,94 @@ entry:
                     _ => inferred_cap,
                 } {
                     let cap_spec = &cap_spec;
+                    if matches!(
+                        cap_spec.kind,
+                        CapabilityKind::MutColumn | CapabilityKind::ReadColumn
+                    ) {
+                        if let Some(CapGenericArg::TypeName(comp_name)) = &cap_spec.generic_arg {
+                            ctx.soa_columns.insert(name.clone(), comp_name.clone());
+                            if let Expr::MethodCall { method, args, .. } = value {
+                                if method == "alloc_column" && args.len() == 1 {
+                                    let (cnt_v, cnt_t) =
+                                        Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                                    let cnt_64 = Self::ensure_i64(out, ctx, &cnt_v, &cnt_t);
+                                    let hdr_sz_ptr = ctx.next_reg();
+                                    let hdr_sz = ctx.next_reg();
+                                    out.push_str(&format!(
+                                        "  {} = getelementptr %{}_soa_column_t, ptr null, i32 1\n",
+                                        hdr_sz_ptr, comp_name
+                                    ));
+                                    out.push_str(&format!(
+                                        "  {} = ptrtoint ptr {} to i64\n",
+                                        hdr_sz, hdr_sz_ptr
+                                    ));
+                                    let col_ptr = ctx.next_reg();
+                                    out.push_str(&format!(
+                                        "  {} = call ptr @__rts_static_arena_alloc(i64 1, i64 {})\n",
+                                        col_ptr, hdr_sz
+                                    ));
+                                    let lanes = ctx
+                                        .component_soa_lanes
+                                        .get(comp_name)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    for (lane_idx, lane_ll) in &lanes {
+                                        let esz_p = ctx.next_reg();
+                                        let esz = ctx.next_reg();
+                                        out.push_str(&format!(
+                                            "  {} = getelementptr {}, ptr null, i32 1\n",
+                                            esz_p, lane_ll
+                                        ));
+                                        out.push_str(&format!(
+                                            "  {} = ptrtoint ptr {} to i64\n",
+                                            esz, esz_p
+                                        ));
+                                        let lptr = ctx.next_reg();
+                                        out.push_str(&format!(
+                                            "  {} = call ptr @__rts_static_arena_alloc(i64 {}, i64 {})\n",
+                                            lptr, cnt_64, esz
+                                        ));
+                                        let lgep = ctx.next_reg();
+                                        out.push_str(&format!(
+                                            "  {} = getelementptr inbounds %{}_soa_column_t, ptr {}, i32 0, i32 {}\n",
+                                            lgep, comp_name, col_ptr, lane_idx
+                                        ));
+                                        out.push_str(&format!(
+                                            "  store ptr {}, ptr {}, align 8\n",
+                                            lptr, lgep
+                                        ));
+                                    }
+                                    let cnt_idx = lanes.len() + 1;
+                                    let cap_idx = lanes.len() + 2;
+                                    let cgep = ctx.next_reg();
+                                    out.push_str(&format!(
+                                        "  {} = getelementptr inbounds %{}_soa_column_t, ptr {}, i32 0, i32 {}\n",
+                                        cgep, comp_name, col_ptr, cnt_idx
+                                    ));
+                                    out.push_str(&format!("  store i64 {}, ptr {}, align 8\n", cnt_64, cgep));
+                                    let kgep = ctx.next_reg();
+                                    out.push_str(&format!(
+                                        "  {} = getelementptr inbounds %{}_soa_column_t, ptr {}, i32 0, i32 {}\n",
+                                        kgep, comp_name, col_ptr, cap_idx
+                                    ));
+                                    out.push_str(&format!("  store i64 {}, ptr {}, align 8\n", cnt_64, kgep));
+                                    if ctx.baremetal_arch.is_some() {
+                                        out.push_str(&format!(
+                                            "  store ptr {}, ptr @__rts_global_soa_col_{}, align 8\n",
+                                            col_ptr, comp_name
+                                        ));
+                                    }
+                                    ctx.param_vals
+                                        .insert(name.clone(), (col_ptr, "ptr".to_string()));
+                                    return;
+                                }
+                            }
+                        }
+                        let (val_v, _) = Self::lower_expr(out, value, ctx, Some("ptr"));
+                        ctx.param_vals
+                            .insert(name.clone(), (val_v, "ptr".to_string()));
+                        return;
+                    }
                     if matches!(
                         cap_spec.kind,
                         CapabilityKind::MutSlice | CapabilityKind::ReadSlice
@@ -1894,6 +2209,12 @@ entry:
                                     .get(&(comp_name.clone(), field.clone()))
                                     .copied()
                                     .unwrap_or(0);
+                                let field_ty = ctx
+                                    .component_soa_field_types
+                                    .get(&(comp_name.clone(), field.clone()))
+                                    .cloned()
+                                    .unwrap_or_else(|| "float".to_string());
+                                let field_align = Self::llvm_align_for_ty(&field_ty);
                                 let col_reg = ctx
                                     .param_vals
                                     .get(col_name)
@@ -1902,7 +2223,10 @@ entry:
                                 let (idx_v, idx_t) =
                                     Self::lower_expr(out, index, ctx, Some("i64"));
                                 let idx_64 = Self::ensure_i64(out, ctx, &idx_v, &idx_t);
-                                let (val_v, _) = Self::lower_expr(out, value, ctx, Some("float"));
+                                let (val_v, val_t) =
+                                    Self::lower_expr(out, value, ctx, Some(&field_ty));
+                                let coerced =
+                                    Self::coerce_scalar(out, ctx, &val_v, &val_t, &field_ty);
 
                                 let field_ptr_gep = ctx.next_reg();
                                 out.push_str(&format!(
@@ -1916,12 +2240,12 @@ entry:
                                 ));
                                 let elem_gep = ctx.next_reg();
                                 out.push_str(&format!(
-                                    "  {} = getelementptr inbounds float, ptr {}, i64 {}\n",
-                                    elem_gep, base_ptr, idx_64
+                                    "  {} = getelementptr inbounds {}, ptr {}, i64 {}\n",
+                                    elem_gep, field_ty, base_ptr, idx_64
                                 ));
                                 out.push_str(&format!(
-                                    "  store float {}, ptr {}, align 4\n",
-                                    val_v, elem_gep
+                                    "  store {} {}, ptr {}, align {}\n",
+                                    field_ty, coerced, elem_gep, field_align
                                 ));
                                 return;
                             }
@@ -1986,6 +2310,59 @@ entry:
                         ));
                         return;
                     }
+                    if let Expr::Ident(col_name, _) = receiver.as_ref() {
+                        if let Some(comp_name) = ctx.soa_columns.get(col_name).cloned() {
+                            if let Expr::StructInit { fields, .. } = value {
+                                let col_reg = ctx
+                                    .param_vals
+                                    .get(col_name)
+                                    .map(|(r, _)| r.clone())
+                                    .unwrap_or_else(|| format!("%arg_{}", col_name));
+                                let (idx_v, idx_t) =
+                                    Self::lower_expr(out, index, ctx, Some("i64"));
+                                let idx_64 = Self::ensure_i64(out, ctx, &idx_v, &idx_t);
+                                for (fname, fexpr) in fields {
+                                    if let Some(field_idx) = ctx
+                                        .component_soa_fields
+                                        .get(&(comp_name.clone(), fname.clone()))
+                                        .copied()
+                                    {
+                                        let field_ty = ctx
+                                            .component_soa_field_types
+                                            .get(&(comp_name.clone(), fname.clone()))
+                                            .cloned()
+                                            .unwrap_or_else(|| "float".to_string());
+                                        let field_align = Self::llvm_align_for_ty(&field_ty);
+                                        let (val_v, val_t) =
+                                            Self::lower_expr(out, fexpr, ctx, Some(&field_ty));
+                                        let coerced = Self::coerce_scalar(
+                                            out, ctx, &val_v, &val_t, &field_ty,
+                                        );
+                                        let field_ptr_gep = ctx.next_reg();
+                                        out.push_str(&format!(
+                                            "  {} = getelementptr inbounds %{}_soa_column_t, ptr {}, i32 0, i32 {}\n",
+                                            field_ptr_gep, comp_name, col_reg, field_idx
+                                        ));
+                                        let base_ptr = ctx.next_reg();
+                                        out.push_str(&format!(
+                                            "  {} = load ptr, ptr {}, align 8\n",
+                                            base_ptr, field_ptr_gep
+                                        ));
+                                        let elem_gep = ctx.next_reg();
+                                        out.push_str(&format!(
+                                            "  {} = getelementptr inbounds {}, ptr {}, i64 {}\n",
+                                            elem_gep, field_ty, base_ptr, idx_64
+                                        ));
+                                        out.push_str(&format!(
+                                            "  store {} {}, ptr {}, align {}\n",
+                                            field_ty, coerced, elem_gep, field_align
+                                        ));
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
                     if let Expr::Ident(arr_name, _) = receiver.as_ref() {
                         if let Some((slot, arr_ty)) = ctx.var_ptrs.get(arr_name).cloned() {
                             if arr_ty.starts_with('[') {
@@ -2015,7 +2392,7 @@ entry:
                     }
                 }
 
-                // Caso 2: Variável local mutável (ou parâmetro `inout` escalar)
+                // Caso 2: VariÃƒÂ¡vel local mutÃƒÂ¡vel (ou parÃƒÂ¢metro `inout` escalar)
                 if let Expr::Ident(var_name, _) = target {
                     if let Some((slot, var_ty)) = ctx.var_ptrs.get(var_name).cloned() {
                         let (val_v, val_t) = Self::lower_expr(out, value, ctx, Some(&var_ty));
@@ -2220,7 +2597,7 @@ entry:
                     let err_lbl = format!("match.err.{}", id);
                     let end_lbl = format!("match.end.{}", id);
 
-                    // Identifica qual braço é Some/Ok (tag == 1) e qual é None/Err (tag == 0)
+                    // Identifica qual braÃƒÂ§o ÃƒÂ© Some/Ok (tag == 1) e qual ÃƒÂ© None/Err (tag == 0)
                     let first_is_some_or_ok = match &arms[0].pattern {
                         MatchPattern::Variant { variant, .. } => {
                             matches!(variant.as_str(), "Some" | "Ok")
@@ -2238,7 +2615,7 @@ entry:
                         tag_reg, ok_lbl, err_lbl
                     ));
 
-                    // Braço Some / Ok
+                    // BraÃƒÂ§o Some / Ok
                     out.push_str(&format!("{}:\n", ok_lbl));
                     ctx.block_terminated = false;
                     if let MatchPattern::Variant {
@@ -2269,7 +2646,7 @@ entry:
                         out.push_str(&format!("  br label %{}\n", end_lbl));
                     }
 
-                    // Braço None / Err
+                    // BraÃƒÂ§o None / Err
                     out.push_str(&format!("{}:\n", err_lbl));
                     ctx.block_terminated = false;
                     if let MatchPattern::Variant {
@@ -2363,6 +2740,7 @@ entry:
                 (lit, ty)
             }
             Expr::BoolLit(b, _) => (if *b { "1".to_string() } else { "0".to_string() }, "i1".to_string()),
+            Expr::NullLit(_) => ("null".to_string(), "ptr".to_string()),
             Expr::StringLit(s, _) => {
                 let unescaped = Self::unescape_rts_string(s);
                 let (glob, _) = ctx.intern_string(&unescaped);
@@ -2428,6 +2806,9 @@ entry:
                     let r = ctx.next_reg();
                     out.push_str(&format!("  {} = xor {} {}, -1\n", r, int_ty, val));
                     (r, int_ty)
+                }
+                UnaryOp::Deref | UnaryOp::AddrOf | UnaryOp::AddrOfMut => {
+                    Self::lower_expr(out, inner, ctx, expected_ty)
                 }
             },
             Expr::Binary {
@@ -2718,6 +3099,12 @@ entry:
                                 .get(&(comp_name.clone(), field.clone()))
                                 .copied()
                                 .unwrap_or(0);
+                            let field_ty = ctx
+                                .component_soa_field_types
+                                .get(&(comp_name.clone(), field.clone()))
+                                .cloned()
+                                .unwrap_or_else(|| "float".to_string());
+                            let field_align = Self::llvm_align_for_ty(&field_ty);
                             let col_reg = ctx
                                 .param_vals
                                 .get(col_name)
@@ -2738,15 +3125,15 @@ entry:
                             ));
                             let elem_gep = ctx.next_reg();
                             out.push_str(&format!(
-                                "  {} = getelementptr inbounds float, ptr {}, i64 {}\n",
-                                elem_gep, base_ptr, idx_64
+                                "  {} = getelementptr inbounds {}, ptr {}, i64 {}\n",
+                                elem_gep, field_ty, base_ptr, idx_64
                             ));
                             let val_reg = ctx.next_reg();
                             out.push_str(&format!(
-                                "  {} = load float, ptr {}, align 4\n",
-                                val_reg, elem_gep
+                                "  {} = load {}, ptr {}, align {}\n",
+                                val_reg, field_ty, elem_gep, field_align
                             ));
-                            return (val_reg, "float".to_string());
+                            return (val_reg, field_ty);
                         }
                     }
                 }
@@ -2888,10 +3275,11 @@ entry:
                                 "  {} = getelementptr inbounds {}, ptr {}, i64 0, i64 {}\n",
                                 gep, arr_ty, glob_ptr, idx_64
                             ));
+                            let el_align = Self::llvm_align_for_ty(&elem_ty);
                             let val = ctx.next_reg();
                             out.push_str(&format!(
-                                "  {} = load {}, ptr {}, align 4\n",
-                                val, elem_ty, gep
+                                "  {} = load {}, ptr {}, align {}\n",
+                                val, elem_ty, gep, el_align
                             ));
                             return (val, elem_ty);
                         }
@@ -2910,10 +3298,11 @@ entry:
                                 "  {} = getelementptr inbounds {}, ptr {}, i64 0, i64 {}\n",
                                 gep, arr_ty, slot, idx_64
                             ));
+                            let el_align = Self::llvm_align_for_ty(&elem_ty);
                             let val = ctx.next_reg();
                             out.push_str(&format!(
-                                "  {} = load {}, ptr {}, align 4\n",
-                                val, elem_ty, gep
+                                "  {} = load {}, ptr {}, align {}\n",
+                                val, elem_ty, gep, el_align
                             ));
                             return (val, elem_ty);
                         }
@@ -2931,8 +3320,10 @@ entry:
                 if matches!(
                     method.as_str(),
                     "clear"
+                        | "push_byte"
                         | "push_str"
                         | "push_u32"
+                        | "push_u64"
                         | "push_i32"
                         | "push_hex"
                         | "push_f32"
@@ -2966,6 +3357,15 @@ entry:
                                     ));
                                     return ("0".to_string(), "i32".to_string());
                                 }
+                                "push_byte" if args.len() == 1 => {
+                                    let (vv, vt) = Self::lower_expr(out, &args[0], ctx, Some("i8"));
+                                    let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i8");
+                                    out.push_str(&format!(
+                                        "  call void @__rts_fixed_str_push_byte(ptr {}, i32 {}, i8 {})\n",
+                                        fs_ptr, cap, vc
+                                    ));
+                                    return ("0".to_string(), "i32".to_string());
+                                }
                                 "push_str" if args.len() == 1 => {
                                     let (sv, st) = Self::lower_expr(out, &args[0], ctx, Some("ptr"));
                                     let sc = Self::coerce_scalar(out, ctx, &sv, &st, "ptr");
@@ -2980,6 +3380,15 @@ entry:
                                     let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i32");
                                     out.push_str(&format!(
                                         "  call void @__rts_fixed_str_push_u32(ptr {}, i32 {}, i32 {})\n",
+                                        fs_ptr, cap, vc
+                                    ));
+                                    return ("0".to_string(), "i32".to_string());
+                                }
+                                "push_u64" if args.len() == 1 => {
+                                    let (vv, vt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                                    let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i64");
+                                    out.push_str(&format!(
+                                        "  call void @__rts_fixed_str_push_u64(ptr {}, i32 {}, i64 {})\n",
                                         fs_ptr, cap, vc
                                     ));
                                     return ("0".to_string(), "i32".to_string());
@@ -3047,11 +3456,13 @@ entry:
                             .get(rec_name)
                             .map(|(r, _)| r.clone())
                             .unwrap_or_else(|| format!("%arg_{}", rec_name));
+                        let base_addr = ctx.hw_cap_addrs.get(rec_name).copied().unwrap_or(0);
                         if let Some(res) = Self::lower_hal_method_call(
                             out,
                             ctx,
                             &cap_kind,
                             &cap_ptr,
+                            base_addr,
                             method,
                             args,
                         ) {
@@ -3567,7 +3978,7 @@ entry:
                     }
                 }
 
-                // 3. Construtores algébricos `Some(x)`, `Ok(x)`, `Err(e)` e vetoriais `vec2..quat`
+                // 3. Construtores algÃƒÂ©bricos `Some(x)`, `Ok(x)`, `Err(e)` e vetoriais `vec2..quat`
                 if (namespace == "self" || namespace == "Option" || namespace == "Result")
                     && matches!(func.as_str(), "Some" | "Ok" | "Err")
                     && args.len() == 1
@@ -3656,7 +4067,7 @@ entry:
                     }
                 }
 
-                // 5. Funções do módulo ou métodos estáticos `Struct::metodo`
+                // 5. FunÃƒÂ§ÃƒÂµes do mÃƒÂ³dulo ou mÃƒÂ©todos estÃƒÂ¡ticos `Struct::metodo`
                 if ctx.module_fn_names.contains(func) {
                     let param_tys = ctx.fn_param_types.get(func).cloned().unwrap_or_default();
                     let inout_mask = ctx.fn_inout_masks.get(func).cloned().unwrap_or_default();
@@ -4108,7 +4519,7 @@ entry:
         format!("0x{:016X}", bits)
     }
 
-    /// Converte sequências de escape preservadas pelo lexer `.rts` em bytes UTF-8 reais para o pool LLVM.
+    /// Converte sequÃƒÂªncias de escape preservadas pelo lexer `.rts` em bytes UTF-8 reais para o pool LLVM.
     fn unescape_rts_string(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         let mut chars = s.chars();
@@ -4173,6 +4584,8 @@ entry:
                 PrimitiveType::F64 => "double".to_string(),
                 PrimitiveType::Bool => "i1".to_string(),
                 PrimitiveType::Str => "ptr".to_string(),
+                PrimitiveType::StrView => "{ ptr, i64 }".to_string(),
+                PrimitiveType::String => "{ ptr, i64, i64 }".to_string(),
                 PrimitiveType::Str64 => "%rts_str64_t".to_string(),
                 PrimitiveType::Str128 => "%rts_str128_t".to_string(),
                 PrimitiveType::Str256 => "%rts_str256_t".to_string(),
@@ -4189,6 +4602,7 @@ entry:
                 format!("[{} x {}]", len, Self::map_llvm_type(inner))
             }
             TypeExpr::Handle(_) => "i64".to_string(),
+            TypeExpr::RawPtr { .. } | TypeExpr::FnPtr { .. } => "ptr".to_string(),
             TypeExpr::Option(inner) => {
                 format!("{{ i1, {} }}", Self::map_llvm_type(inner))
             }
@@ -4288,6 +4702,7 @@ entry:
             r#"; Zero-heap fixed string runtime helpers (`str64`, `str128`, `str256`)
 @.str.fs_str = private unnamed_addr constant [3 x i8] c"%s\00", align 1
 @.str.fs_u32 = private unnamed_addr constant [3 x i8] c"%u\00", align 1
+@.str.fs_u64 = private unnamed_addr constant [5 x i8] c"%llu\00", align 1
 @.str.fs_i32 = private unnamed_addr constant [3 x i8] c"%d\00", align 1
 @.str.fs_hex = private unnamed_addr constant [7 x i8] c"0x%08X\00", align 1
 @.str.fs_f32 = private unnamed_addr constant [5 x i8] c"%.*f\00", align 1
@@ -4386,6 +4801,25 @@ done:
   ret void
 }
 
+define internal void @__rts_fixed_str_push_u64(ptr %fs, i32 %cap, i64 %v) #0 {
+entry:
+  %cur_len = load i32, ptr %fs, align 4
+  %cap_m1 = sub i32 %cap, 1
+  %has_space = icmp ult i32 %cur_len, %cap_m1
+  br i1 %has_space, label %write, label %done
+write:
+  %rem = sub i32 %cap, %cur_len
+  %rem64 = zext i32 %rem to i64
+  %buf = getelementptr inbounds i8, ptr %fs, i64 4
+  %cur64 = zext i32 %cur_len to i64
+  %dst = getelementptr inbounds i8, ptr %buf, i64 %cur64
+  %w = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %dst, i64 %rem64, ptr @.str.fs_u64, i64 %v)
+  call void @__rts_fixed_str_commit(ptr %fs, i32 %cap, i32 %cur_len, i32 %w)
+  br label %done
+done:
+  ret void
+}
+
 define internal void @__rts_fixed_str_push_i32(ptr %fs, i32 %cap, i32 %v) #0 {
 entry:
   %cur_len = load i32, ptr %fs, align 4
@@ -4424,6 +4858,27 @@ done:
   ret void
 }
 
+define internal void @__rts_fixed_str_push_byte(ptr %fs, i32 %cap, i8 %ch) #0 {
+entry:
+  %cur_len = load i32, ptr %fs, align 4
+  %cap_m1 = sub i32 %cap, 1
+  %has_space = icmp ult i32 %cur_len, %cap_m1
+  br i1 %has_space, label %write, label %done
+write:
+  %buf = getelementptr inbounds i8, ptr %fs, i64 4
+  %cur64 = zext i32 %cur_len to i64
+  %dst = getelementptr inbounds i8, ptr %buf, i64 %cur64
+  store i8 %ch, ptr %dst, align 1
+  %next_len = add i32 %cur_len, 1
+  %next64 = zext i32 %next_len to i64
+  %nul = getelementptr inbounds i8, ptr %buf, i64 %next64
+  store i8 0, ptr %nul, align 1
+  store i32 %next_len, ptr %fs, align 4
+  br label %done
+done:
+  ret void
+}
+
 define internal void @__rts_fixed_str_push_f32(ptr %fs, i32 %cap, float %v, i32 %dec) #0 {
 entry:
   %cur_len = load i32, ptr %fs, align 4
@@ -4452,6 +4907,2242 @@ done:
         );
     }
 
+    fn emit_baremetal_isr_trampoline(
+        out: &mut String,
+        f: &FnDecl,
+        fn_sym: &str,
+        mod_name: &str,
+        arch: BaremetalArch,
+    ) {
+        let isr_sym = format!("__rts_isr_{}_{}", mod_name, f.name);
+        let frame_param = f.params.first();
+        let frame_ty = frame_param
+            .map(|p| Self::map_param_llvm_type(p))
+            .unwrap_or_else(|| "%InterruptFrame_t".to_string());
+        let has_err_code = f.params.get(1).map_or(false, |p| {
+            !p.is_cap
+                && !p.is_inout
+                && matches!(
+                    Self::map_param_llvm_type(p).as_str(),
+                    "i64" | "i32" | "i16" | "i8"
+                )
+        });
+
+        let mut call_args = Vec::new();
+        let mut body = String::new();
+        let mut r_idx = 0usize;
+
+        for (idx, p) in f.params.iter().enumerate() {
+            if idx == 0 && !p.is_cap && frame_ty.starts_with('%') {
+                if arch == BaremetalArch::X86_64 {
+                    let r = format!("%fval_{}", r_idx);
+                    r_idx += 1;
+                    body.push_str(&format!(
+                        "  {} = load {}, ptr %hw_frame, align 8\n",
+                        r, frame_ty
+                    ));
+                    call_args.push(format!("{} {}", frame_ty, r));
+                } else {
+                    call_args.push(format!("{} zeroinitializer", frame_ty));
+                }
+            } else if idx == 1 && has_err_code {
+                let p_ty = Self::map_param_llvm_type(p);
+                if arch == BaremetalArch::X86_64 {
+                    if p_ty == "i64" {
+                        call_args.push("i64 %hw_err".to_string());
+                    } else {
+                        let r = format!("%err_{}", r_idx);
+                        r_idx += 1;
+                        body.push_str(&format!("  {} = trunc i64 %hw_err to {}\n", r, p_ty));
+                        call_args.push(format!("{} {}", p_ty, r));
+                    }
+                } else {
+                    call_args.push(format!("{} 0", p_ty));
+                }
+            } else if let Some(cap) = &p.capability {
+                match (&cap.kind, &cap.generic_arg) {
+                    (CapabilityKind::MutColumn, Some(CapGenericArg::TypeName(t)))
+                    | (CapabilityKind::ReadColumn, Some(CapGenericArg::TypeName(t))) => {
+                        let r = format!("%col_{}", r_idx);
+                        r_idx += 1;
+                        body.push_str(&format!(
+                            "  {} = load ptr, ptr @__rts_global_soa_col_{}, align 8\n",
+                            r, t
+                        ));
+                        call_args.push(format!("ptr {}", r));
+                    }
+                    (CapabilityKind::Framebuffer, _) => {
+                        call_args.push("ptr @__rts_global_fb".to_string());
+                    }
+                    (CapabilityKind::MutSlice, _) | (CapabilityKind::ReadSlice, _) => {
+                        call_args.push("%rts_slice_t zeroinitializer".to_string());
+                    }
+                    _ => {
+                        call_args.push("ptr null".to_string());
+                    }
+                }
+            } else {
+                let p_ty = Self::map_param_llvm_type(p);
+                if p_ty.starts_with('%') || p_ty.starts_with('{') || p_ty.starts_with('[') {
+                    call_args.push(format!("{} zeroinitializer", p_ty));
+                } else if p_ty == "ptr" {
+                    call_args.push("ptr null".to_string());
+                } else {
+                    call_args.push(format!("{} 0", p_ty));
+                }
+            }
+        }
+
+        if arch == BaremetalArch::X86_64 {
+            let sig = if frame_ty.starts_with('%') {
+                if has_err_code {
+                    format!("ptr byval({}) %hw_frame, i64 %hw_err", frame_ty)
+                } else {
+                    format!("ptr byval({}) %hw_frame", frame_ty)
+                }
+            } else {
+                "ptr byval(i64) %hw_frame".to_string()
+            };
+            out.push_str(&format!(
+                "define x86_intrcc void @{}({}) #0 {{\nentry:\n{}  call void @{}({})\n  ret void\n}}\n\n",
+                isr_sym,
+                sig,
+                body,
+                fn_sym,
+                call_args.join(", ")
+            ));
+        } else {
+            out.push_str(&format!(
+                "define dso_local void @{}() #0 {{\nentry:\n{}  call void @{}({})\n  ret void\n}}\n\n",
+                isr_sym,
+                body,
+                fn_sym,
+                call_args.join(", ")
+            ));
+        }
+    }
+
+    fn collect_preempt_handler_syms_in_stmts(
+        stmts: &[Stmt],
+        mod_name: &str,
+        out: &mut HashMap<String, String>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                    Self::collect_preempt_handler_syms_in_expr(value, mod_name, out);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    Self::collect_preempt_handler_syms_in_expr(target, mod_name, out);
+                    Self::collect_preempt_handler_syms_in_expr(value, mod_name, out);
+                }
+                Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    Self::collect_preempt_handler_syms_in_expr(condition, mod_name, out);
+                    Self::collect_preempt_handler_syms_in_stmts(then_branch, mod_name, out);
+                    if let Some(eb) = else_branch {
+                        Self::collect_preempt_handler_syms_in_stmts(eb, mod_name, out);
+                    }
+                }
+                Stmt::Match { expr, arms, .. } => {
+                    Self::collect_preempt_handler_syms_in_expr(expr, mod_name, out);
+                    for arm in arms {
+                        Self::collect_preempt_handler_syms_in_stmts(&arm.body, mod_name, out);
+                    }
+                }
+                Stmt::ForRange {
+                    start, end, body, ..
+                } => {
+                    Self::collect_preempt_handler_syms_in_expr(start, mod_name, out);
+                    Self::collect_preempt_handler_syms_in_expr(end, mod_name, out);
+                    Self::collect_preempt_handler_syms_in_stmts(body, mod_name, out);
+                }
+                Stmt::While {
+                    condition, body, ..
+                } => {
+                    Self::collect_preempt_handler_syms_in_expr(condition, mod_name, out);
+                    Self::collect_preempt_handler_syms_in_stmts(body, mod_name, out);
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    Self::collect_preempt_handler_syms_in_expr(v, mod_name, out);
+                }
+                Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {
+                }
+            }
+        }
+    }
+
+    fn collect_preempt_handler_syms_in_expr(
+        expr: &Expr,
+        mod_name: &str,
+        out: &mut HashMap<String, String>,
+    ) {
+        match expr {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                if method == "register_preempt_handler" && args.len() == 2 {
+                    if let Expr::Ident(fname, _) = &args[1] {
+                        out.insert(
+                            fname.clone(),
+                            format!("@__rts_preempt_isr_{}_{}", mod_name, fname),
+                        );
+                    }
+                }
+                Self::collect_preempt_handler_syms_in_expr(receiver, mod_name, out);
+                for a in args {
+                    Self::collect_preempt_handler_syms_in_expr(a, mod_name, out);
+                }
+            }
+            Expr::StaticCall { args, .. } | Expr::ArrayLit { elements: args, .. } => {
+                for a in args {
+                    Self::collect_preempt_handler_syms_in_expr(a, mod_name, out);
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::collect_preempt_handler_syms_in_expr(left, mod_name, out);
+                Self::collect_preempt_handler_syms_in_expr(right, mod_name, out);
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::FieldAccess { receiver: inner, .. }
+            | Expr::TryOp { expr: inner, .. } => {
+                Self::collect_preempt_handler_syms_in_expr(inner, mod_name, out);
+            }
+            Expr::Index { receiver, index, .. } => {
+                Self::collect_preempt_handler_syms_in_expr(receiver, mod_name, out);
+                Self::collect_preempt_handler_syms_in_expr(index, mod_name, out);
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, val) in fields {
+                    Self::collect_preempt_handler_syms_in_expr(val, mod_name, out);
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::collect_preempt_handler_syms_in_expr(cond, mod_name, out);
+                Self::collect_preempt_handler_syms_in_expr(then_branch, mod_name, out);
+                Self::collect_preempt_handler_syms_in_expr(else_branch, mod_name, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_baremetal_preempt_trampoline(
+        out: &mut String,
+        f: &FnDecl,
+        fn_sym: &str,
+        mod_name: &str,
+        arch: BaremetalArch,
+    ) {
+        let isr_sym = format!("__rts_preempt_isr_{}_{}", mod_name, f.name);
+        let tramp_sym = format!("__rts_preempt_tramp_{}_{}", mod_name, f.name);
+        let mut body = String::new();
+        let mut call_args = Vec::new();
+        let mut r_idx = 0usize;
+        let mut used_rsp_arg = false;
+
+        for p in &f.params {
+            if let Some(cap) = &p.capability {
+                match (&cap.kind, &cap.generic_arg) {
+                    (CapabilityKind::ScopedArena(ArenaScope::Static), _) => {
+                        call_args.push("ptr @__rts_static_arena_hdr".to_string());
+                    }
+                    (CapabilityKind::Framebuffer, _) => {
+                        call_args.push("ptr @__rts_global_fb".to_string());
+                    }
+                    (CapabilityKind::MutColumn, Some(CapGenericArg::TypeName(t)))
+                    | (CapabilityKind::ReadColumn, Some(CapGenericArg::TypeName(t))) => {
+                        let r = format!("%pcol_{}", r_idx);
+                        r_idx += 1;
+                        body.push_str(&format!(
+                            "  {} = load ptr, ptr @__rts_global_soa_col_{}, align 8\n",
+                            r, t
+                        ));
+                        call_args.push(format!("ptr {}", r));
+                    }
+                    (CapabilityKind::MutSlice, _) | (CapabilityKind::ReadSlice, _) => {
+                        call_args.push("%rts_slice_t zeroinitializer".to_string());
+                    }
+                    _ => {
+                        call_args.push("ptr null".to_string());
+                    }
+                }
+            } else {
+                let p_ty = Self::map_param_llvm_type(p);
+                if !used_rsp_arg && p_ty == "i64" {
+                    used_rsp_arg = true;
+                    call_args.push("i64 %cur_rsp".to_string());
+                } else if p_ty.starts_with('%') || p_ty.starts_with('{') || p_ty.starts_with('[') {
+                    call_args.push(format!("{} zeroinitializer", p_ty));
+                } else if p_ty == "ptr" {
+                    call_args.push("ptr null".to_string());
+                } else {
+                    call_args.push(format!("{} 0", p_ty));
+                }
+            }
+        }
+
+        let ret_sig = f
+            .return_type
+            .as_ref()
+            .map(Self::map_llvm_type)
+            .unwrap_or_else(|| "void".to_string());
+        if ret_sig == "i64" {
+            body.push_str(&format!(
+                "  %next_rsp = call i64 @{}({})\n  ret i64 %next_rsp\n",
+                fn_sym,
+                call_args.join(", ")
+            ));
+        } else if ret_sig == "void" {
+            body.push_str(&format!(
+                "  call void @{}({})\n  ret i64 %cur_rsp\n",
+                fn_sym,
+                call_args.join(", ")
+            ));
+        } else {
+            body.push_str(&format!(
+                "  %_pres = call {} @{}({})\n  ret i64 %cur_rsp\n",
+                ret_sig,
+                fn_sym,
+                call_args.join(", ")
+            ));
+        }
+
+        out.push_str(&format!(
+            "define dso_local i64 @{}(i64 %cur_rsp) #0 {{\nentry:\n{}}}\n\n",
+            tramp_sym, body
+        ));
+
+        if arch == BaremetalArch::X86_64 {
+            out.push_str(&format!(
+                "define internal void @{}() #1 {{\nentry:\n\
+  call void asm sideeffect \"pushq %rax\\0Apushq %rbx\\0Apushq %rcx\\0Apushq %rdx\\0Apushq %rsi\\0Apushq %rdi\\0Apushq %rbp\\0Apushq %r8\\0Apushq %r9\\0Apushq %r10\\0Apushq %r11\\0Apushq %r12\\0Apushq %r13\\0Apushq %r14\\0Apushq %r15\\0Amovq %rsp, %rdi\\0Aandq $$-16, %rsp\\0Acallq {tramp}\\0Amovq %rax, %rsp\\0Apopq %r15\\0Apopq %r14\\0Apopq %r13\\0Apopq %r12\\0Apopq %r11\\0Apopq %r10\\0Apopq %r9\\0Apopq %r8\\0Apopq %rbp\\0Apopq %rdi\\0Apopq %rsi\\0Apopq %rdx\\0Apopq %rcx\\0Apopq %rbx\\0Apopq %rax\\0Airetq\", \"\"()\n\
+  unreachable\n}}\n\n",
+                isr_sym,
+                tramp = tramp_sym
+            ));
+        } else {
+            out.push_str(&format!(
+                "define internal void @{}() #0 {{\nentry:\n  %r = call i64 @{}(i64 0)\n  ret void\n}}\n\n",
+                isr_sym, tramp_sym
+            ));
+        }
+    }
+
+    fn collect_task_entry_syms_in_stmts(
+        stmts: &[Stmt],
+        mod_name: &str,
+        out: &mut HashMap<String, String>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                    Self::collect_task_entry_syms_in_expr(value, mod_name, out);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    Self::collect_task_entry_syms_in_expr(target, mod_name, out);
+                    Self::collect_task_entry_syms_in_expr(value, mod_name, out);
+                }
+                Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    Self::collect_task_entry_syms_in_expr(condition, mod_name, out);
+                    Self::collect_task_entry_syms_in_stmts(then_branch, mod_name, out);
+                    if let Some(eb) = else_branch {
+                        Self::collect_task_entry_syms_in_stmts(eb, mod_name, out);
+                    }
+                }
+                Stmt::Match { expr, arms, .. } => {
+                    Self::collect_task_entry_syms_in_expr(expr, mod_name, out);
+                    for arm in arms {
+                        Self::collect_task_entry_syms_in_stmts(&arm.body, mod_name, out);
+                    }
+                }
+                Stmt::ForRange {
+                    start, end, body, ..
+                } => {
+                    Self::collect_task_entry_syms_in_expr(start, mod_name, out);
+                    Self::collect_task_entry_syms_in_expr(end, mod_name, out);
+                    Self::collect_task_entry_syms_in_stmts(body, mod_name, out);
+                }
+                Stmt::While {
+                    condition, body, ..
+                } => {
+                    Self::collect_task_entry_syms_in_expr(condition, mod_name, out);
+                    Self::collect_task_entry_syms_in_stmts(body, mod_name, out);
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    Self::collect_task_entry_syms_in_expr(v, mod_name, out);
+                }
+                Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {
+                }
+            }
+        }
+    }
+
+    fn collect_task_entry_syms_in_expr(
+        expr: &Expr,
+        mod_name: &str,
+        out: &mut HashMap<String, String>,
+    ) {
+        match expr {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                if method == "prepare_task_stack" && args.len() == 3 {
+                    if let Expr::Ident(fname, _) = &args[2] {
+                        out.insert(
+                            fname.clone(),
+                            format!("@__rts_task_entry_{}_{}", mod_name, fname),
+                        );
+                    }
+                }
+                Self::collect_task_entry_syms_in_expr(receiver, mod_name, out);
+                for a in args {
+                    Self::collect_task_entry_syms_in_expr(a, mod_name, out);
+                }
+            }
+            Expr::StaticCall { args, .. } | Expr::ArrayLit { elements: args, .. } => {
+                for a in args {
+                    Self::collect_task_entry_syms_in_expr(a, mod_name, out);
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::collect_task_entry_syms_in_expr(left, mod_name, out);
+                Self::collect_task_entry_syms_in_expr(right, mod_name, out);
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::FieldAccess { receiver: inner, .. }
+            | Expr::TryOp { expr: inner, .. } => {
+                Self::collect_task_entry_syms_in_expr(inner, mod_name, out);
+            }
+            Expr::Index { receiver, index, .. } => {
+                Self::collect_task_entry_syms_in_expr(receiver, mod_name, out);
+                Self::collect_task_entry_syms_in_expr(index, mod_name, out);
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, val) in fields {
+                    Self::collect_task_entry_syms_in_expr(val, mod_name, out);
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::collect_task_entry_syms_in_expr(cond, mod_name, out);
+                Self::collect_task_entry_syms_in_expr(then_branch, mod_name, out);
+                Self::collect_task_entry_syms_in_expr(else_branch, mod_name, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_baremetal_task_trampoline(
+        out: &mut String,
+        f: &FnDecl,
+        fn_sym: &str,
+        mod_name: &str,
+        arch: BaremetalArch,
+    ) {
+        let tramp_sym = format!("__rts_task_entry_{}_{}", mod_name, f.name);
+        let mut body = String::new();
+        let mut call_args = Vec::new();
+        let mut r_idx = 0usize;
+
+        for p in &f.params {
+            if let Some(cap) = &p.capability {
+                match (&cap.kind, &cap.generic_arg) {
+                    (CapabilityKind::ScopedArena(ArenaScope::Static), _) => {
+                        call_args.push("ptr @__rts_static_arena_hdr".to_string());
+                    }
+                    (CapabilityKind::Framebuffer, _) => {
+                        call_args.push("ptr @__rts_global_fb".to_string());
+                    }
+                    (CapabilityKind::MutColumn, Some(CapGenericArg::TypeName(t)))
+                    | (CapabilityKind::ReadColumn, Some(CapGenericArg::TypeName(t))) => {
+                        let r = format!("%tcol_{}", r_idx);
+                        r_idx += 1;
+                        body.push_str(&format!(
+                            "  {} = load ptr, ptr @__rts_global_soa_col_{}, align 8\n",
+                            r, t
+                        ));
+                        call_args.push(format!("ptr {}", r));
+                    }
+                    (CapabilityKind::MutSlice, _) | (CapabilityKind::ReadSlice, _) => {
+                        call_args.push("%rts_slice_t zeroinitializer".to_string());
+                    }
+                    _ => {
+                        call_args.push("ptr null".to_string());
+                    }
+                }
+            } else {
+                let p_ty = Self::map_param_llvm_type(p);
+                if p_ty.starts_with('%') || p_ty.starts_with('{') || p_ty.starts_with('[') {
+                    call_args.push(format!("{} zeroinitializer", p_ty));
+                } else if p_ty == "ptr" {
+                    call_args.push("ptr null".to_string());
+                } else {
+                    call_args.push(format!("{} 0", p_ty));
+                }
+            }
+        }
+
+        let ret_sig = f
+            .return_type
+            .as_ref()
+            .map(Self::map_llvm_type)
+            .unwrap_or_else(|| "void".to_string());
+        if ret_sig == "void" {
+            body.push_str(&format!("  call void @{}({})\n", fn_sym, call_args.join(", ")));
+        } else {
+            body.push_str(&format!(
+                "  %_tres = call {} @{}({})\n",
+                ret_sig,
+                fn_sym,
+                call_args.join(", ")
+            ));
+        }
+        body.push_str("  br label %task_halt\ntask_halt:\n");
+        if arch == BaremetalArch::Aarch64 {
+            body.push_str("  call void asm sideeffect \"msr daifset, #15\\0Awfi\", \"~{memory}\"()\n");
+        } else {
+            body.push_str("  call void asm sideeffect \"cli\\0Ahlt\", \"~{dirflag},~{fpsr},~{flags}\"()\n");
+        }
+        body.push_str("  br label %task_halt\n");
+
+        out.push_str(&format!(
+            "define internal void @{}() #0 {{\nentry:\n{}}}\n\n",
+            tramp_sym, body
+        ));
+    }
+
+    fn collect_syscall_entry_syms_in_stmts(
+        stmts: &[Stmt],
+        mod_name: &str,
+        out: &mut HashMap<String, String>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                    Self::collect_syscall_entry_syms_in_expr(value, mod_name, out);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    Self::collect_syscall_entry_syms_in_expr(target, mod_name, out);
+                    Self::collect_syscall_entry_syms_in_expr(value, mod_name, out);
+                }
+                Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    Self::collect_syscall_entry_syms_in_expr(condition, mod_name, out);
+                    Self::collect_syscall_entry_syms_in_stmts(then_branch, mod_name, out);
+                    if let Some(eb) = else_branch {
+                        Self::collect_syscall_entry_syms_in_stmts(eb, mod_name, out);
+                    }
+                }
+                Stmt::Match { expr, arms, .. } => {
+                    Self::collect_syscall_entry_syms_in_expr(expr, mod_name, out);
+                    for arm in arms {
+                        Self::collect_syscall_entry_syms_in_stmts(&arm.body, mod_name, out);
+                    }
+                }
+                Stmt::ForRange {
+                    start, end, body, ..
+                } => {
+                    Self::collect_syscall_entry_syms_in_expr(start, mod_name, out);
+                    Self::collect_syscall_entry_syms_in_expr(end, mod_name, out);
+                    Self::collect_syscall_entry_syms_in_stmts(body, mod_name, out);
+                }
+                Stmt::While {
+                    condition, body, ..
+                } => {
+                    Self::collect_syscall_entry_syms_in_expr(condition, mod_name, out);
+                    Self::collect_syscall_entry_syms_in_stmts(body, mod_name, out);
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    Self::collect_syscall_entry_syms_in_expr(v, mod_name, out);
+                }
+                Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {
+                }
+            }
+        }
+    }
+
+    fn collect_syscall_entry_syms_in_expr(
+        expr: &Expr,
+        mod_name: &str,
+        out: &mut HashMap<String, String>,
+    ) {
+        match expr {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                if method == "init_syscall" && args.len() == 1 {
+                    if let Expr::Ident(fname, _) = &args[0] {
+                        out.insert(
+                            fname.clone(),
+                            format!("@__rts_syscall_tramp_{}_{}", mod_name, fname),
+                        );
+                    }
+                }
+                Self::collect_syscall_entry_syms_in_expr(receiver, mod_name, out);
+                for a in args {
+                    Self::collect_syscall_entry_syms_in_expr(a, mod_name, out);
+                }
+            }
+            Expr::StaticCall { args, .. } | Expr::ArrayLit { elements: args, .. } => {
+                for a in args {
+                    Self::collect_syscall_entry_syms_in_expr(a, mod_name, out);
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::collect_syscall_entry_syms_in_expr(left, mod_name, out);
+                Self::collect_syscall_entry_syms_in_expr(right, mod_name, out);
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::FieldAccess { receiver: inner, .. }
+            | Expr::TryOp { expr: inner, .. } => {
+                Self::collect_syscall_entry_syms_in_expr(inner, mod_name, out);
+            }
+            Expr::Index { receiver, index, .. } => {
+                Self::collect_syscall_entry_syms_in_expr(receiver, mod_name, out);
+                Self::collect_syscall_entry_syms_in_expr(index, mod_name, out);
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, val) in fields {
+                    Self::collect_syscall_entry_syms_in_expr(val, mod_name, out);
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::collect_syscall_entry_syms_in_expr(cond, mod_name, out);
+                Self::collect_syscall_entry_syms_in_expr(then_branch, mod_name, out);
+                Self::collect_syscall_entry_syms_in_expr(else_branch, mod_name, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_baremetal_syscall_trampoline(
+        out: &mut String,
+        f: &FnDecl,
+        fn_sym: &str,
+        mod_name: &str,
+    ) {
+        let tramp_sym = format!("__rts_syscall_tramp_{}_{}", mod_name, f.name);
+        let mut body = String::new();
+        let mut call_args = Vec::new();
+        let mut r_idx = 0usize;
+        let reg_params = ["%nr", "%a0", "%a1", "%a2"];
+        let mut reg_arg_idx = 0usize;
+
+        for p in &f.params {
+            if let Some(cap) = &p.capability {
+                match (&cap.kind, &cap.generic_arg) {
+                    (CapabilityKind::ScopedArena(ArenaScope::Static), _) => {
+                        call_args.push("ptr @__rts_static_arena_hdr".to_string());
+                    }
+                    (CapabilityKind::Framebuffer, _) => {
+                        call_args.push("ptr @__rts_global_fb".to_string());
+                    }
+                    (CapabilityKind::MutColumn, Some(CapGenericArg::TypeName(t)))
+                    | (CapabilityKind::ReadColumn, Some(CapGenericArg::TypeName(t))) => {
+                        let r = format!("%scol_{}", r_idx);
+                        r_idx += 1;
+                        body.push_str(&format!(
+                            "  {} = load ptr, ptr @__rts_global_soa_col_{}, align 8\n",
+                            r, t
+                        ));
+                        call_args.push(format!("ptr {}", r));
+                    }
+                    (CapabilityKind::MutSlice, _) | (CapabilityKind::ReadSlice, _) => {
+                        call_args.push("%rts_slice_t zeroinitializer".to_string());
+                    }
+                    _ => {
+                        call_args.push("ptr null".to_string());
+                    }
+                }
+            } else {
+                let p_ty = Self::map_param_llvm_type(p);
+                if reg_arg_idx < reg_params.len()
+                    && matches!(p_ty.as_str(), "i64" | "i32" | "i16" | "i8" | "i1")
+                {
+                    let src = reg_params[reg_arg_idx];
+                    reg_arg_idx += 1;
+                    if p_ty == "i64" {
+                        call_args.push(format!("i64 {}", src));
+                    } else {
+                        let tr = format!("%sarg_{}", r_idx);
+                        r_idx += 1;
+                        body.push_str(&format!("  {} = trunc i64 {} to {}\n", tr, src, p_ty));
+                        call_args.push(format!("{} {}", p_ty, tr));
+                    }
+                } else if p_ty.starts_with('%') || p_ty.starts_with('{') || p_ty.starts_with('[') {
+                    call_args.push(format!("{} zeroinitializer", p_ty));
+                } else if p_ty == "ptr" {
+                    call_args.push("ptr null".to_string());
+                } else {
+                    call_args.push(format!("{} 0", p_ty));
+                }
+            }
+        }
+
+        let ret_sig = f
+            .return_type
+            .as_ref()
+            .map(Self::map_llvm_type)
+            .unwrap_or_else(|| "void".to_string());
+        if ret_sig == "void" {
+            body.push_str(&format!("  call void @{}({})\n", fn_sym, call_args.join(", ")));
+            body.push_str("  ret i64 0\n");
+        } else if ret_sig == "i64" {
+            body.push_str(&format!(
+                "  %sret = call i64 @{}({})\n  ret i64 %sret\n",
+                fn_sym,
+                call_args.join(", ")
+            ));
+        } else {
+            body.push_str(&format!(
+                "  %sret = call {} @{}({})\n  %sret64 = zext {} %sret to i64\n  ret i64 %sret64\n",
+                ret_sig,
+                fn_sym,
+                call_args.join(", "),
+                ret_sig
+            ));
+        }
+
+        out.push_str(&format!(
+            "define internal i64 @{}(i64 %nr, i64 %a0, i64 %a1, i64 %a2) #0 {{\nentry:\n{}}}\n\n",
+            tramp_sym, body
+        ));
+    }
+
+    fn emit_userspace_entry(out: &mut String, f: &FnDecl, fn_sym: &str) {
+        let mut body = String::from("define dso_local void @_start() #0 section \".text.start\" {\nentry:\n");
+        let mut call_args = Vec::new();
+        for p in &f.params {
+            if let Some(cap) = &p.capability {
+                match cap.kind {
+                    CapabilityKind::ScopedArena(ArenaScope::Static) => {
+                        call_args.push("ptr @__rts_static_arena_hdr".to_string());
+                    }
+                    _ => {
+                        call_args.push("ptr null".to_string());
+                    }
+                }
+            } else {
+                let p_ty = Self::map_param_llvm_type(p);
+                if p_ty.starts_with('%') || p_ty.starts_with('{') || p_ty.starts_with('[') {
+                    call_args.push(format!("{p_ty} zeroinitializer"));
+                } else if p_ty == "ptr" {
+                    call_args.push("ptr null".to_string());
+                } else {
+                    call_args.push(format!("{p_ty} 0"));
+                }
+            }
+        }
+        let ret_sig = f
+            .return_type
+            .as_ref()
+            .map(Self::map_llvm_type)
+            .unwrap_or_else(|| "void".to_string());
+        let exit_val = if ret_sig == "void" {
+            body.push_str(&format!("  call void @{fn_sym}({})\n", call_args.join(", ")));
+            "0".to_string()
+        } else if ret_sig == "i64" {
+            body.push_str(&format!(
+                "  %_ures = call i64 @{fn_sym}({})\n",
+                call_args.join(", ")
+            ));
+            "%_ures".to_string()
+        } else {
+            body.push_str(&format!(
+                "  %_ures = call {ret_sig} @{fn_sym}({})\n  %_u64 = zext {ret_sig} %_ures to i64\n",
+                call_args.join(", ")
+            ));
+            "%_u64".to_string()
+        };
+        body.push_str(&format!(
+            "  call void asm sideeffect \"syscall\", \"{{rax}},{{rdi}},~{{rcx}},~{{r11}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 60, i64 {exit_val})\n\
+  br label %user_halt\n\
+user_halt:\n\
+  br label %user_halt\n\
+}}\n\n"
+        ));
+        out.push_str(&body);
+    }
+
+    fn emit_baremetal_limine_entry(
+        out: &mut String,
+        f: &FnDecl,
+        fn_sym: &str,
+        struct_field_indices: &HashMap<(String, String), (usize, String)>,
+        arch: BaremetalArch,
+    ) {
+        let m_start_0 = 0xf6b8f4b39de7d1ae_u64 as i64;
+        let m_start_1 = 0xfab91a6940fcb9cf_u64 as i64;
+        let m_start_2 = 0x785c6ed015d3e316_u64 as i64;
+        let m_start_3 = 0x181e920a7852b9d9_u64 as i64;
+
+        let base_0 = 0xf9562b2d5c95a6c8_u64 as i64;
+        let base_1 = 0x6a7b384944536bdc_u64 as i64;
+
+        let c_0 = 0xc7b1dd30df4c8b88_u64 as i64;
+        let c_1 = 0x0a82e883a194f07b_u64 as i64;
+        let fb_2 = 0x9d5827dcd881dd75_u64 as i64;
+        let fb_3 = 0xa3148604f6fab11b_u64 as i64;
+        let hh_2 = 0x48dcf1cb8ad2b852_u64 as i64;
+        let hh_3 = 0x63984e959a98244b_u64 as i64;
+        let mm_2 = 0x67cf3d9d378a806f_u64 as i64;
+        let mm_3 = 0xe304acdfc50c3c62_u64 as i64;
+        let mod_2 = 0x3e7e279702be32af_u64 as i64;
+        let mod_3 = 0xca1c4f3bd1280cee_u64 as i64;
+        let mp_2 = 0x95a67b819a1b857e_u64 as i64;
+        let mp_3 = 0xa0b61b723b6a73e0_u64 as i64;
+
+        let m_end_0 = 0xadc0e0531bb10d03_u64 as i64;
+        let m_end_1 = 0x95726b4f747a1d96_u64 as i64;
+
+        out.push_str(&format!(
+            "%rts_limine_req_t = type {{ [4 x i64], i64, ptr }}\n\
+%rts_limine_mp_req_t = type {{ [4 x i64], i64, ptr, i64 }}\n\
+@limine_requests_start_marker = dso_local global [4 x i64] [i64 {m_start_0}, i64 {m_start_1}, i64 {m_start_2}, i64 {m_start_3}], section \".requests_start_marker\", align 8\n\
+@limine_base_revision = dso_local global [3 x i64] [i64 {base_0}, i64 {base_1}, i64 3], section \".requests\", align 8\n\
+@__rts_limine_fb_req = dso_local global %rts_limine_req_t {{ [4 x i64] [i64 {c_0}, i64 {c_1}, i64 {fb_2}, i64 {fb_3}], i64 0, ptr null }}, section \".requests\", align 8\n\
+@__rts_limine_hhdm_req = dso_local global %rts_limine_req_t {{ [4 x i64] [i64 {c_0}, i64 {c_1}, i64 {hh_2}, i64 {hh_3}], i64 0, ptr null }}, section \".requests\", align 8\n\
+@__rts_limine_memmap_req = dso_local global %rts_limine_req_t {{ [4 x i64] [i64 {c_0}, i64 {c_1}, i64 {mm_2}, i64 {mm_3}], i64 0, ptr null }}, section \".requests\", align 8\n\
+@__rts_limine_module_req = dso_local global %rts_limine_req_t {{ [4 x i64] [i64 {c_0}, i64 {c_1}, i64 {mod_2}, i64 {mod_3}], i64 0, ptr null }}, section \".requests\", align 8\n\
+@__rts_limine_mp_req = dso_local global %rts_limine_mp_req_t {{ [4 x i64] [i64 {c_0}, i64 {c_1}, i64 {mp_2}, i64 {mp_3}], i64 0, ptr null, i64 0 }}, section \".requests\", align 8\n\
+@limine_requests_end_marker = dso_local global [2 x i64] [i64 {m_end_0}, i64 {m_end_1}], section \".requests_end_marker\", align 8\n\
+@llvm.used = appending global [8 x ptr] [ptr @limine_requests_start_marker, ptr @limine_base_revision, ptr @__rts_limine_fb_req, ptr @__rts_limine_hhdm_req, ptr @__rts_limine_memmap_req, ptr @__rts_limine_module_req, ptr @__rts_limine_mp_req, ptr @limine_requests_end_marker], section \"llvm.metadata\"\n\
+@__rts_smp_mailbox = dso_local global [4 x i64] zeroinitializer, align 64\n\
+@__rts_smp_ring3_cfg = dso_local global [8 x i64] zeroinitializer, align 64\n\
+define dso_local void @__rts_ap_trampoline(ptr %mp_info) #0 {{\n\
+entry:\n\
+  call void @__rts_ap_init_cpu()\n\
+  %lapic_p = getelementptr inbounds i8, ptr %mp_info, i64 4\n\
+  %lapic32 = load i32, ptr %lapic_p, align 4\n\
+  %lapic64 = zext i32 %lapic32 to i64\n\
+  %slot3 = getelementptr inbounds [4 x i64], ptr @__rts_smp_mailbox, i64 0, i64 3\n\
+  store volatile i64 %lapic64, ptr %slot3, align 8\n\
+  %slot1 = getelementptr inbounds [4 x i64], ptr @__rts_smp_mailbox, i64 0, i64 1\n\
+  br label %loop\n\
+loop:\n\
+  %i = phi i64 [ 0, %entry ], [ %ni, %unlocked ]\n\
+  %done = icmp uge i64 %i, 1000\n\
+  br i1 %done, label %finish, label %spin\n\
+spin:\n\
+  %cmpx = cmpxchg ptr @__rts_smp_mailbox, i64 0, i64 1 seq_cst monotonic\n\
+  %acq = extractvalue {{ i64, i1 }} %cmpx, 1\n\
+  br i1 %acq, label %crit, label %spin\n\
+crit:\n\
+  %cur = load volatile i64, ptr %slot1, align 8\n\
+  %nxt = add i64 %cur, 1\n\
+  store volatile i64 %nxt, ptr %slot1, align 8\n\
+  store atomic i64 0, ptr @__rts_smp_mailbox release, align 8\n\
+  br label %unlocked\n\
+unlocked:\n\
+  %ni = add i64 %i, 1\n\
+  br label %loop\n\
+finish:\n\
+  %svr_p = inttoptr i64 -1878982416 to ptr\n\
+  store volatile i32 511, ptr %svr_p, align 4\n\
+  %tpr_p = inttoptr i64 -1878982528 to ptr\n\
+  store volatile i32 0, ptr %tpr_p, align 4\n\
+  %slot2 = getelementptr inbounds [4 x i64], ptr @__rts_smp_mailbox, i64 0, i64 2\n\
+  store atomic i64 1, ptr %slot2 release, align 8\n\
+  br label %ap_wait\n\
+ap_wait:\n\
+  call void asm sideeffect \"cli\", \"~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"()\n\
+  %cmd_p = getelementptr inbounds [8 x i64], ptr @__rts_smp_ring3_cfg, i64 0, i64 0\n\
+  %cmd = load atomic i64, ptr %cmd_p acquire, align 8\n\
+  %run_r3 = icmp eq i64 %cmd, 1\n\
+  br i1 %run_r3, label %ap_run_r3, label %ap_sleep\n\
+ap_sleep:\n\
+  call void asm sideeffect \"sti\\0Ahlt\", \"~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"()\n\
+  br label %ap_wait\n\
+ap_run_r3:\n\
+  call void asm sideeffect \"cli\", \"~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"()\n\
+  %p_pml4 = getelementptr inbounds [8 x i64], ptr @__rts_smp_ring3_cfg, i64 0, i64 1\n\
+  %p_rip = getelementptr inbounds [8 x i64], ptr @__rts_smp_ring3_cfg, i64 0, i64 2\n\
+  %p_rsp = getelementptr inbounds [8 x i64], ptr @__rts_smp_ring3_cfg, i64 0, i64 3\n\
+  %p_ex = getelementptr inbounds [8 x i64], ptr @__rts_smp_ring3_cfg, i64 0, i64 4\n\
+  %p_done = getelementptr inbounds [8 x i64], ptr @__rts_smp_ring3_cfg, i64 0, i64 5\n\
+  %p_kpml4 = getelementptr inbounds [8 x i64], ptr @__rts_smp_ring3_cfg, i64 0, i64 6\n\
+  %ap_pml4 = load volatile i64, ptr %p_pml4, align 8\n\
+  %ap_rip = load volatile i64, ptr %p_rip, align 8\n\
+  %ap_rsp = load volatile i64, ptr %p_rsp, align 8\n\
+  %kpml4 = load volatile i64, ptr %p_kpml4, align 8\n\
+  call void asm sideeffect \"movq $0, %cr3\", \"r,~{{memory}}\"(i64 %ap_pml4)\n\
+  %ex = call i64 @__rts_enter_ring3(i64 %ap_rip, i64 %ap_rsp)\n\
+  call void asm sideeffect \"movq $0, %cr3\", \"r,~{{memory}}\"(i64 %kpml4)\n\
+  store volatile i64 %ex, ptr %p_ex, align 8\n\
+  store atomic i64 0, ptr %cmd_p release, align 8\n\
+  store atomic i64 1, ptr %p_done release, align 8\n\
+  br label %ap_wait\n\
+}}\n\n"
+        ));
+
+        let mut boot_param_info: Option<(usize, String)> = None;
+        for (idx, p) in f.params.iter().enumerate() {
+            if p.capability.is_none() && !p.is_inout {
+                if let TypeExpr::Named { name, .. } = &p.ty {
+                    boot_param_info = Some((idx, name.clone()));
+                    break;
+                }
+            }
+        }
+        let needs_fb = f.params.iter().any(|p| {
+            matches!(
+                &p.capability,
+                Some(cap) if cap.kind == CapabilityKind::Framebuffer
+            )
+        });
+        let needs_memmap = f.params.iter().any(|p| {
+            matches!(
+                &p.capability,
+                Some(cap) if matches!(cap.kind, CapabilityKind::ReadSlice | CapabilityKind::MutSlice)
+            )
+        });
+        let has_mem_map_entries_field = boot_param_info
+            .as_ref()
+            .is_some_and(|(_, s_name)| {
+                struct_field_indices.contains_key(&(s_name.clone(), "mem_map_entries".to_string()))
+            });
+
+        let mut body = String::from("define dso_local void @_start() #0 section \".text.boot\" {\nentry:\n");
+        let mut r_id = 0usize;
+        let mut next_r = |prefix: &str| {
+            let s = format!("%{}_{}", prefix, r_id);
+            r_id += 1;
+            s
+        };
+
+        let store_boot_field = |out_buf: &mut String,
+                                next_reg_fn: &mut dyn FnMut(&str) -> String,
+                                s_name: &str,
+                                field: &str,
+                                src_val: &str,
+                                src_ty: &str| {
+            if let Some((f_idx, f_ll_ty)) = struct_field_indices.get(&(s_name.to_string(), field.to_string())) {
+                let gep = next_reg_fn("bf_p");
+                out_buf.push_str(&format!(
+                    "  {gep} = getelementptr inbounds %{s_name}_t, ptr %boot_slot, i32 0, i32 {f_idx}\n"
+                ));
+                let align = match f_ll_ty.as_str() {
+                    "i64" | "ptr" => 8,
+                    "i32" => 4,
+                    "i16" => 2,
+                    _ => 1,
+                };
+                if f_ll_ty == src_ty {
+                    out_buf.push_str(&format!(
+                        "  store {f_ll_ty} {src_val}, ptr {gep}, align {align}\n"
+                    ));
+                } else if src_ty == "i64" && matches!(f_ll_ty.as_str(), "i32" | "i16" | "i8") {
+                    let tr = next_reg_fn("bf_tr");
+                    out_buf.push_str(&format!("  {tr} = trunc i64 {src_val} to {f_ll_ty}\n"));
+                    out_buf.push_str(&format!("  store {f_ll_ty} {tr}, ptr {gep}, align {align}\n"));
+                } else if src_ty == "i16" && matches!(f_ll_ty.as_str(), "i64" | "i32") {
+                    let zx = next_reg_fn("bf_zx");
+                    out_buf.push_str(&format!("  {zx} = zext i16 {src_val} to {f_ll_ty}\n"));
+                    out_buf.push_str(&format!("  store {f_ll_ty} {zx}, ptr {gep}, align {align}\n"));
+                } else if src_ty == "i16" && f_ll_ty == "i8" {
+                    let tr = next_reg_fn("bf_tr");
+                    out_buf.push_str(&format!("  {tr} = trunc i16 {src_val} to i8\n"));
+                    out_buf.push_str(&format!("  store i8 {tr}, ptr {gep}, align 1\n"));
+                }
+            }
+        };
+
+        if needs_fb {
+            body.push_str("  store %rts_framebuffer_t zeroinitializer, ptr @__rts_global_fb, align 8\n");
+        }
+        if needs_memmap {
+            body.push_str("  %mm_count_slot = alloca i64, align 8\n");
+            body.push_str("  store i64 0, ptr %mm_count_slot, align 8\n");
+        }
+        if let Some((_, ref s_name)) = boot_param_info {
+            body.push_str(&format!("  %boot_slot = alloca %{s_name}_t, align 8\n"));
+            body.push_str(&format!("  store %{s_name}_t zeroinitializer, ptr %boot_slot, align 8\n"));
+            let magic_lit = "5497010817488056371"; // 0x4C494D494E453033 ("LIMINE03")
+            store_boot_field(&mut body, &mut next_r, s_name, "magic", magic_lit, "i64");
+        }
+
+        if let Some((_, ref s_name)) = boot_param_info {
+            if struct_field_indices.contains_key(&(s_name.clone(), "hhdm_offset".to_string())) {
+                body.push_str("  %hhdm_rp = getelementptr inbounds %rts_limine_req_t, ptr @__rts_limine_hhdm_req, i32 0, i32 2\n");
+                body.push_str("  %hhdm_r = load ptr, ptr %hhdm_rp, align 8\n");
+                body.push_str("  %has_hhdm = icmp ne ptr %hhdm_r, null\n");
+                body.push_str("  br i1 %has_hhdm, label %hhdm_ok, label %hhdm_done\n");
+                body.push_str("hhdm_ok:\n");
+                body.push_str("  %hhdm_op = getelementptr inbounds { i64, i64 }, ptr %hhdm_r, i32 0, i32 1\n");
+                body.push_str("  %hhdm_off = load i64, ptr %hhdm_op, align 8\n");
+                store_boot_field(&mut body, &mut next_r, s_name, "hhdm_offset", "%hhdm_off", "i64");
+                body.push_str("  br label %hhdm_done\n");
+                body.push_str("hhdm_done:\n");
+            }
+        }
+
+        if needs_memmap || has_mem_map_entries_field {
+            body.push_str("  %mm_rp = getelementptr inbounds %rts_limine_req_t, ptr @__rts_limine_memmap_req, i32 0, i32 2\n");
+            body.push_str("  %mm_r = load ptr, ptr %mm_rp, align 8\n");
+            body.push_str("  %has_mm = icmp ne ptr %mm_r, null\n");
+            body.push_str("  br i1 %has_mm, label %mm_ok, label %mm_done\n");
+            body.push_str("mm_ok:\n");
+            body.push_str("  %mm_cp = getelementptr inbounds { i64, i64, ptr }, ptr %mm_r, i32 0, i32 1\n");
+            body.push_str("  %mm_cnt = load i64, ptr %mm_cp, align 8\n");
+            if let Some((_, ref s_name)) = boot_param_info {
+                if has_mem_map_entries_field {
+                    store_boot_field(&mut body, &mut next_r, s_name, "mem_map_entries", "%mm_cnt", "i64");
+                }
+            }
+            if needs_memmap {
+                body.push_str("  %mm_over = icmp ugt i64 %mm_cnt, 128\n");
+                body.push_str("  %mm_clamped = select i1 %mm_over, i64 128, i64 %mm_cnt\n");
+                body.push_str("  %mm_ap = getelementptr inbounds { i64, i64, ptr }, ptr %mm_r, i32 0, i32 2\n");
+                body.push_str("  %mm_arr = load ptr, ptr %mm_ap, align 8\n");
+                body.push_str("  %has_mm_arr = icmp ne ptr %mm_arr, null\n");
+                body.push_str("  br i1 %has_mm_arr, label %mm_copy_prep, label %mm_done\n");
+                body.push_str("mm_copy_prep:\n");
+                body.push_str("  store i64 %mm_clamped, ptr %mm_count_slot, align 8\n");
+                body.push_str("  br label %mm_copy_cond\n");
+                body.push_str("mm_copy_cond:\n");
+                body.push_str("  %mm_i = phi i64 [ 0, %mm_copy_prep ], [ %mm_i1, %mm_copy_next ]\n");
+                body.push_str("  %mm_more = icmp ult i64 %mm_i, %mm_clamped\n");
+                body.push_str("  br i1 %mm_more, label %mm_copy_body, label %mm_done\n");
+                body.push_str("mm_copy_body:\n");
+                body.push_str("  %ep_p = getelementptr inbounds ptr, ptr %mm_arr, i64 %mm_i\n");
+                body.push_str("  %ep = load ptr, ptr %ep_p, align 8\n");
+                body.push_str("  %ep_ok = icmp ne ptr %ep, null\n");
+                body.push_str("  br i1 %ep_ok, label %mm_copy_fields, label %mm_copy_next\n");
+                body.push_str("mm_copy_fields:\n");
+                body.push_str("  %src0_p = getelementptr inbounds { i64, i64, i64 }, ptr %ep, i32 0, i32 0\n");
+                body.push_str("  %src0 = load i64, ptr %src0_p, align 8\n");
+                body.push_str("  %src1_p = getelementptr inbounds { i64, i64, i64 }, ptr %ep, i32 0, i32 1\n");
+                body.push_str("  %src1 = load i64, ptr %src1_p, align 8\n");
+                body.push_str("  %src2_p = getelementptr inbounds { i64, i64, i64 }, ptr %ep, i32 0, i32 2\n");
+                body.push_str("  %src2 = load i64, ptr %src2_p, align 8\n");
+                body.push_str("  %dst = getelementptr inbounds [128 x { i64, i64, i64 }], ptr @__rts_boot_memmap, i64 0, i64 %mm_i\n");
+                body.push_str("  %dst0_p = getelementptr inbounds { i64, i64, i64 }, ptr %dst, i32 0, i32 0\n");
+                body.push_str("  store i64 %src0, ptr %dst0_p, align 8\n");
+                body.push_str("  %dst1_p = getelementptr inbounds { i64, i64, i64 }, ptr %dst, i32 0, i32 1\n");
+                body.push_str("  store i64 %src1, ptr %dst1_p, align 8\n");
+                body.push_str("  %dst2_p = getelementptr inbounds { i64, i64, i64 }, ptr %dst, i32 0, i32 2\n");
+                body.push_str("  store i64 %src2, ptr %dst2_p, align 8\n");
+                body.push_str("  br label %mm_copy_next\n");
+                body.push_str("mm_copy_next:\n");
+                body.push_str("  %mm_i1 = add i64 %mm_i, 1\n");
+                body.push_str("  br label %mm_copy_cond, !llvm.loop !0\n");
+            } else {
+                body.push_str("  br label %mm_done\n");
+            }
+            body.push_str("mm_done:\n");
+        }
+
+        if needs_fb || boot_param_info.is_some() {
+            body.push_str("  %fb_rp = getelementptr inbounds %rts_limine_req_t, ptr @__rts_limine_fb_req, i32 0, i32 2\n");
+            body.push_str("  %fb_r = load ptr, ptr %fb_rp, align 8\n");
+            body.push_str("  %has_fb_r = icmp ne ptr %fb_r, null\n");
+            body.push_str("  br i1 %has_fb_r, label %fb_chk_cnt, label %fb_done\n");
+            body.push_str("fb_chk_cnt:\n");
+            body.push_str("  %fb_cp = getelementptr inbounds { i64, i64, ptr }, ptr %fb_r, i32 0, i32 1\n");
+            body.push_str("  %fb_cnt = load i64, ptr %fb_cp, align 8\n");
+            body.push_str("  %has_fb_1 = icmp ugt i64 %fb_cnt, 0\n");
+            body.push_str("  br i1 %has_fb_1, label %fb_chk_arr, label %fb_done\n");
+            body.push_str("fb_chk_arr:\n");
+            body.push_str("  %fb_ap = getelementptr inbounds { i64, i64, ptr }, ptr %fb_r, i32 0, i32 2\n");
+            body.push_str("  %fb_arr = load ptr, ptr %fb_ap, align 8\n");
+            body.push_str("  %has_fb_arr = icmp ne ptr %fb_arr, null\n");
+            body.push_str("  br i1 %has_fb_arr, label %fb_load_lfb, label %fb_done\n");
+            body.push_str("fb_load_lfb:\n");
+            body.push_str("  %lfb = load ptr, ptr %fb_arr, align 8\n");
+            body.push_str("  %has_lfb = icmp ne ptr %lfb, null\n");
+            body.push_str("  br i1 %has_lfb, label %fb_fill, label %fb_done\n");
+            body.push_str("fb_fill:\n");
+            body.push_str("  %lfb_addr_p = getelementptr inbounds { ptr, i64, i64, i64, i16 }, ptr %lfb, i32 0, i32 0\n");
+            body.push_str("  %lfb_addr = load ptr, ptr %lfb_addr_p, align 8\n");
+            body.push_str("  %lfb_w_p = getelementptr inbounds { ptr, i64, i64, i64, i16 }, ptr %lfb, i32 0, i32 1\n");
+            body.push_str("  %lfb_w64 = load i64, ptr %lfb_w_p, align 8\n");
+            body.push_str("  %lfb_h_p = getelementptr inbounds { ptr, i64, i64, i64, i16 }, ptr %lfb, i32 0, i32 2\n");
+            body.push_str("  %lfb_h64 = load i64, ptr %lfb_h_p, align 8\n");
+            body.push_str("  %lfb_pit_p = getelementptr inbounds { ptr, i64, i64, i64, i16 }, ptr %lfb, i32 0, i32 3\n");
+            body.push_str("  %lfb_pit64 = load i64, ptr %lfb_pit_p, align 8\n");
+            body.push_str("  %lfb_bpp_p = getelementptr inbounds { ptr, i64, i64, i64, i16 }, ptr %lfb, i32 0, i32 4\n");
+            body.push_str("  %lfb_bpp16 = load i16, ptr %lfb_bpp_p, align 8\n");
+            if needs_fb {
+                body.push_str("  %lfb_w32 = trunc i64 %lfb_w64 to i32\n");
+                body.push_str("  %lfb_h32 = trunc i64 %lfb_h64 to i32\n");
+                body.push_str("  %lfb_pit32 = trunc i64 %lfb_pit64 to i32\n");
+                body.push_str("  %cap_bp = getelementptr inbounds %rts_framebuffer_t, ptr @__rts_global_fb, i32 0, i32 0\n");
+                body.push_str("  store ptr %lfb_addr, ptr %cap_bp, align 8\n");
+                body.push_str("  %cap_wp = getelementptr inbounds %rts_framebuffer_t, ptr @__rts_global_fb, i32 0, i32 1\n");
+                body.push_str("  store i32 %lfb_w32, ptr %cap_wp, align 4\n");
+                body.push_str("  %cap_hp = getelementptr inbounds %rts_framebuffer_t, ptr @__rts_global_fb, i32 0, i32 2\n");
+                body.push_str("  store i32 %lfb_h32, ptr %cap_hp, align 4\n");
+                body.push_str("  %cap_pp = getelementptr inbounds %rts_framebuffer_t, ptr @__rts_global_fb, i32 0, i32 3\n");
+                body.push_str("  store i32 %lfb_pit32, ptr %cap_pp, align 4\n");
+            }
+            if let Some((_, ref s_name)) = boot_param_info {
+                body.push_str("  %lfb_addr64 = ptrtoint ptr %lfb_addr to i64\n");
+                store_boot_field(&mut body, &mut next_r, s_name, "fb_addr", "%lfb_addr64", "i64");
+                store_boot_field(&mut body, &mut next_r, s_name, "fb_width", "%lfb_w64", "i64");
+                store_boot_field(&mut body, &mut next_r, s_name, "fb_height", "%lfb_h64", "i64");
+                store_boot_field(&mut body, &mut next_r, s_name, "fb_pitch", "%lfb_pit64", "i64");
+                store_boot_field(&mut body, &mut next_r, s_name, "fb_bpp", "%lfb_bpp16", "i16");
+            }
+            body.push_str("  br label %fb_done\n");
+            body.push_str("fb_done:\n");
+        }
+
+        if let Some((_, ref s_name)) = boot_param_info {
+            let has_initrd_addr =
+                struct_field_indices.contains_key(&(s_name.clone(), "initrd_addr".to_string()));
+            let has_initrd_size =
+                struct_field_indices.contains_key(&(s_name.clone(), "initrd_size".to_string()));
+            if has_initrd_addr || has_initrd_size {
+                body.push_str("  %mod_rp = getelementptr inbounds %rts_limine_req_t, ptr @__rts_limine_module_req, i32 0, i32 2\n");
+                body.push_str("  %mod_r = load ptr, ptr %mod_rp, align 8\n");
+                body.push_str("  %has_mod_r = icmp ne ptr %mod_r, null\n");
+                body.push_str("  br i1 %has_mod_r, label %mod_chk_cnt, label %mod_done\n");
+                body.push_str("mod_chk_cnt:\n");
+                body.push_str("  %mod_cp = getelementptr inbounds { i64, i64, ptr }, ptr %mod_r, i32 0, i32 1\n");
+                body.push_str("  %mod_cnt = load i64, ptr %mod_cp, align 8\n");
+                body.push_str("  %has_mod_1 = icmp ugt i64 %mod_cnt, 0\n");
+                body.push_str("  br i1 %has_mod_1, label %mod_chk_arr, label %mod_done\n");
+                body.push_str("mod_chk_arr:\n");
+                body.push_str("  %mod_ap = getelementptr inbounds { i64, i64, ptr }, ptr %mod_r, i32 0, i32 2\n");
+                body.push_str("  %mod_arr = load ptr, ptr %mod_ap, align 8\n");
+                body.push_str("  %has_mod_arr = icmp ne ptr %mod_arr, null\n");
+                body.push_str("  br i1 %has_mod_arr, label %mod_load_f, label %mod_done\n");
+                body.push_str("mod_load_f:\n");
+                body.push_str("  %lmod = load ptr, ptr %mod_arr, align 8\n");
+                body.push_str("  %has_lmod = icmp ne ptr %lmod, null\n");
+                body.push_str("  br i1 %has_lmod, label %mod_fill, label %mod_done\n");
+                body.push_str("mod_fill:\n");
+                body.push_str("  %lmod_addr_p = getelementptr inbounds { i64, ptr, i64 }, ptr %lmod, i32 0, i32 1\n");
+                body.push_str("  %lmod_addr_ptr = load ptr, ptr %lmod_addr_p, align 8\n");
+                body.push_str("  %lmod_addr64 = ptrtoint ptr %lmod_addr_ptr to i64\n");
+                body.push_str("  %lmod_sz_p = getelementptr inbounds { i64, ptr, i64 }, ptr %lmod, i32 0, i32 2\n");
+                body.push_str("  %lmod_sz64 = load i64, ptr %lmod_sz_p, align 8\n");
+                if has_initrd_addr {
+                    store_boot_field(&mut body, &mut next_r, s_name, "initrd_addr", "%lmod_addr64", "i64");
+                }
+                if has_initrd_size {
+                    store_boot_field(&mut body, &mut next_r, s_name, "initrd_size", "%lmod_sz64", "i64");
+                }
+                body.push_str("  br label %mod_done\n");
+                body.push_str("mod_done:\n");
+            }
+            let has_smp_resp =
+                struct_field_indices.contains_key(&(s_name.clone(), "smp_resp_addr".to_string()));
+            let has_smp_cnt =
+                struct_field_indices.contains_key(&(s_name.clone(), "smp_cpu_count".to_string()));
+            if has_smp_resp || has_smp_cnt {
+                body.push_str("  %mp_rp = getelementptr inbounds %rts_limine_mp_req_t, ptr @__rts_limine_mp_req, i32 0, i32 2\n");
+                body.push_str("  %mp_r = load ptr, ptr %mp_rp, align 8\n");
+                body.push_str("  %has_mp_r = icmp ne ptr %mp_r, null\n");
+                body.push_str("  br i1 %has_mp_r, label %mp_fill, label %mp_done\n");
+                body.push_str("mp_fill:\n");
+                body.push_str("  %mp_r64 = ptrtoint ptr %mp_r to i64\n");
+                body.push_str("  %mp_cp = getelementptr inbounds i8, ptr %mp_r, i64 16\n");
+                body.push_str("  %mp_cnt = load i64, ptr %mp_cp, align 8\n");
+                if has_smp_resp {
+                    store_boot_field(&mut body, &mut next_r, s_name, "smp_resp_addr", "%mp_r64", "i64");
+                }
+                if has_smp_cnt {
+                    store_boot_field(&mut body, &mut next_r, s_name, "smp_cpu_count", "%mp_cnt", "i64");
+                }
+                body.push_str("  br label %mp_done\n");
+                body.push_str("mp_done:\n");
+            }
+        }
+
+        let mut call_args = Vec::new();
+        for (idx, p) in f.params.iter().enumerate() {
+            if let Some((b_idx, ref s_name)) = boot_param_info {
+                if idx == b_idx {
+                    let bv = next_r("boot_val");
+                    body.push_str(&format!("  {bv} = load %{s_name}_t, ptr %boot_slot, align 8\n"));
+                    call_args.push(format!("%{s_name}_t {bv}"));
+                    continue;
+                }
+            }
+            if let Some(cap) = &p.capability {
+                match (&cap.kind, &cap.generic_arg) {
+                    (CapabilityKind::ScopedArena(ArenaScope::Static), _) => {
+                        call_args.push("ptr @__rts_static_arena_hdr".to_string());
+                    }
+                    (CapabilityKind::Framebuffer, _) => {
+                        call_args.push("ptr @__rts_global_fb".to_string());
+                    }
+                    (CapabilityKind::MutColumn, Some(CapGenericArg::TypeName(t)))
+                    | (CapabilityKind::ReadColumn, Some(CapGenericArg::TypeName(t))) => {
+                        let col = next_r("col");
+                        body.push_str(&format!(
+                            "  {col} = load ptr, ptr @__rts_global_soa_col_{t}, align 8\n"
+                        ));
+                        call_args.push(format!("ptr {col}"));
+                    }
+                    (CapabilityKind::MutSlice, _) | (CapabilityKind::ReadSlice, _) => {
+                        let mm_n = next_r("mm_n");
+                        let sl0 = next_r("mm_sl0");
+                        let sl1 = next_r("mm_sl1");
+                        body.push_str(&format!(
+                            "  {mm_n} = load i64, ptr %mm_count_slot, align 8\n\
+  {sl0} = insertvalue %rts_slice_t zeroinitializer, ptr @__rts_boot_memmap, 0\n\
+  {sl1} = insertvalue %rts_slice_t {sl0}, i64 {mm_n}, 1\n"
+                        ));
+                        call_args.push(format!("%rts_slice_t {sl1}"));
+                    }
+                    _ => {
+                        call_args.push("ptr null".to_string());
+                    }
+                }
+            } else {
+                let p_ty = Self::map_param_llvm_type(p);
+                if p_ty.starts_with('%') || p_ty.starts_with('{') || p_ty.starts_with('[') {
+                    call_args.push(format!("{p_ty} zeroinitializer"));
+                } else if p_ty == "ptr" {
+                    call_args.push("ptr null".to_string());
+                } else {
+                    call_args.push(format!("{p_ty} 0"));
+                }
+            }
+        }
+
+        let ret_sig = f
+            .return_type
+            .as_ref()
+            .map(Self::map_llvm_type)
+            .unwrap_or_else(|| "void".to_string());
+        if ret_sig == "void" {
+            body.push_str(&format!(
+                "  call void @{fn_sym}({})\n",
+                call_args.join(", ")
+            ));
+        } else {
+            body.push_str(&format!(
+                "  %_kres = call {ret_sig} @{fn_sym}({})\n",
+                call_args.join(", ")
+            ));
+        }
+        body.push_str("  br label %halt_loop\n");
+        body.push_str("halt_loop:\n");
+        match arch {
+            BaremetalArch::X86_64 => {
+                body.push_str("  call void asm sideeffect \"cli\\0Ahlt\", \"~{dirflag},~{fpsr},~{flags}\"()\n");
+            }
+            BaremetalArch::Aarch64 => {
+                body.push_str("  call void asm sideeffect \"msr daifset, #2\\0Awfi\", \"~{memory}\"()\n");
+            }
+            BaremetalArch::UserspaceX86_64 => {}
+        }
+        body.push_str("  br label %halt_loop\n}\n\n");
+        out.push_str(&body);
+    }
+
+    fn emit_baremetal_helpers(out: &mut String, static_arena_bytes: usize, arch: BaremetalArch) {
+        let arena_bytes = if arch == BaremetalArch::UserspaceX86_64 {
+            4096
+        } else {
+            static_arena_bytes
+        };
+        out.push_str(&format!(
+            r#"; ==========================================================================
+; RustTS Bare-Metal Freestanding Runtime (ZERO libc / ZERO OS dependencies)
+; ==========================================================================
+@__rts_static_arena_buf = internal global [{bytes} x i8] zeroinitializer, align 64
+@__rts_static_arena_off = internal global i64 0, align 8
+@__rts_static_arena_hdr = internal global %rts_arena_t {{ ptr @__rts_static_arena_buf, i64 {bytes}, i64 0, i64 0 }}, align 8
+@__rts_global_fb = internal global %rts_framebuffer_t zeroinitializer, align 8
+@__rts_boot_memmap = internal global [128 x {{ i64, i64, i64 }}] zeroinitializer, align 8
+@__rts_idt_handlers = internal global [256 x ptr] zeroinitializer, align 16
+@__rts_idt_loaded_flag = internal global i8 0, align 1
+
+define internal ptr @__rts_static_arena_alloc(i64 %count, i64 %elem_sz) #0 {{
+entry:
+  %bytes = mul i64 %count, %elem_sz
+  %cur = load i64, ptr @__rts_static_arena_off, align 8
+  %add63 = add i64 %cur, 63
+  %aligned = and i64 %add63, -64
+  %next = add i64 %aligned, %bytes
+  %fits = icmp ule i64 %next, {bytes}
+  br i1 %fits, label %ok, label %oom
+ok:
+  store i64 %next, ptr @__rts_static_arena_off, align 8
+  %hdr_used = getelementptr inbounds %rts_arena_t, ptr @__rts_static_arena_hdr, i32 0, i32 2
+  store i64 %next, ptr %hdr_used, align 8
+  %ptr = getelementptr inbounds [{bytes} x i8], ptr @__rts_static_arena_buf, i64 0, i64 %aligned
+  call void @llvm.memset.p0.i64(ptr %ptr, i8 0, i64 %bytes, i1 false)
+  ret ptr %ptr
+oom:
+  ret ptr null
+}}
+
+define internal i64 @__rts_arena_used_bytes(ptr %a) #0 {{
+entry:
+  %is_null = icmp eq ptr %a, null
+  br i1 %is_null, label %ret0, label %rd
+rd:
+  %p = getelementptr inbounds %rts_arena_t, ptr %a, i32 0, i32 2
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+ret0:
+  ret i64 0
+}}
+
+define internal i64 @__rts_arena_capacity_bytes(ptr %a) #0 {{
+entry:
+  %is_null = icmp eq ptr %a, null
+  br i1 %is_null, label %ret0, label %rd
+rd:
+  %p = getelementptr inbounds %rts_arena_t, ptr %a, i32 0, i32 1
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+ret0:
+  ret i64 0
+}}
+
+define internal i64 @__rts_str_len(ptr %s) #0 {{
+entry:
+  %is_null = icmp eq ptr %s, null
+  br i1 %is_null, label %ret0, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next_i, %step ]
+  %p = getelementptr inbounds i8, ptr %s, i64 %i
+  %ch = load i8, ptr %p, align 1
+  %is_end = icmp eq i8 %ch, 0
+  br i1 %is_end, label %done, label %step
+step:
+  %next_i = add i64 %i, 1
+  br label %loop
+done:
+  ret i64 %i
+ret0:
+  ret i64 0
+}}
+
+define internal i8 @__rts_str_byte_at(ptr %s, i64 %idx) #0 {{
+entry:
+  %is_null = icmp eq ptr %s, null
+  %neg = icmp slt i64 %idx, 0
+  %bad = or i1 %is_null, %neg
+  br i1 %bad, label %ret0, label %chk
+chk:
+  %ln = call i64 @__rts_str_len(ptr %s)
+  %in_rng = icmp ult i64 %idx, %ln
+  br i1 %in_rng, label %rd, label %ret0
+rd:
+  %ep = getelementptr inbounds i8, ptr %s, i64 %idx
+  %v = load i8, ptr %ep, align 1
+  ret i8 %v
+ret0:
+  ret i8 0
+}}
+
+define internal void @__rts_fixed_str_clear(ptr %fs) #0 {{
+entry:
+  store i32 0, ptr %fs, align 4
+  %buf = getelementptr inbounds i8, ptr %fs, i64 4
+  store i8 0, ptr %buf, align 1
+  ret void
+}}
+
+define internal void @__rts_fixed_str_push_cstr(ptr %fs, i32 %cap, ptr %src) #0 {{
+entry:
+  %is_null = icmp eq ptr %src, null
+  br i1 %is_null, label %done, label %init
+init:
+  %cur0 = load i32, ptr %fs, align 4
+  %cap_m1 = sub i32 %cap, 1
+  %buf = getelementptr inbounds i8, ptr %fs, i64 4
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %init ], [ %i1, %copy ]
+  %cur = phi i32 [ %cur0, %init ], [ %cur1, %copy ]
+  %has_space = icmp ult i32 %cur, %cap_m1
+  br i1 %has_space, label %rd, label %finish
+rd:
+  %sp = getelementptr inbounds i8, ptr %src, i64 %i
+  %ch = load i8, ptr %sp, align 1
+  %is_end = icmp eq i8 %ch, 0
+  br i1 %is_end, label %finish, label %copy
+copy:
+  %cur64 = zext i32 %cur to i64
+  %dp = getelementptr inbounds i8, ptr %buf, i64 %cur64
+  store i8 %ch, ptr %dp, align 1
+  %i1 = add i64 %i, 1
+  %cur1 = add i32 %cur, 1
+  br label %loop
+finish:
+  %cur_fin = phi i32 [ %cur, %loop ], [ %cur, %rd ]
+  %fin64 = zext i32 %cur_fin to i64
+  %nul_p = getelementptr inbounds i8, ptr %buf, i64 %fin64
+  store i8 0, ptr %nul_p, align 1
+  store i32 %cur_fin, ptr %fs, align 4
+  br label %done
+done:
+  ret void
+}}
+
+define internal void @__rts_fixed_str_push_u64(ptr %fs, i32 %cap, i64 %v) #0 {{
+entry:
+  %tmp = alloca [24 x i8], align 1
+  %cur0 = load i32, ptr %fs, align 4
+  %cap_m1 = sub i32 %cap, 1
+  %is_zero = icmp eq i64 %v, 0
+  br i1 %is_zero, label %emit_zero, label %conv_loop
+emit_zero:
+  %ok0 = icmp ult i32 %cur0, %cap_m1
+  br i1 %ok0, label %wr0, label %done
+wr0:
+  %buf0 = getelementptr inbounds i8, ptr %fs, i64 4
+  %c64 = zext i32 %cur0 to i64
+  %p0 = getelementptr inbounds i8, ptr %buf0, i64 %c64
+  store i8 48, ptr %p0, align 1
+  %c1 = add i32 %cur0, 1
+  %c1_64 = zext i32 %c1 to i64
+  %pn = getelementptr inbounds i8, ptr %buf0, i64 %c1_64
+  store i8 0, ptr %pn, align 1
+  store i32 %c1, ptr %fs, align 4
+  br label %done
+conv_loop:
+  %rem_val = phi i64 [ %v, %entry ], [ %div, %conv_loop ]
+  %cnt = phi i32 [ 0, %entry ], [ %cnt1, %conv_loop ]
+  %rem10 = urem i64 %rem_val, 10
+  %dig8 = trunc i64 %rem10 to i8
+  %ascii = add i8 %dig8, 48
+  %cnt64 = zext i32 %cnt to i64
+  %tp = getelementptr inbounds [24 x i8], ptr %tmp, i64 0, i64 %cnt64
+  store i8 %ascii, ptr %tp, align 1
+  %div = udiv i64 %rem_val, 10
+  %cnt1 = add i32 %cnt, 1
+  %more = icmp ugt i64 %div, 0
+  br i1 %more, label %conv_loop, label %emit_loop
+emit_loop:
+  %k = phi i32 [ %cnt1, %conv_loop ], [ %k1, %emit_wr ]
+  %cur = phi i32 [ %cur0, %conv_loop ], [ %cur_next, %emit_wr ]
+  %has_d = icmp ugt i32 %k, 0
+  %has_sp = icmp ult i32 %cur, %cap_m1
+  %cont = and i1 %has_d, %has_sp
+  br i1 %cont, label %emit_wr, label %emit_done
+emit_wr:
+  %k1 = sub i32 %k, 1
+  %k1_64 = zext i32 %k1 to i64
+  %tp_r = getelementptr inbounds [24 x i8], ptr %tmp, i64 0, i64 %k1_64
+  %ch = load i8, ptr %tp_r, align 1
+  %buf = getelementptr inbounds i8, ptr %fs, i64 4
+  %cur64 = zext i32 %cur to i64
+  %dp = getelementptr inbounds i8, ptr %buf, i64 %cur64
+  store i8 %ch, ptr %dp, align 1
+  %cur_next = add i32 %cur, 1
+  br label %emit_loop
+emit_done:
+  %buf_f = getelementptr inbounds i8, ptr %fs, i64 4
+  %cur_f64 = zext i32 %cur to i64
+  %np = getelementptr inbounds i8, ptr %buf_f, i64 %cur_f64
+  store i8 0, ptr %np, align 1
+  store i32 %cur, ptr %fs, align 4
+  br label %done
+done:
+  ret void
+}}
+
+define internal void @__rts_fixed_str_push_u32(ptr %fs, i32 %cap, i32 %v) #0 {{
+entry:
+  %v64 = zext i32 %v to i64
+  call void @__rts_fixed_str_push_u64(ptr %fs, i32 %cap, i64 %v64)
+  ret void
+}}
+
+define internal void @__rts_fixed_str_push_i32(ptr %fs, i32 %cap, i32 %v) #0 {{
+entry:
+  %is_neg = icmp slt i32 %v, 0
+  br i1 %is_neg, label %neg, label %pos
+neg:
+  %cur0 = load i32, ptr %fs, align 4
+  %cap_m1 = sub i32 %cap, 1
+  %has_sp = icmp ult i32 %cur0, %cap_m1
+  br i1 %has_sp, label %wr_minus, label %done
+wr_minus:
+  %buf = getelementptr inbounds i8, ptr %fs, i64 4
+  %c64 = zext i32 %cur0 to i64
+  %mp = getelementptr inbounds i8, ptr %buf, i64 %c64
+  store i8 45, ptr %mp, align 1
+  %c1 = add i32 %cur0, 1
+  store i32 %c1, ptr %fs, align 4
+  %abs_v = sub i32 0, %v
+  %a64 = zext i32 %abs_v to i64
+  call void @__rts_fixed_str_push_u64(ptr %fs, i32 %cap, i64 %a64)
+  br label %done
+pos:
+  %p64 = zext i32 %v to i64
+  call void @__rts_fixed_str_push_u64(ptr %fs, i32 %cap, i64 %p64)
+  br label %done
+done:
+  ret void
+}}
+
+define internal void @__rts_fixed_str_push_hex(ptr %fs, i32 %cap, i32 %v) #0 {{
+entry:
+  %cur0 = load i32, ptr %fs, align 4
+  %cap_m1 = sub i32 %cap, 1
+  %buf = getelementptr inbounds i8, ptr %fs, i64 4
+  %ok0 = icmp ult i32 %cur0, %cap_m1
+  br i1 %ok0, label %wr0, label %done
+wr0:
+  %c0_64 = zext i32 %cur0 to i64
+  %p0 = getelementptr inbounds i8, ptr %buf, i64 %c0_64
+  store i8 48, ptr %p0, align 1
+  %c1 = add i32 %cur0, 1
+  %ok1 = icmp ult i32 %c1, %cap_m1
+  br i1 %ok1, label %wrx, label %fin_early
+wrx:
+  %c1_64 = zext i32 %c1 to i64
+  %px = getelementptr inbounds i8, ptr %buf, i64 %c1_64
+  store i8 120, ptr %px, align 1
+  %c2 = add i32 %c1, 1
+  br label %loop
+fin_early:
+  store i32 %c1, ptr %fs, align 4
+  br label %done
+loop:
+  %nib_idx = phi i32 [ 0, %wrx ], [ %ni1, %wr_nib ]
+  %cur = phi i32 [ %c2, %wrx ], [ %cur1, %wr_nib ]
+  %more = icmp ult i32 %nib_idx, 8
+  %sp = icmp ult i32 %cur, %cap_m1
+  %cont = and i1 %more, %sp
+  br i1 %cont, label %wr_nib, label %fin
+wr_nib:
+  %sh_m = sub i32 7, %nib_idx
+  %sh = mul i32 %sh_m, 4
+  %sv = lshr i32 %v, %sh
+  %nib = and i32 %sv, 15
+  %is_hi = icmp uge i32 %nib, 10
+  %a_lo = add i32 %nib, 48
+  %a_hi = add i32 %nib, 55
+  %ch32 = select i1 %is_hi, i32 %a_hi, i32 %a_lo
+  %ch8 = trunc i32 %ch32 to i8
+  %cur64 = zext i32 %cur to i64
+  %dp = getelementptr inbounds i8, ptr %buf, i64 %cur64
+  store i8 %ch8, ptr %dp, align 1
+  %ni1 = add i32 %nib_idx, 1
+  %cur1 = add i32 %cur, 1
+  br label %loop
+fin:
+  %cf64 = zext i32 %cur to i64
+  %np = getelementptr inbounds i8, ptr %buf, i64 %cf64
+  store i8 0, ptr %np, align 1
+  store i32 %cur, ptr %fs, align 4
+  br label %done
+done:
+  ret void
+}}
+
+define internal void @__rts_fixed_str_push_byte(ptr %fs, i32 %cap, i8 %ch) #0 {{
+entry:
+  %cur_len = load i32, ptr %fs, align 4
+  %cap_m1 = sub i32 %cap, 1
+  %has_space = icmp ult i32 %cur_len, %cap_m1
+  br i1 %has_space, label %write, label %done
+write:
+  %buf = getelementptr inbounds i8, ptr %fs, i64 4
+  %cur64 = zext i32 %cur_len to i64
+  %dst = getelementptr inbounds i8, ptr %buf, i64 %cur64
+  store i8 %ch, ptr %dst, align 1
+  %next_len = add i32 %cur_len, 1
+  %next64 = zext i32 %next_len to i64
+  %nul = getelementptr inbounds i8, ptr %buf, i64 %next64
+  store i8 0, ptr %nul, align 1
+  store i32 %next_len, ptr %fs, align 4
+  br label %done
+done:
+  ret void
+}}
+
+define internal void @__rts_idt_register(i8 %vec, ptr %handler) #0 {{
+entry:
+  %idx = zext i8 %vec to i64
+  %gep = getelementptr inbounds [256 x ptr], ptr @__rts_idt_handlers, i64 0, i64 %idx
+  store ptr %handler, ptr %gep, align 8
+  ret void
+}}
+
+define internal void @__rts_fb_put_pixel(ptr %fb, i32 %x, i32 %y, i32 %argb) #0 {{
+entry:
+  %is_null = icmp eq ptr %fb, null
+  br i1 %is_null, label %done, label %chk
+chk:
+  %bp_p = getelementptr inbounds %rts_framebuffer_t, ptr %fb, i32 0, i32 0
+  %base = load ptr, ptr %bp_p, align 8
+  %base_ok = icmp ne ptr %base, null
+  %w_p = getelementptr inbounds %rts_framebuffer_t, ptr %fb, i32 0, i32 1
+  %w = load i32, ptr %w_p, align 4
+  %h_p = getelementptr inbounds %rts_framebuffer_t, ptr %fb, i32 0, i32 2
+  %h = load i32, ptr %h_p, align 4
+  %in_x = icmp ult i32 %x, %w
+  %in_y = icmp ult i32 %y, %h
+  %in_b0 = and i1 %base_ok, %in_x
+  %in_b = and i1 %in_b0, %in_y
+  br i1 %in_b, label %wr, label %done
+wr:
+  %pt_p = getelementptr inbounds %rts_framebuffer_t, ptr %fb, i32 0, i32 3
+  %pitch = load i32, ptr %pt_p, align 4
+  %y64 = zext i32 %y to i64
+  %p64 = zext i32 %pitch to i64
+  %row_off = mul i64 %y64, %p64
+  %x64 = zext i32 %x to i64
+  %x_bytes = mul i64 %x64, 4
+  %off = add i64 %row_off, %x_bytes
+  %px_p = getelementptr inbounds i8, ptr %base, i64 %off
+  store volatile i32 %argb, ptr %px_p, align 4
+  br label %done
+done:
+  ret void
+}}
+
+define internal void @__rts_fb_fill_rect(ptr %fb, i32 %x, i32 %y, i32 %w, i32 %h, i32 %argb) #0 {{
+entry:
+  %is_null = icmp eq ptr %fb, null
+  br i1 %is_null, label %done, label %init
+init:
+  %bp_p = getelementptr inbounds %rts_framebuffer_t, ptr %fb, i32 0, i32 0
+  %base = load ptr, ptr %bp_p, align 8
+  %base_ok = icmp ne ptr %base, null
+  %fw_p = getelementptr inbounds %rts_framebuffer_t, ptr %fb, i32 0, i32 1
+  %fw = load i32, ptr %fw_p, align 4
+  %fh_p = getelementptr inbounds %rts_framebuffer_t, ptr %fb, i32 0, i32 2
+  %fh = load i32, ptr %fh_p, align 4
+  %pt_p = getelementptr inbounds %rts_framebuffer_t, ptr %fb, i32 0, i32 3
+  %pitch = load i32, ptr %pt_p, align 4
+  br i1 %base_ok, label %row_cond, label %done
+row_cond:
+  %dy = phi i32 [ 0, %init ], [ %dy1, %row_next ]
+  %dy_ok = icmp ult i32 %dy, %h
+  %cy = add i32 %y, %dy
+  %cy_ok = icmp ult i32 %cy, %fh
+  %row_go = and i1 %dy_ok, %cy_ok
+  br i1 %row_go, label %col_cond, label %done
+col_cond:
+  %dx = phi i32 [ 0, %row_cond ], [ %dx1, %col_body ]
+  %dx_ok = icmp ult i32 %dx, %w
+  %cx = add i32 %x, %dx
+  %cx_ok = icmp ult i32 %cx, %fw
+  %col_go = and i1 %dx_ok, %cx_ok
+  br i1 %col_go, label %col_body, label %row_next
+col_body:
+  %y64 = zext i32 %cy to i64
+  %p64 = zext i32 %pitch to i64
+  %roff = mul i64 %y64, %p64
+  %x64 = zext i32 %cx to i64
+  %xb = mul i64 %x64, 4
+  %off = add i64 %roff, %xb
+  %px = getelementptr inbounds i8, ptr %base, i64 %off
+  store volatile i32 %argb, ptr %px, align 4
+  %dx1 = add i32 %dx, 1
+  br label %col_cond
+row_next:
+  %dy1 = add i32 %dy, 1
+  br label %row_cond
+done:
+  ret void
+}}
+
+"# ,
+            bytes = arena_bytes
+        ));
+        match arch {
+            BaremetalArch::X86_64 => {
+                let gdt_code64 = 0x00AF_9A00_0000_FFFF_u64 as i64;
+                let gdt_data64 = 0x00CF_9200_0000_FFFF_u64 as i64;
+                let gdt_user_data64 = 0x00CF_F200_0000_FFFF_u64 as i64;
+                let gdt_user_code64 = 0x00AF_FA00_0000_FFFF_u64 as i64;
+                let tss_access_hi = 0x89_u64 << 40;
+                out.push_str(&format!(
+                    r#"%rts_idt_entry_t = type <{{ i16, i16, i8, i8, i16, i32, i32 }}>
+@__rts_gdt64 = internal global [7 x i64] [i64 0, i64 {gdt_code64}, i64 {gdt_data64}, i64 {gdt_user_data64}, i64 {gdt_user_code64}, i64 0, i64 0], align 16
+@__rts_gdtr = internal global <{{ i16, i64 }}> zeroinitializer, align 2
+@__rts_tss64 = dso_local global [104 x i8] zeroinitializer, align 16
+@__rts_gdt64_ap = internal global [7 x i64] [i64 0, i64 {gdt_code64}, i64 {gdt_data64}, i64 {gdt_user_data64}, i64 {gdt_user_code64}, i64 0, i64 0], align 16
+@__rts_gdtr_ap = internal global <{{ i16, i64 }}> zeroinitializer, align 2
+@__rts_tss64_ap = dso_local global [104 x i8] zeroinitializer, align 16
+@__rts_ist1_stack = dso_local global [8192 x i8] zeroinitializer, align 16
+@__rts_ap_ist1_stack = dso_local global [8192 x i8] zeroinitializer, align 16
+@__rts_kernel_ring0_stack = dso_local global [16384 x i8] zeroinitializer, align 16
+@__rts_ap_kstack = dso_local global [16384 x i8] zeroinitializer, align 16
+@__rts_proc_kstacks = dso_local global [8 x [8192 x i8]] zeroinitializer, align 16
+@__rts_percpu = dso_local global [2 x [8 x i64]] zeroinitializer, align 64
+@__rts_active_kstack_top = dso_local global i64 0, align 8
+@__rts_idt_table = internal global [256 x %rts_idt_entry_t] zeroinitializer, align 16
+@__rts_idtr = internal global <{{ i16, i64 }}> zeroinitializer, align 2
+
+define internal void @__rts_ap_init_cpu() #0 {{
+entry:
+  %ap_rsp0_p = getelementptr inbounds [16384 x i8], ptr @__rts_ap_kstack, i64 0, i64 16384
+  %ap_rsp0 = ptrtoint ptr %ap_rsp0_p to i64
+  %ap_tss_rsp0 = getelementptr inbounds [104 x i8], ptr @__rts_tss64_ap, i64 0, i64 4
+  store i64 %ap_rsp0, ptr %ap_tss_rsp0, align 4
+  %ap_ist1_p = getelementptr inbounds [8192 x i8], ptr @__rts_ap_ist1_stack, i64 0, i64 8192
+  %ap_ist1 = ptrtoint ptr %ap_ist1_p to i64
+  %ap_tss_ist1 = getelementptr inbounds [104 x i8], ptr @__rts_tss64_ap, i64 0, i64 36
+  store i64 %ap_ist1, ptr %ap_tss_ist1, align 4
+  %ap_tss_iopb = getelementptr inbounds [104 x i8], ptr @__rts_tss64_ap, i64 0, i64 102
+  store i16 104, ptr %ap_tss_iopb, align 2
+  %tb = ptrtoint ptr @__rts_tss64_ap to i64
+  %b0 = and i64 %tb, 65535
+  %s0 = shl i64 %b0, 16
+  %sh16 = lshr i64 %tb, 16
+  %b1 = and i64 %sh16, 255
+  %s1 = shl i64 %b1, 32
+  %sh24 = lshr i64 %tb, 24
+  %b2 = and i64 %sh24, 255
+  %s2 = shl i64 %b2, 56
+  %t0 = or i64 103, %s0
+  %t1 = or i64 %t0, %s1
+  %t2 = or i64 %t1, {tss_access_hi}
+  %tlo = or i64 %t2, %s2
+  %thi = lshr i64 %tb, 32
+  %g5 = getelementptr inbounds [7 x i64], ptr @__rts_gdt64_ap, i64 0, i64 5
+  store i64 %tlo, ptr %g5, align 8
+  %g6 = getelementptr inbounds [7 x i64], ptr @__rts_gdt64_ap, i64 0, i64 6
+  store i64 %thi, ptr %g6, align 8
+  %gb = ptrtoint ptr @__rts_gdt64_ap to i64
+  %gl = getelementptr inbounds <{{ i16, i64 }}>, ptr @__rts_gdtr_ap, i32 0, i32 0
+  store i16 55, ptr %gl, align 2
+  %gp = getelementptr inbounds <{{ i16, i64 }}>, ptr @__rts_gdtr_ap, i32 0, i32 1
+  store i64 %gb, ptr %gp, align 2
+  call void asm sideeffect "lgdt ($0)\0Apushq $$0x08\0Aleaq 1f(%rip), %rax\0Apushq %rax\0Alretq\0A1:\0Amovw $$0x10, %ax\0Amovw %ax, %ds\0Amovw %ax, %es\0Amovw %ax, %ss\0Amovw %ax, %fs\0Amovw %ax, %gs\0Amovw $$0x28, %ax\0Altr %ax\0Alidt ($1)", "r,r,~{{rax}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(ptr @__rts_gdtr_ap, ptr @__rts_idtr)
+  %pc1_0 = getelementptr inbounds [2 x [8 x i64]], ptr @__rts_percpu, i64 0, i64 1, i64 0
+  store i64 %ap_rsp0, ptr %pc1_0, align 8
+  %pc1_5 = getelementptr inbounds [2 x [8 x i64]], ptr @__rts_percpu, i64 0, i64 1, i64 5
+  store i64 1, ptr %pc1_5, align 8
+  %pc1_6 = getelementptr inbounds [2 x [8 x i64]], ptr @__rts_percpu, i64 0, i64 1, i64 6
+  %ap_tss_rsp0_i = ptrtoint ptr %ap_tss_rsp0 to i64
+  store i64 %ap_tss_rsp0_i, ptr %pc1_6, align 8
+  %gs1 = ptrtoint ptr %pc1_0 to i64
+  %gs1_lo = trunc i64 %gs1 to i32
+  %gs1_shr = lshr i64 %gs1, 32
+  %gs1_hi = trunc i64 %gs1_shr to i32
+  call void asm sideeffect "wrmsr", "{{ecx}},{{eax}},{{edx}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(i32 -1073741567, i32 %gs1_lo, i32 %gs1_hi)
+  call void asm sideeffect "movl $$0xC0000080, %ecx\0Ardmsr\0Aorl $$2049, %eax\0Awrmsr", "~{{eax}},~{{ecx}},~{{edx}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"()
+  call void asm sideeffect "wrmsr", "{{ecx}},{{eax}},{{edx}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(i32 -1073741695, i32 0, i32 1245192)
+  %lstar = ptrtoint ptr @__rts_syscall_entry to i64
+  %lstar_lo = trunc i64 %lstar to i32
+  %lstar_shr = lshr i64 %lstar, 32
+  %lstar_hi = trunc i64 %lstar_shr to i32
+  call void asm sideeffect "wrmsr", "{{ecx}},{{eax}},{{edx}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(i32 -1073741694, i32 %lstar_lo, i32 %lstar_hi)
+  call void asm sideeffect "wrmsr", "{{ecx}},{{eax}},{{edx}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(i32 -1073741692, i32 512, i32 0)
+  ret void
+}}
+
+define internal void @__rts_idt_load() #0 {{
+entry:
+  %rsp0_ptr = getelementptr inbounds [16384 x i8], ptr @__rts_kernel_ring0_stack, i64 0, i64 16384
+  %rsp0_top = ptrtoint ptr %rsp0_ptr to i64
+  %tss_rsp0_p = getelementptr inbounds [104 x i8], ptr @__rts_tss64, i64 0, i64 4
+  store i64 %rsp0_top, ptr %tss_rsp0_p, align 4
+  store volatile i64 %rsp0_top, ptr @__rts_active_kstack_top, align 8
+  %ist1_ptr = getelementptr inbounds [8192 x i8], ptr @__rts_ist1_stack, i64 0, i64 8192
+  %ist1_top = ptrtoint ptr %ist1_ptr to i64
+  %tss_ist1_p = getelementptr inbounds [104 x i8], ptr @__rts_tss64, i64 0, i64 36
+  store i64 %ist1_top, ptr %tss_ist1_p, align 4
+  %tss_iopb_p = getelementptr inbounds [104 x i8], ptr @__rts_tss64, i64 0, i64 102
+  store i16 104, ptr %tss_iopb_p, align 2
+  %tss_base = ptrtoint ptr @__rts_tss64 to i64
+  %b0_15 = and i64 %tss_base, 65535
+  %s0 = shl i64 %b0_15, 16
+  %sh16 = lshr i64 %tss_base, 16
+  %b16_23 = and i64 %sh16, 255
+  %s1 = shl i64 %b16_23, 32
+  %sh24 = lshr i64 %tss_base, 24
+  %b24_31 = and i64 %sh24, 255
+  %s2 = shl i64 %b24_31, 56
+  %t0 = or i64 103, %s0
+  %t1 = or i64 %t0, %s1
+  %t2 = or i64 %t1, {tss_access_hi}
+  %tss_lo = or i64 %t2, %s2
+  %tss_hi = lshr i64 %tss_base, 32
+  %gdt_5 = getelementptr inbounds [7 x i64], ptr @__rts_gdt64, i64 0, i64 5
+  store i64 %tss_lo, ptr %gdt_5, align 8
+  %gdt_6 = getelementptr inbounds [7 x i64], ptr @__rts_gdt64, i64 0, i64 6
+  store i64 %tss_hi, ptr %gdt_6, align 8
+  %gdt_base = ptrtoint ptr @__rts_gdt64 to i64
+  %gdtr_lim = getelementptr inbounds <{{ i16, i64 }}>, ptr @__rts_gdtr, i32 0, i32 0
+  store i16 55, ptr %gdtr_lim, align 2
+  %gdtr_base = getelementptr inbounds <{{ i16, i64 }}>, ptr @__rts_gdtr, i32 0, i32 1
+  store i64 %gdt_base, ptr %gdtr_base, align 2
+  call void asm sideeffect "lgdt ($0)\0Apushq $$0x08\0Aleaq 1f(%rip), %rax\0Apushq %rax\0Alretq\0A1:\0Amovw $$0x10, %ax\0Amovw %ax, %ds\0Amovw %ax, %es\0Amovw %ax, %ss\0Amovw %ax, %fs\0Amovw %ax, %gs\0Amovw $$0x28, %ax\0Altr %ax", "r,~{{rax}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(ptr @__rts_gdtr)
+  %pc0_0 = getelementptr inbounds [2 x [8 x i64]], ptr @__rts_percpu, i64 0, i64 0, i64 0
+  store i64 %rsp0_top, ptr %pc0_0, align 8
+  %pc0_5 = getelementptr inbounds [2 x [8 x i64]], ptr @__rts_percpu, i64 0, i64 0, i64 5
+  store i64 0, ptr %pc0_5, align 8
+  %pc0_6 = getelementptr inbounds [2 x [8 x i64]], ptr @__rts_percpu, i64 0, i64 0, i64 6
+  %bsp_tss_rsp0_i = ptrtoint ptr %tss_rsp0_p to i64
+  store i64 %bsp_tss_rsp0_i, ptr %pc0_6, align 8
+  %gs0 = ptrtoint ptr %pc0_0 to i64
+  %gs0_lo = trunc i64 %gs0 to i32
+  %gs0_shr = lshr i64 %gs0, 32
+  %gs0_hi = trunc i64 %gs0_shr to i32
+  call void asm sideeffect "wrmsr", "{{ecx}},{{eax}},{{edx}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(i32 -1073741567, i32 %gs0_lo, i32 %gs0_hi)
+  br label %idt_loop
+idt_loop:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %idt_next ]
+  %cond = icmp ult i64 %i, 256
+  br i1 %cond, label %idt_body, label %idt_done
+idt_body:
+  %hp = getelementptr inbounds [256 x ptr], ptr @__rts_idt_handlers, i64 0, i64 %i
+  %h = load ptr, ptr %hp, align 8
+  %ok = icmp ne ptr %h, null
+  br i1 %ok, label %idt_set, label %idt_next
+idt_set:
+  %addr = ptrtoint ptr %h to i64
+  %lo = trunc i64 %addr to i16
+  %shr16 = lshr i64 %addr, 16
+  %mid = trunc i64 %shr16 to i16
+  %shr32 = lshr i64 %addr, 32
+  %hi = trunc i64 %shr32 to i32
+  %ent = getelementptr inbounds [256 x %rts_idt_entry_t], ptr @__rts_idt_table, i64 0, i64 %i
+  %f0 = getelementptr inbounds %rts_idt_entry_t, ptr %ent, i32 0, i32 0
+  store i16 %lo, ptr %f0, align 2
+  %f1 = getelementptr inbounds %rts_idt_entry_t, ptr %ent, i32 0, i32 1
+  store i16 8, ptr %f1, align 2
+  %is_df = icmp eq i64 %i, 8
+  %ist_val = select i1 %is_df, i8 1, i8 0
+  %f2 = getelementptr inbounds %rts_idt_entry_t, ptr %ent, i32 0, i32 2
+  store i8 %ist_val, ptr %f2, align 1
+  %f3 = getelementptr inbounds %rts_idt_entry_t, ptr %ent, i32 0, i32 3
+  store i8 -114, ptr %f3, align 1
+  %f4 = getelementptr inbounds %rts_idt_entry_t, ptr %ent, i32 0, i32 4
+  store i16 %mid, ptr %f4, align 2
+  %f5 = getelementptr inbounds %rts_idt_entry_t, ptr %ent, i32 0, i32 5
+  store i32 %hi, ptr %f5, align 4
+  %f6 = getelementptr inbounds %rts_idt_entry_t, ptr %ent, i32 0, i32 6
+  store i32 0, ptr %f6, align 4
+  br label %idt_next
+idt_next:
+  %i_next = add i64 %i, 1
+  br label %idt_loop, !llvm.loop !0
+idt_done:
+  %idt_base = ptrtoint ptr @__rts_idt_table to i64
+  %idtr_lim = getelementptr inbounds <{{ i16, i64 }}>, ptr @__rts_idtr, i32 0, i32 0
+  store i16 4095, ptr %idtr_lim, align 2
+  %idtr_base = getelementptr inbounds <{{ i16, i64 }}>, ptr @__rts_idtr, i32 0, i32 1
+  store i64 %idt_base, ptr %idtr_base, align 2
+  call void asm sideeffect "lidt ($0)", "r,~{{memory}}"(ptr @__rts_idtr)
+  store volatile i8 1, ptr @__rts_idt_loaded_flag, align 1
+  ret void
+}}
+
+"#
+                ));
+            }
+            BaremetalArch::Aarch64 => {
+                out.push_str(
+                    r#"define internal void @__rts_idt_load() #0 {
+entry:
+  store volatile i8 1, ptr @__rts_idt_loaded_flag, align 1
+  ret void
+}
+
+"#,
+                );
+            }
+            BaremetalArch::UserspaceX86_64 => {}
+        }
+        match arch {
+            BaremetalArch::X86_64 => {
+                out.push_str(
+                    r#"@__rts_task_rsp = internal global [16 x i64] zeroinitializer, align 16
+
+define internal i64 @__rts_prepare_task_stack(i32 %slot, i64 %stack_top, ptr %entry_fn) #0 {
+entry:
+  %bad = icmp uge i32 %slot, 16
+  br i1 %bad, label %fail, label %ok
+ok:
+  %aligned = and i64 %stack_top, -16
+  %entry_addr = ptrtoint ptr %entry_fn to i64
+  %a8 = sub i64 %aligned, 8
+  %p8 = inttoptr i64 %a8 to ptr
+  store i64 0, ptr %p8, align 8
+  %a16 = sub i64 %aligned, 16
+  %p16 = inttoptr i64 %a16 to ptr
+  store i64 %entry_addr, ptr %p16, align 8
+  %a24 = sub i64 %aligned, 24
+  %p24 = inttoptr i64 %a24 to ptr
+  store i64 0, ptr %p24, align 8
+  %a32 = sub i64 %aligned, 32
+  %p32 = inttoptr i64 %a32 to ptr
+  store i64 0, ptr %p32, align 8
+  %a40 = sub i64 %aligned, 40
+  %p40 = inttoptr i64 %a40 to ptr
+  store i64 0, ptr %p40, align 8
+  %a48 = sub i64 %aligned, 48
+  %p48 = inttoptr i64 %a48 to ptr
+  store i64 0, ptr %p48, align 8
+  %a56 = sub i64 %aligned, 56
+  %p56 = inttoptr i64 %a56 to ptr
+  store i64 0, ptr %p56, align 8
+  %a64 = sub i64 %aligned, 64
+  %p64 = inttoptr i64 %a64 to ptr
+  store i64 0, ptr %p64, align 8
+  %a72 = sub i64 %aligned, 72
+  %p72 = inttoptr i64 %a72 to ptr
+  store i64 514, ptr %p72, align 8
+  %s64 = zext i32 %slot to i64
+  %sp_slot = getelementptr inbounds [16 x i64], ptr @__rts_task_rsp, i64 0, i64 %s64
+  store i64 %a72, ptr %sp_slot, align 8
+  ret i64 %a72
+fail:
+  ret i64 0
+}
+
+define internal void @__rts_switch_task(ptr %from_p, ptr %to_p) #1 {
+entry:
+  call void asm sideeffect "pushq %rbx\0Apushq %rbp\0Apushq %r12\0Apushq %r13\0Apushq %r14\0Apushq %r15\0Apushfq\0Amovq %rsp, (%rdi)\0Amovq (%rsi), %rsp\0Apopfq\0Apopq %r15\0Apopq %r14\0Apopq %r13\0Apopq %r12\0Apopq %rbp\0Apopq %rbx\0Aretq", ""()
+  unreachable
+}
+
+define internal void @__rts_cpu_switch_task(i32 %from_slot, i32 %to_slot) #0 {
+entry:
+  %f_bad = icmp uge i32 %from_slot, 16
+  %t_bad = icmp uge i32 %to_slot, 16
+  %same = icmp eq i32 %from_slot, %to_slot
+  %b0 = or i1 %f_bad, %t_bad
+  %bad = or i1 %b0, %same
+  br i1 %bad, label %done, label %do_sw
+do_sw:
+  %f64 = zext i32 %from_slot to i64
+  %t64 = zext i32 %to_slot to i64
+  %fp = getelementptr inbounds [16 x i64], ptr @__rts_task_rsp, i64 0, i64 %f64
+  %tp = getelementptr inbounds [16 x i64], ptr @__rts_task_rsp, i64 0, i64 %t64
+  call void @__rts_switch_task(ptr %fp, ptr %tp)
+  br label %done
+done:
+  ret void
+}
+
+@__rts_syscall_fn_ptr = dso_local global ptr null, align 8
+@__rts_user_rsp_save = dso_local global i64 0, align 8
+@__rts_ring0_return_rsp = dso_local global i64 0, align 8
+@__rts_user_exit_flag = dso_local global i64 0, align 8
+@__rts_active_syscall_frame = dso_local global i64 0, align 8
+
+define internal void @__rts_syscall_entry() #1 {
+entry:
+  call void asm sideeffect "movq %rsp, %gs:8\0Amovq %gs:0, %rsp\0Apushq $$0x1B\0Apushq %gs:8\0Apushq %r11\0Apushq $$0x23\0Apushq %rcx\0Apushq %rax\0Apushq %rbx\0Apushq %rcx\0Apushq %rdx\0Apushq %rsi\0Apushq %rdi\0Apushq %rbp\0Apushq %r8\0Apushq %r9\0Apushq %r10\0Apushq %r11\0Apushq %r12\0Apushq %r13\0Apushq %r14\0Apushq %r15\0Amovq %rsp, %gs:32\0Amovq %rdx, %rcx\0Amovq %rsi, %rdx\0Amovq %rdi, %rsi\0Amovq %rax, %rdi\0Amovq __rts_syscall_fn_ptr(%rip), %rax\0Acallq *%rax\0Acmpq $$0, %gs:24\0Ajne 2f\0Apopq %r15\0Apopq %r14\0Apopq %r13\0Apopq %r12\0Apopq %r11\0Apopq %r10\0Apopq %r9\0Apopq %r8\0Apopq %rbp\0Apopq %rdi\0Apopq %rsi\0Apopq %rdx\0Apopq %rcx\0Apopq %rbx\0Amovq 8(%rsp), %rcx\0Amovq 24(%rsp), %r11\0Apushq %rdx\0Amovq %rcx, %rdx\0Ashrq $$47, %rdx\0Acmpq $$0, %rdx\0Apopq %rdx\0Ajne 3f\0Amovq 32(%rsp), %rsp\0Asysretq\0A3:\0Amovq $$-14, %rax\0A2:\0Amovq $$0, %gs:24\0Amovq %gs:16, %rsp\0Apopfq\0Apopq %r15\0Apopq %r14\0Apopq %r13\0Apopq %r12\0Apopq %rbp\0Apopq %rbx\0Aretq", ""()
+  unreachable
+}
+
+define internal i64 @__rts_syscall_frame_rsp() #0 {
+entry:
+  %v = call i64 asm sideeffect "movq %gs:32, $0", "=r"()
+  ret i64 %v
+}
+
+define internal void @__rts_init_syscall(ptr %handler) #0 {
+entry:
+  store volatile ptr %handler, ptr @__rts_syscall_fn_ptr, align 8
+  store volatile i64 0, ptr @__rts_user_exit_flag, align 8
+  store volatile i64 0, ptr @__rts_user_rsp_save, align 8
+  store volatile i64 0, ptr @__rts_ring0_return_rsp, align 8
+  store volatile i64 0, ptr @__rts_active_syscall_frame, align 8
+  %akt_cur = load volatile i64, ptr @__rts_active_kstack_top, align 8
+  %akt_zero = icmp eq i64 %akt_cur, 0
+  br i1 %akt_zero, label %set_def_akt, label %cont_init
+set_def_akt:
+  %def_kp = getelementptr inbounds [16384 x i8], ptr @__rts_kernel_ring0_stack, i64 0, i64 16384
+  %def_kv = ptrtoint ptr %def_kp to i64
+  store volatile i64 %def_kv, ptr @__rts_active_kstack_top, align 8
+  br label %cont_init
+cont_init:
+  call void asm sideeffect "movl $$0xC0000080, %ecx\0Ardmsr\0Aorl $$1, %eax\0Awrmsr", "~{eax},~{ecx},~{edx},~{memory},~{dirflag},~{fpsr},~{flags}"()
+  call void asm sideeffect "wrmsr", "{ecx},{eax},{edx},~{memory},~{dirflag},~{fpsr},~{flags}"(i32 -1073741695, i32 0, i32 1245192)
+  %lstar = ptrtoint ptr @__rts_syscall_entry to i64
+  %lstar_lo = trunc i64 %lstar to i32
+  %lstar_shr = lshr i64 %lstar, 32
+  %lstar_hi = trunc i64 %lstar_shr to i32
+  call void asm sideeffect "wrmsr", "{ecx},{eax},{edx},~{memory},~{dirflag},~{fpsr},~{flags}"(i32 -1073741694, i32 %lstar_lo, i32 %lstar_hi)
+  call void asm sideeffect "wrmsr", "{ecx},{eax},{edx},~{memory},~{dirflag},~{fpsr},~{flags}"(i32 -1073741692, i32 512, i32 0)
+  ret void
+}
+
+define internal i64 @__rts_enter_ring3(i64 %user_rip, i64 %user_rsp) #1 {
+entry:
+  call void asm sideeffect "pushq %rbx\0Apushq %rbp\0Apushq %r12\0Apushq %r13\0Apushq %r14\0Apushq %r15\0Apushfq\0Amovq %rsp, %gs:16\0Amovq $$0, %gs:24\0Apushq $$0x1B\0Apushq %rsi\0Apushq $$0x202\0Apushq $$0x23\0Apushq %rdi\0Axorl %eax, %eax\0Axorl %ebx, %ebx\0Axorl %ecx, %ecx\0Axorl %edx, %edx\0Axorl %esi, %esi\0Axorl %edi, %edi\0Axorl %ebp, %ebp\0Axorl %r8d, %r8d\0Axorl %r9d, %r9d\0Axorl %r10d, %r10d\0Axorl %r11d, %r11d\0Axorl %r12d, %r12d\0Axorl %r13d, %r13d\0Axorl %r14d, %r14d\0Axorl %r15d, %r15d\0Airetq", ""()
+  unreachable
+}
+
+define internal void @__rts_finish_user_mode() #0 {
+entry:
+  call void asm sideeffect "movq $$1, %gs:24", "~{memory}"()
+  ret void
+}
+
+define internal void @__rts_set_kernel_stack(i64 %top) #0 {
+entry:
+  call void asm sideeffect "movq $0, %gs:0\0Amovq %gs:48, %rax\0Amovq $0, (%rax)", "r,~{rax},~{memory}"(i64 %top)
+  ret void
+}
+
+define internal i64 @__rts_proc_kstack_top(i32 %slot) #0 {
+entry:
+  %ok = icmp ult i32 %slot, 8
+  br i1 %ok, label %per_proc, label %kern_def
+per_proc:
+  %s64 = zext i32 %slot to i64
+  %p = getelementptr inbounds [8 x [8192 x i8]], ptr @__rts_proc_kstacks, i64 0, i64 %s64, i64 8192
+  %v = ptrtoint ptr %p to i64
+  ret i64 %v
+kern_def:
+  %kp = getelementptr inbounds [16384 x i8], ptr @__rts_kernel_ring0_stack, i64 0, i64 16384
+  %kv = ptrtoint ptr %kp to i64
+  ret i64 %kv
+}
+
+define internal i64 @__rts_prepare_user_frame(i32 %slot, i64 %rip, i64 %rsp) #0 {
+entry:
+  %top = call i64 @__rts_proc_kstack_top(i32 %slot)
+  %frame = sub i64 %top, 160
+  %fp = inttoptr i64 %frame to ptr
+  call void @llvm.memset.p0.i64(ptr %fp, i8 0, i64 120, i1 false)
+  %p_rip = getelementptr inbounds i8, ptr %fp, i64 120
+  store i64 %rip, ptr %p_rip, align 8
+  %p_cs = getelementptr inbounds i8, ptr %fp, i64 128
+  store i64 35, ptr %p_cs, align 8
+  %p_rflags = getelementptr inbounds i8, ptr %fp, i64 136
+  store i64 514, ptr %p_rflags, align 8
+  %p_rsp = getelementptr inbounds i8, ptr %fp, i64 144
+  store i64 %rsp, ptr %p_rsp, align 8
+  %p_ss = getelementptr inbounds i8, ptr %fp, i64 152
+  store i64 27, ptr %p_ss, align 8
+  ret i64 %frame
+}
+
+define internal i64 @__rts_run_user_frame(i64 %frame_rsp) #1 {
+entry:
+  call void asm sideeffect "pushq %rbx\0Apushq %rbp\0Apushq %r12\0Apushq %r13\0Apushq %r14\0Apushq %r15\0Apushfq\0Amovq %rsp, %gs:16\0Amovq $$0, %gs:24\0Amovq %rdi, %rsp\0Apopq %r15\0Apopq %r14\0Apopq %r13\0Apopq %r12\0Apopq %r11\0Apopq %r10\0Apopq %r9\0Apopq %r8\0Apopq %rbp\0Apopq %rdi\0Apopq %rsi\0Apopq %rdx\0Apopq %rcx\0Apopq %rbx\0Apopq %rax\0Airetq", ""()
+  unreachable
+}
+
+define internal void @__rts_resume_user_frame(i64 %frame_rsp) #1 {
+entry:
+  call void asm sideeffect "movq %rdi, %rsp\0Apopq %r15\0Apopq %r14\0Apopq %r13\0Apopq %r12\0Apopq %r11\0Apopq %r10\0Apopq %r9\0Apopq %r8\0Apopq %rbp\0Apopq %rdi\0Apopq %rsi\0Apopq %rdx\0Apopq %rcx\0Apopq %rbx\0Apopq %rax\0Airetq", ""()
+  unreachable
+}
+
+"#,
+                );
+            }
+            BaremetalArch::Aarch64 => {
+                out.push_str(
+                    r#"@__rts_task_rsp = internal global [16 x i64] zeroinitializer, align 16
+
+define internal i64 @__rts_prepare_task_stack(i32 %slot, i64 %stack_top, ptr %entry_fn) #0 {
+entry:
+  ret i64 %stack_top
+}
+
+define internal void @__rts_cpu_switch_task(i32 %from_slot, i32 %to_slot) #0 {
+entry:
+  ret void
+}
+
+define internal void @__rts_init_syscall(ptr %handler) #0 {
+entry:
+  ret void
+}
+
+define internal i64 @__rts_enter_ring3(i64 %user_rip, i64 %user_rsp) #0 {
+entry:
+  ret i64 0
+}
+
+define internal void @__rts_finish_user_mode() #0 {
+entry:
+  ret void
+}
+
+define internal void @__rts_set_kernel_stack(i64 %top) #0 {
+entry:
+  ret void
+}
+
+define internal i64 @__rts_proc_kstack_top(i32 %slot) #0 {
+entry:
+  ret i64 0
+}
+
+define internal i64 @__rts_prepare_user_frame(i32 %slot, i64 %rip, i64 %rsp) #0 {
+entry:
+  ret i64 0
+}
+
+define internal i64 @__rts_run_user_frame(i64 %frame_rsp) #0 {
+entry:
+  ret i64 0
+}
+
+define internal void @__rts_resume_user_frame(i64 %frame_rsp) #0 {
+entry:
+  ret void
+}
+
+define internal i64 @__rts_syscall_frame_rsp() #0 {
+entry:
+  ret i64 0
+}
+
+"#,
+                );
+            }
+            BaremetalArch::UserspaceX86_64 => {}
+        }
+        out.push_str(
+            r#"define internal void @__rts_zero_phys_page(i64 %hhdm, i64 %phys) #0 {
+entry:
+  %va = add i64 %hhdm, %phys
+  %base = inttoptr i64 %va to ptr
+  br label %cond
+cond:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %ok = icmp ult i64 %i, 512
+  br i1 %ok, label %body, label %done
+body:
+  %gep = getelementptr inbounds i64, ptr %base, i64 %i
+  store volatile i64 0, ptr %gep, align 8
+  %i1 = add i64 %i, 1
+  br label %cond, !llvm.loop !0
+done:
+  ret void
+}
+
+define dso_local ptr @memcpy(ptr %dest, ptr %src, i64 %n) #0 {
+entry:
+  br label %cond
+cond:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %ok = icmp ult i64 %i, %n
+  br i1 %ok, label %body, label %done
+body:
+  %sp = getelementptr inbounds i8, ptr %src, i64 %i
+  %b = load i8, ptr %sp, align 1
+  %dp = getelementptr inbounds i8, ptr %dest, i64 %i
+  store i8 %b, ptr %dp, align 1
+  %i1 = add i64 %i, 1
+  br label %cond, !llvm.loop !0
+done:
+  ret ptr %dest
+}
+
+define dso_local ptr @memset(ptr %s, i32 %c, i64 %n) #0 {
+entry:
+  %b = trunc i32 %c to i8
+  br label %cond
+cond:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %ok = icmp ult i64 %i, %n
+  br i1 %ok, label %body, label %done
+body:
+  %dp = getelementptr inbounds i8, ptr %s, i64 %i
+  store i8 %b, ptr %dp, align 1
+  %i1 = add i64 %i, 1
+  br label %cond, !llvm.loop !0
+done:
+  ret ptr %s
+}
+
+define dso_local ptr @memmove(ptr %dest, ptr %src, i64 %n) #0 {
+entry:
+  %fwd = icmp ult ptr %dest, %src
+  br i1 %fwd, label %fwd_cond, label %bwd_cond
+fwd_cond:
+  %i = phi i64 [ 0, %entry ], [ %i1, %fwd_body ]
+  %f_ok = icmp ult i64 %i, %n
+  br i1 %f_ok, label %fwd_body, label %done
+fwd_body:
+  %f_sp = getelementptr inbounds i8, ptr %src, i64 %i
+  %f_b = load i8, ptr %f_sp, align 1
+  %f_dp = getelementptr inbounds i8, ptr %dest, i64 %i
+  store i8 %f_b, ptr %f_dp, align 1
+  %i1 = add i64 %i, 1
+  br label %fwd_cond, !llvm.loop !0
+bwd_cond:
+  %rem = phi i64 [ %n, %entry ], [ %rem1, %bwd_body ]
+  %b_ok = icmp ugt i64 %rem, 0
+  br i1 %b_ok, label %bwd_body, label %done
+bwd_body:
+  %rem1 = sub i64 %rem, 1
+  %b_sp = getelementptr inbounds i8, ptr %src, i64 %rem1
+  %b_b = load i8, ptr %b_sp, align 1
+  %b_dp = getelementptr inbounds i8, ptr %dest, i64 %rem1
+  store i8 %b_b, ptr %b_dp, align 1
+  br label %bwd_cond, !llvm.loop !0
+done:
+  ret ptr %dest
+}
+
+define dso_local i32 @memcmp(ptr %s1, ptr %s2, i64 %n) #0 {
+entry:
+  br label %cond
+cond:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %ok = icmp ult i64 %i, %n
+  br i1 %ok, label %body, label %eq_ret
+body:
+  %p1 = getelementptr inbounds i8, ptr %s1, i64 %i
+  %p2 = getelementptr inbounds i8, ptr %s2, i64 %i
+  %a = load i8, ptr %p1, align 1
+  %b = load i8, ptr %p2, align 1
+  %ne = icmp ne i8 %a, %b
+  br i1 %ne, label %diff_ret, label %next
+next:
+  %i1 = add i64 %i, 1
+  br label %cond, !llvm.loop !0
+diff_ret:
+  %a32 = zext i8 %a to i32
+  %b32 = zext i8 %b to i32
+  %d = sub i32 %a32, %b32
+  ret i32 %d
+eq_ret:
+  ret i32 0
+}
+
+"#,
+        );
+    }
+
     fn hal_cap_llvm_struct_ty(kind: &CapabilityKind) -> &'static str {
         match kind {
             CapabilityKind::WindowHost => "%rts_window_host_t",
@@ -4462,6 +7153,7 @@ done:
             CapabilityKind::Network => "%rts_network_socket_t",
             CapabilityKind::Clock => "%rts_monotonic_clock_t",
             CapabilityKind::ScopedArena(_) | CapabilityKind::ReadScopedArena(_) => "%rts_arena_t",
+            CapabilityKind::Framebuffer => "%rts_framebuffer_t",
             _ => "i64",
         }
     }
@@ -4471,6 +7163,7 @@ done:
         ctx: &mut LlvmLoweringCtx,
         kind: &CapabilityKind,
         cap_ptr: &str,
+        base_addr: u64,
         method: &str,
         args: &[Expr],
     ) -> Option<(String, String)> {
@@ -5221,6 +7914,743 @@ done:
                     r, cap_ptr
                 ));
                 Some((r, "float".to_string()))
+            }
+            (CapabilityKind::PortIO, "out_u8") if args.len() == 2 => {
+                let (ov, ot) = Self::lower_expr(out, &args[0], ctx, Some("i16"));
+                let oc = Self::coerce_scalar(out, ctx, &ov, &ot, "i16");
+                let port = ctx.next_reg();
+                out.push_str(&format!("  {} = add i16 {}, {}\n", port, base_addr as u16, oc));
+                let (vv, vt) = Self::lower_expr(out, &args[1], ctx, Some("i8"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i8");
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    let p64 = ctx.next_reg();
+                    out.push_str(&format!("  {} = zext i16 {} to i64\n", p64, port));
+                    let ap = ctx.next_reg();
+                    out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", ap, p64));
+                    out.push_str(&format!("  store volatile i8 {}, ptr {}, align 1\n", vc, ap));
+                } else {
+                    out.push_str(&format!(
+                        "  call void asm sideeffect \"outb $0, $1\", \"{{al}},{{dx}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i8 {}, i16 {})\n",
+                        vc, port
+                    ));
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::PortIO, "in_u8") if args.len() == 1 => {
+                let (ov, ot) = Self::lower_expr(out, &args[0], ctx, Some("i16"));
+                let oc = Self::coerce_scalar(out, ctx, &ov, &ot, "i16");
+                let port = ctx.next_reg();
+                out.push_str(&format!("  {} = add i16 {}, {}\n", port, base_addr as u16, oc));
+                let r = ctx.next_reg();
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    let p64 = ctx.next_reg();
+                    out.push_str(&format!("  {} = zext i16 {} to i64\n", p64, port));
+                    let ap = ctx.next_reg();
+                    out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", ap, p64));
+                    out.push_str(&format!("  {} = load volatile i8, ptr {}, align 1\n", r, ap));
+                } else {
+                    out.push_str(&format!(
+                        "  {} = call i8 asm sideeffect \"inb $1, $0\", \"={{al}},{{dx}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i16 {})\n",
+                        r, port
+                    ));
+                }
+                Some((r, "i8".to_string()))
+            }
+            (CapabilityKind::PortIO, "out_u16") if args.len() == 2 => {
+                let (ov, ot) = Self::lower_expr(out, &args[0], ctx, Some("i16"));
+                let oc = Self::coerce_scalar(out, ctx, &ov, &ot, "i16");
+                let port = ctx.next_reg();
+                out.push_str(&format!("  {} = add i16 {}, {}\n", port, base_addr as u16, oc));
+                let (vv, vt) = Self::lower_expr(out, &args[1], ctx, Some("i16"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i16");
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    let p64 = ctx.next_reg();
+                    out.push_str(&format!("  {} = zext i16 {} to i64\n", p64, port));
+                    let ap = ctx.next_reg();
+                    out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", ap, p64));
+                    out.push_str(&format!("  store volatile i16 {}, ptr {}, align 2\n", vc, ap));
+                } else {
+                    out.push_str(&format!(
+                        "  call void asm sideeffect \"outw $0, $1\", \"{{ax}},{{dx}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i16 {}, i16 {})\n",
+                        vc, port
+                    ));
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::PortIO, "in_u16") if args.len() == 1 => {
+                let (ov, ot) = Self::lower_expr(out, &args[0], ctx, Some("i16"));
+                let oc = Self::coerce_scalar(out, ctx, &ov, &ot, "i16");
+                let port = ctx.next_reg();
+                out.push_str(&format!("  {} = add i16 {}, {}\n", port, base_addr as u16, oc));
+                let r = ctx.next_reg();
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    let p64 = ctx.next_reg();
+                    out.push_str(&format!("  {} = zext i16 {} to i64\n", p64, port));
+                    let ap = ctx.next_reg();
+                    out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", ap, p64));
+                    out.push_str(&format!("  {} = load volatile i16, ptr {}, align 2\n", r, ap));
+                } else {
+                    out.push_str(&format!(
+                        "  {} = call i16 asm sideeffect \"inw $1, $0\", \"={{ax}},{{dx}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i16 {})\n",
+                        r, port
+                    ));
+                }
+                Some((r, "i16".to_string()))
+            }
+            (CapabilityKind::PortIO, "out_u32") if args.len() == 2 => {
+                let (ov, ot) = Self::lower_expr(out, &args[0], ctx, Some("i16"));
+                let oc = Self::coerce_scalar(out, ctx, &ov, &ot, "i16");
+                let port = ctx.next_reg();
+                out.push_str(&format!("  {} = add i16 {}, {}\n", port, base_addr as u16, oc));
+                let (vv, vt) = Self::lower_expr(out, &args[1], ctx, Some("i32"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i32");
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    let p64 = ctx.next_reg();
+                    out.push_str(&format!("  {} = zext i16 {} to i64\n", p64, port));
+                    let ap = ctx.next_reg();
+                    out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", ap, p64));
+                    out.push_str(&format!("  store volatile i32 {}, ptr {}, align 4\n", vc, ap));
+                } else {
+                    out.push_str(&format!(
+                        "  call void asm sideeffect \"outl $0, $1\", \"{{eax}},{{dx}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i32 {}, i16 {})\n",
+                        vc, port
+                    ));
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::PortIO, "in_u32") if args.len() == 1 => {
+                let (ov, ot) = Self::lower_expr(out, &args[0], ctx, Some("i16"));
+                let oc = Self::coerce_scalar(out, ctx, &ov, &ot, "i16");
+                let port = ctx.next_reg();
+                out.push_str(&format!("  {} = add i16 {}, {}\n", port, base_addr as u16, oc));
+                let r = ctx.next_reg();
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    let p64 = ctx.next_reg();
+                    out.push_str(&format!("  {} = zext i16 {} to i64\n", p64, port));
+                    let ap = ctx.next_reg();
+                    out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", ap, p64));
+                    out.push_str(&format!("  {} = load volatile i32, ptr {}, align 4\n", r, ap));
+                } else {
+                    out.push_str(&format!(
+                        "  {} = call i32 asm sideeffect \"inl $1, $0\", \"={{eax}},{{dx}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i16 {})\n",
+                        r, port
+                    ));
+                }
+                Some((r, "i32".to_string()))
+            }
+            (
+                CapabilityKind::MmioRegion,
+                "read_u8_volatile" | "read_u32_volatile" | "read_u64_volatile",
+            ) if args.len() == 1 => {
+                let (ov, ot) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let oc = Self::coerce_scalar(out, ctx, &ov, &ot, "i64");
+                let addr = ctx.next_reg();
+                out.push_str(&format!("  {} = add i64 {}, {}\n", addr, base_addr, oc));
+                let ptr_r = ctx.next_reg();
+                out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", ptr_r, addr));
+                let (ty, align) = match method {
+                    "read_u8_volatile" => ("i8", 1),
+                    "read_u64_volatile" => ("i64", 8),
+                    _ => ("i32", 4),
+                };
+                let r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {} = load volatile {}, ptr {}, align {}\n",
+                    r, ty, ptr_r, align
+                ));
+                Some((r, ty.to_string()))
+            }
+            (
+                CapabilityKind::MmioRegion,
+                "write_u8_volatile" | "write_u32_volatile" | "write_u64_volatile",
+            ) if args.len() == 2 => {
+                let (ov, ot) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let oc = Self::coerce_scalar(out, ctx, &ov, &ot, "i64");
+                let addr = ctx.next_reg();
+                out.push_str(&format!("  {} = add i64 {}, {}\n", addr, base_addr, oc));
+                let ptr_r = ctx.next_reg();
+                out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", ptr_r, addr));
+                let (ty, align) = match method {
+                    "write_u8_volatile" => ("i8", 1),
+                    "write_u64_volatile" => ("i64", 8),
+                    _ => ("i32", 4),
+                };
+                let (vv, vt) = Self::lower_expr(out, &args[1], ctx, Some(ty));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, ty);
+                out.push_str(&format!(
+                    "  store volatile {} {}, ptr {}, align {}\n",
+                    ty, vc, ptr_r, align
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "cli") => {
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str("  call void asm sideeffect \"msr daifset, #15\", \"~{memory}\"()\n");
+                } else {
+                    out.push_str("  call void asm sideeffect \"cli\", \"~{memory},~{dirflag},~{fpsr},~{flags}\"()\n");
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "sti") => {
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str("  call void asm sideeffect \"msr daifclr, #15\", \"~{memory}\"()\n");
+                } else {
+                    out.push_str("  call void asm sideeffect \"sti\", \"~{memory},~{dirflag},~{fpsr},~{flags}\"()\n");
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "hlt") => {
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str("  call void asm sideeffect \"wfi\", \"~{memory}\"()\n");
+                } else {
+                    out.push_str("  call void asm sideeffect \"hlt\", \"~{memory},~{dirflag},~{fpsr},~{flags}\"()\n");
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "breakpoint") => {
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str("  call void asm sideeffect \"brk #0\", \"~{memory}\"()\n");
+                } else {
+                    out.push_str("  call void asm sideeffect \"int3\", \"~{memory}\"()\n");
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "barrier") => {
+                out.push_str("  call void asm sideeffect \"\", \"~{memory}\"()\n");
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "prepare_task_stack") if args.len() == 3 => {
+                let (sv, st) = Self::lower_expr(out, &args[0], ctx, Some("i32"));
+                let sc = Self::coerce_scalar(out, ctx, &sv, &st, "i32");
+                let (tv, tt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let tc = Self::coerce_scalar(out, ctx, &tv, &tt, "i64");
+                let entry_sym = if let Expr::Ident(fname, _) = &args[2] {
+                    ctx.task_entry_syms
+                        .get(fname)
+                        .cloned()
+                        .unwrap_or_else(|| format!("@__rts_task_entry_{}_{}", ctx.mod_prefix, fname))
+                } else {
+                    "null".to_string()
+                };
+                let r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {} = call i64 @__rts_prepare_task_stack(i32 {}, i64 {}, ptr {})\n",
+                    r, sc, tc, entry_sym
+                ));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "switch_task") if args.len() == 2 => {
+                let (fv, ft) = Self::lower_expr(out, &args[0], ctx, Some("i32"));
+                let fc = Self::coerce_scalar(out, ctx, &fv, &ft, "i32");
+                let (tv, tt) = Self::lower_expr(out, &args[1], ctx, Some("i32"));
+                let tc = Self::coerce_scalar(out, ctx, &tv, &tt, "i32");
+                out.push_str(&format!(
+                    "  call void @__rts_cpu_switch_task(i32 {}, i32 {})\n",
+                    fc, tc
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "init_syscall") if args.len() == 1 => {
+                let entry_sym = if let Expr::Ident(fname, _) = &args[0] {
+                    ctx.syscall_entry_syms
+                        .get(fname)
+                        .cloned()
+                        .unwrap_or_else(|| format!("@__rts_syscall_tramp_{}_{}", ctx.mod_prefix, fname))
+                } else {
+                    "null".to_string()
+                };
+                out.push_str(&format!("  call void @__rts_init_syscall(ptr {})\n", entry_sym));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "enter_user_mode") if args.len() == 2 => {
+                let (rv, rt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let rc = Self::coerce_scalar(out, ctx, &rv, &rt, "i64");
+                let (sv, st) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let sc = Self::coerce_scalar(out, ctx, &sv, &st, "i64");
+                let res = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {} = call i64 @__rts_enter_ring3(i64 {}, i64 {})\n",
+                    res, rc, sc
+                ));
+                Some((res, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "finish_user_mode") => {
+                out.push_str("  call void @__rts_finish_user_mode()\n");
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "set_kernel_stack") if args.len() == 1 => {
+                let (tv, tt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let tc = Self::coerce_scalar(out, ctx, &tv, &tt, "i64");
+                out.push_str(&format!("  call void @__rts_set_kernel_stack(i64 {})\n", tc));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "proc_kstack_top") if args.len() == 1 => {
+                let (sv, st) = Self::lower_expr(out, &args[0], ctx, Some("i32"));
+                let sc = Self::coerce_scalar(out, ctx, &sv, &st, "i32");
+                let r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {} = call i64 @__rts_proc_kstack_top(i32 {})\n",
+                    r, sc
+                ));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "prepare_user_frame") if args.len() == 3 => {
+                let (sv, st) = Self::lower_expr(out, &args[0], ctx, Some("i32"));
+                let sc = Self::coerce_scalar(out, ctx, &sv, &st, "i32");
+                let (rv, rt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let rc = Self::coerce_scalar(out, ctx, &rv, &rt, "i64");
+                let (uv, ut) = Self::lower_expr(out, &args[2], ctx, Some("i64"));
+                let uc = Self::coerce_scalar(out, ctx, &uv, &ut, "i64");
+                let r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {} = call i64 @__rts_prepare_user_frame(i32 {}, i64 {}, i64 {})\n",
+                    r, sc, rc, uc
+                ));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "run_user_frame") if args.len() == 1 => {
+                let (fv, ft) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let fc = Self::coerce_scalar(out, ctx, &fv, &ft, "i64");
+                let r = ctx.next_reg();
+                out.push_str(&format!("  {} = call i64 @__rts_run_user_frame(i64 {})\n", r, fc));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "resume_user_frame") if args.len() == 1 => {
+                let (fv, ft) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let fc = Self::coerce_scalar(out, ctx, &fv, &ft, "i64");
+                out.push_str(&format!("  call void @__rts_resume_user_frame(i64 {})\n", fc));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "syscall_frame_rsp") => {
+                let r = ctx.next_reg();
+                out.push_str(&format!("  {} = call i64 @__rts_syscall_frame_rsp()\n", r));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "read_cr2") => {
+                let r = ctx.next_reg();
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str(&format!(
+                        "  {} = call i64 asm sideeffect \"mrs $0, far_el1\", \"=r\"()\n",
+                        r
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  {} = call i64 asm sideeffect \"mov %cr2, $0\", \"=r,~{{dirflag}},~{{fpsr}},~{{flags}}\"()\n",
+                        r
+                    ));
+                }
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "read_cr3") => {
+                let r = ctx.next_reg();
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str(&format!(
+                        "  {} = call i64 asm sideeffect \"mrs $0, ttbr0_el1\", \"=r\"()\n",
+                        r
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  {} = call i64 asm sideeffect \"mov %cr3, $0\", \"=r,~{{dirflag}},~{{fpsr}},~{{flags}}\"()\n",
+                        r
+                    ));
+                }
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "rdtsc") => {
+                let r = ctx.next_reg();
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str(&format!(
+                        "  {} = call i64 asm sideeffect \"mrs $0, cntvct_el0\", \"=r\"()\n",
+                        r
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  {} = call i64 asm sideeffect \"rdtsc\\0Ashl $$32, %rdx\\0Aor %rdx, $0\", \"={{rax}},~{{rdx}},~{{dirflag}},~{{fpsr}},~{{flags}}\"()\n",
+                        r
+                    ));
+                }
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "read_msr") if args.len() == 1 => {
+                let (mv, mt) = Self::lower_expr(out, &args[0], ctx, Some("i32"));
+                let mc = Self::coerce_scalar(out, ctx, &mv, &mt, "i32");
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    Some(("0".to_string(), "i64".to_string()))
+                } else {
+                    let res = ctx.next_reg();
+                    let lo32 = ctx.next_reg();
+                    let hi32 = ctx.next_reg();
+                    let lo64 = ctx.next_reg();
+                    let hi64 = ctx.next_reg();
+                    let hi_sh = ctx.next_reg();
+                    let val = ctx.next_reg();
+                    out.push_str(&format!(
+                        "  {res} = call {{ i32, i32 }} asm sideeffect \"rdmsr\", \"={{ax}},={{dx}},{{cx}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i32 {mc})\n\
+  {lo32} = extractvalue {{ i32, i32 }} {res}, 0\n\
+  {hi32} = extractvalue {{ i32, i32 }} {res}, 1\n\
+  {lo64} = zext i32 {lo32} to i64\n\
+  {hi64} = zext i32 {hi32} to i64\n\
+  {hi_sh} = shl i64 {hi64}, 32\n\
+  {val} = or i64 {lo64}, {hi_sh}\n"
+                    ));
+                    Some((val, "i64".to_string()))
+                }
+            }
+            (CapabilityKind::CpuControl, "write_msr") if args.len() == 2 => {
+                let (mv, mt) = Self::lower_expr(out, &args[0], ctx, Some("i32"));
+                let mc = Self::coerce_scalar(out, ctx, &mv, &mt, "i32");
+                let (vv, vt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i64");
+                if ctx.baremetal_arch != Some(BaremetalArch::Aarch64) {
+                    let lo32 = ctx.next_reg();
+                    let hi64 = ctx.next_reg();
+                    let hi32 = ctx.next_reg();
+                    out.push_str(&format!(
+                        "  {lo32} = trunc i64 {vc} to i32\n\
+  {hi64} = lshr i64 {vc}, 32\n\
+  {hi32} = trunc i64 {hi64} to i32\n\
+  call void asm sideeffect \"wrmsr\", \"{{cx}},{{ax}},{{dx}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i32 {mc}, i32 {lo32}, i32 {hi32})\n"
+                    ));
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::CpuControl, "atomic_cmpxchg_u64") if args.len() == 3 => {
+                let (av, at) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let ac = Self::coerce_scalar(out, ctx, &av, &at, "i64");
+                let (ev, et) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let ec = Self::coerce_scalar(out, ctx, &ev, &et, "i64");
+                let (dv, dt) = Self::lower_expr(out, &args[2], ctx, Some("i64"));
+                let dc = Self::coerce_scalar(out, ctx, &dv, &dt, "i64");
+                let p = ctx.next_reg();
+                let res = ctx.next_reg();
+                let ok1 = ctx.next_reg();
+                let ok64 = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {p} = inttoptr i64 {ac} to ptr\n\
+  {res} = cmpxchg ptr {p}, i64 {ec}, i64 {dc} seq_cst seq_cst\n\
+  {ok1} = extractvalue {{ i64, i1 }} {res}, 1\n\
+  {ok64} = zext i1 {ok1} to i64\n"
+                ));
+                Some((ok64, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "smp_mailbox_addr") => {
+                let r = ctx.next_reg();
+                out.push_str(&format!("  {r} = ptrtoint ptr @__rts_smp_mailbox to i64\n"));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "smp_ap_entry_addr") => {
+                let r = ctx.next_reg();
+                out.push_str(&format!("  {r} = ptrtoint ptr @__rts_ap_trampoline to i64\n"));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "current_cpu_id") => {
+                let r = ctx.next_reg();
+                out.push_str(&format!("  {r} = call i64 asm sideeffect \"movq %gs:40, $0\", \"=r\"()\n"));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::CpuControl, "smp_ring3_cfg_addr") => {
+                let r = ctx.next_reg();
+                out.push_str(&format!("  {r} = ptrtoint ptr @__rts_smp_ring3_cfg to i64\n"));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "current_root_phys" | "read_cr3") => {
+                let r = ctx.next_reg();
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str(&format!(
+                        "  {} = call i64 asm sideeffect \"mrs $0, ttbr0_el1\", \"=r\"()\n",
+                        r
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  {} = call i64 asm sideeffect \"mov %cr3, $0\", \"=r,~{{dirflag}},~{{fpsr}},~{{flags}}\"()\n",
+                        r
+                    ));
+                }
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "switch_root_phys") if args.len() == 1 => {
+                let (pv, pt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let pc = Self::coerce_scalar(out, ctx, &pv, &pt, "i64");
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str(&format!(
+                        "  call void asm sideeffect \"msr ttbr0_el1, $0\\0Aisb\", \"r,~{{memory}}\"(i64 {})\n",
+                        pc
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  call void asm sideeffect \"mov $0, %cr3\", \"r,~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 {})\n",
+                        pc
+                    ));
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "invlpg") if args.len() == 1 => {
+                let (vv, vt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i64");
+                if ctx.baremetal_arch == Some(BaremetalArch::Aarch64) {
+                    out.push_str(&format!(
+                        "  call void asm sideeffect \"tlbi vaae1is, $0\\0Adsb ish\\0Aisb\", \"r,~{{memory}}\"(i64 {})\n",
+                        vc
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  call void asm sideeffect \"invlpg ($0)\", \"r,~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 {})\n",
+                        vc
+                    ));
+                }
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "read_phys_u64") if args.len() == 2 => {
+                let (hv, ht) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let hc = Self::coerce_scalar(out, ctx, &hv, &ht, "i64");
+                let (pv, pt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let pc = Self::coerce_scalar(out, ctx, &pv, &pt, "i64");
+                let va = ctx.next_reg();
+                let ptr_r = ctx.next_reg();
+                let r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {va} = add i64 {hc}, {pc}\n\
+  {ptr_r} = inttoptr i64 {va} to ptr\n\
+  {r} = load volatile i64, ptr {ptr_r}, align 8\n"
+                ));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "write_phys_u64") if args.len() == 3 => {
+                let (hv, ht) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let hc = Self::coerce_scalar(out, ctx, &hv, &ht, "i64");
+                let (pv, pt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let pc = Self::coerce_scalar(out, ctx, &pv, &pt, "i64");
+                let (vv, vt) = Self::lower_expr(out, &args[2], ctx, Some("i64"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i64");
+                let va = ctx.next_reg();
+                let ptr_r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {va} = add i64 {hc}, {pc}\n\
+  {ptr_r} = inttoptr i64 {va} to ptr\n\
+  store volatile i64 {vc}, ptr {ptr_r}, align 8\n"
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "zero_phys_page") if args.len() == 2 => {
+                let (hv, ht) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let hc = Self::coerce_scalar(out, ctx, &hv, &ht, "i64");
+                let (pv, pt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let pc = Self::coerce_scalar(out, ctx, &pv, &pt, "i64");
+                out.push_str(&format!(
+                    "  call void @__rts_zero_phys_page(i64 {hc}, i64 {pc})\n"
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "read_virt_u64") if args.len() == 1 => {
+                let (vv, vt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i64");
+                let ptr_r = ctx.next_reg();
+                let r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {ptr_r} = inttoptr i64 {vc} to ptr\n\
+  {r} = load volatile i64, ptr {ptr_r}, align 8\n"
+                ));
+                Some((r, "i64".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "write_virt_u64") if args.len() == 2 => {
+                let (vv, vt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i64");
+                let (wv, wt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let wc = Self::coerce_scalar(out, ctx, &wv, &wt, "i64");
+                let ptr_r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {ptr_r} = inttoptr i64 {vc} to ptr\n\
+  store volatile i64 {wc}, ptr {ptr_r}, align 8\n"
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "read_virt_u8") if args.len() == 1 => {
+                let (vv, vt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i64");
+                let ptr_r = ctx.next_reg();
+                let r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {ptr_r} = inttoptr i64 {vc} to ptr\n\
+  {r} = load volatile i8, ptr {ptr_r}, align 1\n"
+                ));
+                Some((r, "i8".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "read_phys_u8") if args.len() == 2 => {
+                let (hv, ht) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let hc = Self::coerce_scalar(out, ctx, &hv, &ht, "i64");
+                let (pv, pt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let pc = Self::coerce_scalar(out, ctx, &pv, &pt, "i64");
+                let va = ctx.next_reg();
+                let ptr_r = ctx.next_reg();
+                let r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {va} = add i64 {hc}, {pc}\n\
+  {ptr_r} = inttoptr i64 {va} to ptr\n\
+  {r} = load volatile i8, ptr {ptr_r}, align 1\n"
+                ));
+                Some((r, "i8".to_string()))
+            }
+            (CapabilityKind::PageTableRoot, "write_phys_u8") if args.len() == 3 => {
+                let (hv, ht) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let hc = Self::coerce_scalar(out, ctx, &hv, &ht, "i64");
+                let (pv, pt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let pc = Self::coerce_scalar(out, ctx, &pv, &pt, "i64");
+                let (vv, vt) = Self::lower_expr(out, &args[2], ctx, Some("i8"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i8");
+                let va = ctx.next_reg();
+                let ptr_r = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {va} = add i64 {hc}, {pc}\n\
+  {ptr_r} = inttoptr i64 {va} to ptr\n\
+  store volatile i8 {vc}, ptr {ptr_r}, align 1\n"
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::UserSyscall, "write") if args.len() == 1 => {
+                let (mv, mt) = Self::lower_expr(out, &args[0], ctx, Some("ptr"));
+                let mc = Self::coerce_scalar(out, ctx, &mv, &mt, "ptr");
+                let len_r = ctx.next_reg();
+                let ptr_i = ctx.next_reg();
+                let res = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {len_r} = call i64 @__rts_str_len(ptr {mc})\n\
+  {ptr_i} = ptrtoint ptr {mc} to i64\n\
+  {res} = call i64 asm sideeffect \"syscall\", \"={{rax}},{{rax}},{{rdi}},{{rsi}},{{rdx}},~{{rcx}},~{{r11}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 1, i64 {ptr_i}, i64 {len_r}, i64 0)\n"
+                ));
+                Some((res, "i64".to_string()))
+            }
+            (CapabilityKind::UserSyscall, "write_raw") if args.len() == 2 => {
+                let (av, at) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let ac = Self::coerce_scalar(out, ctx, &av, &at, "i64");
+                let (lv, lt) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let lc = Self::coerce_scalar(out, ctx, &lv, &lt, "i64");
+                let res = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {res} = call i64 asm sideeffect \"syscall\", \"={{rax}},{{rax}},{{rdi}},{{rsi}},{{rdx}},~{{rcx}},~{{r11}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 1, i64 {ac}, i64 {lc}, i64 0)\n"
+                ));
+                Some((res, "i64".to_string()))
+            }
+            (CapabilityKind::UserSyscall, "get_ticks") => {
+                let res = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {res} = call i64 asm sideeffect \"syscall\", \"={{rax}},{{rax}},{{rdi}},{{rsi}},{{rdx}},~{{rcx}},~{{r11}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 2, i64 0, i64 0, i64 0)\n"
+                ));
+                Some((res, "i64".to_string()))
+            }
+            (CapabilityKind::UserSyscall, "get_pid") => {
+                let res = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {res} = call i64 asm sideeffect \"syscall\", \"={{rax}},{{rax}},{{rdi}},{{rsi}},{{rdx}},~{{rcx}},~{{r11}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 3, i64 0, i64 0, i64 0)\n"
+                ));
+                Some((res, "i64".to_string()))
+            }
+            (CapabilityKind::UserSyscall, "exit") if args.len() == 1 => {
+                let (cv, ct) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let cc = Self::coerce_scalar(out, ctx, &cv, &ct, "i64");
+                out.push_str(&format!(
+                    "  call void asm sideeffect \"syscall\", \"{{rax}},{{rdi}},{{rsi}},{{rdx}},~{{rcx}},~{{r11}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 60, i64 {cc}, i64 0, i64 0)\n"
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::UserSyscall, "call") if args.len() == 4 => {
+                let (nv, nt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let nc = Self::coerce_scalar(out, ctx, &nv, &nt, "i64");
+                let (a0v, a0t) = Self::lower_expr(out, &args[1], ctx, Some("i64"));
+                let a0c = Self::coerce_scalar(out, ctx, &a0v, &a0t, "i64");
+                let (a1v, a1t) = Self::lower_expr(out, &args[2], ctx, Some("i64"));
+                let a1c = Self::coerce_scalar(out, ctx, &a1v, &a1t, "i64");
+                let (a2v, a2t) = Self::lower_expr(out, &args[3], ctx, Some("i64"));
+                let a2c = Self::coerce_scalar(out, ctx, &a2v, &a2t, "i64");
+                let res = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {res} = call i64 asm sideeffect \"syscall\", \"={{rax}},{{rax}},{{rdi}},{{rsi}},{{rdx}},~{{rcx}},~{{r11}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 {nc}, i64 {a0c}, i64 {a1c}, i64 {a2c})\n"
+                ));
+                Some((res, "i64".to_string()))
+            }
+            (CapabilityKind::UserSyscall, "call_str") if args.len() == 3 => {
+                let (nv, nt) = Self::lower_expr(out, &args[0], ctx, Some("i64"));
+                let nc = Self::coerce_scalar(out, ctx, &nv, &nt, "i64");
+                let (sv, st) = Self::lower_expr(out, &args[1], ctx, Some("ptr"));
+                let sc = Self::coerce_scalar(out, ctx, &sv, &st, "ptr");
+                let (a2v, a2t) = Self::lower_expr(out, &args[2], ctx, Some("i64"));
+                let a2c = Self::coerce_scalar(out, ctx, &a2v, &a2t, "i64");
+                let len_r = ctx.next_reg();
+                let ptr_i = ctx.next_reg();
+                let res = ctx.next_reg();
+                out.push_str(&format!(
+                    "  {len_r} = call i64 @__rts_str_len(ptr {sc})\n\
+  {ptr_i} = ptrtoint ptr {sc} to i64\n\
+  {res} = call i64 asm sideeffect \"syscall\", \"={{rax}},{{rax}},{{rdi}},{{rsi}},{{rdx}},~{{rcx}},~{{r11}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i64 {nc}, i64 {ptr_i}, i64 {len_r}, i64 {a2c})\n"
+                ));
+                Some((res, "i64".to_string()))
+            }
+            (CapabilityKind::InterruptTable, "register_handler") if args.len() == 2 => {
+                let (vv, vt) = Self::lower_expr(out, &args[0], ctx, Some("i8"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i8");
+                let h_sym = if let Expr::Ident(hname, _) = &args[1] {
+                    ctx.interrupt_handler_syms
+                        .get(hname)
+                        .cloned()
+                        .unwrap_or_else(|| format!("@{}_{}", ctx.mod_prefix, hname))
+                } else {
+                    "null".to_string()
+                };
+                out.push_str(&format!(
+                    "  call void @__rts_idt_register(i8 {}, ptr {})\n",
+                    vc, h_sym
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::InterruptTable, "register_preempt_handler") if args.len() == 2 => {
+                let (vv, vt) = Self::lower_expr(out, &args[0], ctx, Some("i8"));
+                let vc = Self::coerce_scalar(out, ctx, &vv, &vt, "i8");
+                let h_sym = if let Expr::Ident(hname, _) = &args[1] {
+                    ctx.preempt_handler_syms
+                        .get(hname)
+                        .cloned()
+                        .unwrap_or_else(|| format!("@__rts_preempt_isr_{}_{}", ctx.mod_prefix, hname))
+                } else {
+                    "null".to_string()
+                };
+                out.push_str(&format!(
+                    "  call void @__rts_idt_register(i8 {}, ptr {})\n",
+                    vc, h_sym
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::InterruptTable, "load") => {
+                out.push_str("  call void @__rts_idt_load()\n");
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::Framebuffer, "put_pixel") if args.len() == 3 => {
+                let (xv, xt) = Self::lower_expr(out, &args[0], ctx, Some("i32"));
+                let xc = Self::coerce_scalar(out, ctx, &xv, &xt, "i32");
+                let (yv, yt) = Self::lower_expr(out, &args[1], ctx, Some("i32"));
+                let yc = Self::coerce_scalar(out, ctx, &yv, &yt, "i32");
+                let (cv, ct) = Self::lower_expr(out, &args[2], ctx, Some("i32"));
+                let cc = Self::coerce_scalar(out, ctx, &cv, &ct, "i32");
+                out.push_str(&format!(
+                    "  call void @__rts_fb_put_pixel(ptr {}, i32 {}, i32 {}, i32 {})\n",
+                    cap_ptr, xc, yc, cc
+                ));
+                Some(("0".to_string(), "i32".to_string()))
+            }
+            (CapabilityKind::Framebuffer, "fill_rect") if args.len() == 5 => {
+                let (xv, xt) = Self::lower_expr(out, &args[0], ctx, Some("i32"));
+                let xc = Self::coerce_scalar(out, ctx, &xv, &xt, "i32");
+                let (yv, yt) = Self::lower_expr(out, &args[1], ctx, Some("i32"));
+                let yc = Self::coerce_scalar(out, ctx, &yv, &yt, "i32");
+                let (wv, wt) = Self::lower_expr(out, &args[2], ctx, Some("i32"));
+                let wc = Self::coerce_scalar(out, ctx, &wv, &wt, "i32");
+                let (hv, ht) = Self::lower_expr(out, &args[3], ctx, Some("i32"));
+                let hc = Self::coerce_scalar(out, ctx, &hv, &ht, "i32");
+                let (cv, ct) = Self::lower_expr(out, &args[4], ctx, Some("i32"));
+                let cc = Self::coerce_scalar(out, ctx, &cv, &ct, "i32");
+                out.push_str(&format!(
+                    "  call void @__rts_fb_fill_rect(ptr {}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {})\n",
+                    cap_ptr, xc, yc, wc, hc, cc
+                ));
+                Some(("0".to_string(), "i32".to_string()))
             }
             _ => None,
         }
@@ -9555,6 +12985,13 @@ entry:
             Expr::FieldAccess {
                 receiver, field, ..
             } => {
+                if let Expr::Index { receiver: col_rec, .. } = receiver.as_ref() {
+                    if let Expr::Ident(col_name, _) = col_rec.as_ref() {
+                        if let Some(st_name) = ctx.soa_columns.get(col_name) {
+                            return ctx.unsigned_struct_fields.contains(&(st_name.clone(), field.clone()));
+                        }
+                    }
+                }
                 let st_ty = Self::infer_llvm_expr_ty(receiver, ctx);
                 let st_name = st_ty
                     .trim_start_matches('%')
@@ -9602,6 +13039,38 @@ entry:
                         | "local_port"
                         | "udp_last_peer_port"
                         | "byte_at"
+                        | "in_u8"
+                        | "in_u16"
+                        | "in_u32"
+                        | "read_u8_volatile"
+                        | "read_u32_volatile"
+                        | "read_u64_volatile"
+                        | "read_cr2"
+                        | "read_cr3"
+                        | "rdtsc"
+                        | "read_msr"
+                        | "prepare_task_stack"
+                        | "enter_user_mode"
+                        | "proc_kstack_top"
+                        | "prepare_user_frame"
+                        | "run_user_frame"
+                        | "syscall_frame_rsp"
+                        | "atomic_cmpxchg_u64"
+                        | "smp_mailbox_addr"
+                        | "smp_ap_entry_addr"
+                        | "current_cpu_id"
+                        | "smp_ring3_cfg_addr"
+                        | "current_root_phys"
+                        | "read_phys_u64"
+                        | "read_virt_u64"
+                        | "read_virt_u8"
+                        | "read_phys_u8"
+                        | "write"
+                        | "write_raw"
+                        | "get_ticks"
+                        | "get_pid"
+                        | "call"
+                        | "call_str"
                 ) {
                     return true;
                 }
@@ -9814,6 +13283,54 @@ entry:
                             (CapabilityKind::Clock, "tick_frame_fps" | "last_frame_ms") => {
                                 return "float".to_string()
                             }
+                            (CapabilityKind::PortIO, "in_u8") => return "i8".to_string(),
+                            (CapabilityKind::PortIO, "in_u16") => return "i16".to_string(),
+                            (CapabilityKind::PortIO, "in_u32") => return "i32".to_string(),
+                            (CapabilityKind::MmioRegion, "read_u8_volatile") => {
+                                return "i8".to_string()
+                            }
+                            (CapabilityKind::MmioRegion, "read_u32_volatile") => {
+                                return "i32".to_string()
+                            }
+                            (CapabilityKind::MmioRegion, "read_u64_volatile") => {
+                                return "i64".to_string()
+                            }
+                            (
+                                CapabilityKind::CpuControl,
+                                "read_cr2"
+                                | "read_cr3"
+                                | "rdtsc"
+                                | "read_msr"
+                                | "prepare_task_stack"
+                                | "enter_user_mode"
+                                | "proc_kstack_top"
+                                | "prepare_user_frame"
+                                | "run_user_frame"
+                                | "syscall_frame_rsp"
+                                | "atomic_cmpxchg_u64"
+                                | "smp_mailbox_addr"
+                                | "smp_ap_entry_addr"
+                                | "current_cpu_id"
+                                | "smp_ring3_cfg_addr",
+                            ) => return "i64".to_string(),
+                            (
+                                CapabilityKind::PageTableRoot,
+                                "current_root_phys"
+                                | "read_cr3"
+                                | "read_phys_u64"
+                                | "read_virt_u64",
+                            ) => {
+                                return "i64".to_string()
+                            }
+                            (CapabilityKind::PageTableRoot, "read_virt_u8" | "read_phys_u8") => {
+                                return "i8".to_string()
+                            }
+                            (
+                                CapabilityKind::UserSyscall,
+                                "write" | "write_raw" | "get_ticks" | "get_pid" | "call" | "call_str",
+                            ) => {
+                                return "i64".to_string()
+                            }
                             _ => {}
                         }
                     }
@@ -9892,6 +13409,22 @@ entry:
             Expr::FieldAccess {
                 receiver, field, ..
             } => {
+                if let Expr::Index {
+                    receiver: col_expr,
+                    ..
+                } = receiver.as_ref()
+                {
+                    if let Expr::Ident(col_name, _) = col_expr.as_ref() {
+                        if let Some(comp_name) = ctx.soa_columns.get(col_name) {
+                            if let Some(f_ty) = ctx
+                                .component_soa_field_types
+                                .get(&(comp_name.clone(), field.clone()))
+                            {
+                                return f_ty.clone();
+                            }
+                        }
+                    }
+                }
                 let rec_ty = Self::infer_llvm_expr_ty(receiver, ctx);
                 if rec_ty.starts_with('%') && rec_ty.ends_with("_t") {
                     let s_name = &rec_ty[1..rec_ty.len() - 2];

@@ -1,0 +1,138 @@
+module rts_core.user.fb_delegate;
+
+import pmm;
+import mm.vmm;
+import arch.ps2_mouse;
+import abi.constants;
+
+// =============================================================================
+// rts-core v1.5.0 — Delegação Exclusiva de Framebuffer GOP & Mouse para Ring 3
+//
+// Responsabilidade:
+//   - Mapear o framebuffer físico UEFI GOP completo (até 4 MiB / 1024 páginas,
+//     cobrindo 1280x800@32bpp) no espaço de endereçamento do servidor gráfico
+//     (`rts-wm.elf`) com `PAGE_PERM_USER_RW_FOREIGN` (bit 9 PTE_OS_FOREIGN).
+//   - Ativar posse exclusiva (`wm_exclusive = true`) para que o `fb_console`
+//     do kernel não sobrescreva pixels gerenciados pelo compositor Ring 3.
+//   - Devolver a posse do console ao kernel automaticamente quando o dono sai.
+//   - Empacotar o estado do cursor PS/2 (`x`, `y`, `buttons`) para `SYS_MOUSE_GET`.
+// =============================================================================
+
+// Estado global de delegação do framebuffer GOP UEFI para Ring 3.
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct FbDelegation {
+    pub fb_phys: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub map_calls: u64,
+    pub wm_exclusive: bool,
+    pub owner_pid: u32,
+}
+
+// Inicializa o descritor de delegação GOP a partir do endereço físico traduzido
+// do framebuffer fornecido pelo bootloader Limine v8.
+// Parâmetros: `fb_del` (estado), `fb_phys` (endereço físico), `width`, `height` e `pitch` (bytes/linha).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn fb_del_init(
+    fb_del: cap MutColumn<FbDelegation>,
+    fb_phys: u64,
+    width: u32,
+    height: u32,
+    pitch: u32
+) {
+    fb_del[0] = FbDelegation {
+        fb_phys: fb_phys,
+        width: width,
+        height: height,
+        pitch: pitch,
+        map_calls: 0,
+        wm_exclusive: false,
+        owner_pid: 0,
+    };
+}
+
+// Mapeia o framebuffer GOP completo (até 4096 páginas = 16 MiB, suportando
+// 1280x800, Full HD 1920x1080 e 2560x1440@32bpp) no endereço virtual `target_va`
+// do processo `caller_slot` e ativa `wm_exclusive`.
+// Parâmetros: `mmu`, `pml4_phys`, `hhdm`, `caller_slot`, `target_va`, colunas PMM e `fb_del`.
+// Retorno: `(width << 40) | ((height & 0xFFFFF) << 20) | (pitch & 0xFFFFF)` ou `0` em caso de erro.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn fb_del_map_to_user(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    caller_slot: u32,
+    target_va: u64,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    fb_del: cap MutColumn<FbDelegation>
+) -> u64 {
+    if fb_del[0].fb_phys == 0
+        || target_va < USER_FB_VA_MIN
+        || target_va >= USER_CANONICAL_LIMIT
+        || (target_va & 0xFFF) != 0
+    {
+        return 0;
+    }
+    let fb_base: u64 = fb_del[0].fb_phys & 0xFFFFFFFFFFFFF000;
+    let total_bytes: u64 = (fb_del[0].pitch as u64) * (fb_del[0].height as u64);
+    let mut fb_pages: u64 = (total_bytes + 4095) / 4096;
+    if fb_pages == 0 {
+        fb_pages = 512;
+    }
+    if fb_pages > 4096 {
+        fb_pages = 4096;
+    }
+    let mut pg: u64 = 0;
+    while pg < fb_pages {
+        let ok: bool = vmm_map_page(
+            mmu,
+            pml4_phys,
+            hhdm,
+            target_va + pg * 4096,
+            fb_base + pg * 4096,
+            PAGE_PERM_USER_RW_FOREIGN,
+            pmm_words,
+            pmm_stats
+        );
+        if !ok {
+            return 0;
+        }
+        pg += 1;
+    }
+    fb_del[0].map_calls = fb_del[0].map_calls + 1;
+    fb_del[0].wm_exclusive = true;
+    fb_del[0].owner_pid = caller_slot;
+    return ((fb_del[0].width as u64) << 40)
+        | (((fb_del[0].height as u64) & 0xFFFFF) << 20)
+        | ((fb_del[0].pitch as u64) & 0xFFFFF);
+}
+
+// Libera a posse exclusiva do GOP caso o processo `exiting_slot` seja o dono atual,
+// permitindo que o console do kernel volte a desenhar no framebuffer.
+// Parâmetros: `fb_del` (estado de delegação), `exiting_slot` (slot do processo encerrado).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn fb_del_release_if_owner(fb_del: cap MutColumn<FbDelegation>, exiting_slot: u32) {
+    if fb_del[0].wm_exclusive && fb_del[0].owner_pid == exiting_slot {
+        fb_del[0].wm_exclusive = false;
+    }
+}
+
+// Empacota posição (X, Y) e máscara de botões do mouse PS/2 para retorno de `SYS_MOUSE_GET`.
+// Parâmetros: `mouse` (estado atual do cursor PS/2).
+// Retorno: `(buttons << 48) | ((y & 0xFFFFFF) << 24) | (x & 0xFFFFFF)`.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn fb_del_pack_mouse(mouse: cap MutColumn<MouseState>) -> u64 {
+    let mx: u64 = (mouse[0].x as u32) as u64;
+    let my: u64 = (mouse[0].y as u32) as u64;
+    let mb: u64 = mouse[0].buttons as u64;
+    return (mb << 48) | ((my & 0xFFFFFF) << 24) | (mx & 0xFFFFFF);
+}

@@ -1,0 +1,29 @@
+module rts_user.fault_test;
+
+// =============================================================================
+// rts-core v1.5.0 — Teste Destrutivo de Isolamento de Falha em Ring 3 (#PF)
+//
+// Este binário provoca deliberadamente um Page Fault (#PF) em Ring 3 tentando
+// escrever no endereço virtual não-mapeado 0x00990000. O microkernel deve
+// capturar o #PF via `isr_page_fault` (CS & 3 == 3), encerrar APENAS este
+// processo com código 139 (128 + SIGSEGV) e manter o kernel e o `rts-sh.elf`
+// intactos.
+//
+// Capacidades (CSpace Handles):
+//   0 : CAP_CONSOLE (WRITE — saída de log no console antes da falha)
+// =============================================================================
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Ponto de entrada do teste de falha: escreve em `bad` (endereço não-mapeado
+// 0x00990000) usando `sys` para registrar o evento. Retorna 1 apenas se
+// sobreviver indevidamente à escrita ilegal.
+@sealed_sig
+pub fn main(sys: cap UserSyscall, bad: cap MmioRegion<0x00990000>) -> u64 {
+    let _w: u64 = sys.write("[fault_test] Triggering Ring-3 #PF at unmapped 0x00990000...\n");
+    bad.write_u64_volatile(0, 0xBAD00000DEADBEEF);
+    // Nunca deve chegar aqui!
+    let _fail: u64 = sys.write("[fault_test] ERROR: survived unmapped write!\n");
+    sys.exit(1);
+    return 1;
+}

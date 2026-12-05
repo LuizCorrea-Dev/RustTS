@@ -280,7 +280,11 @@ rtsc build examples/kanori_gpu_wasi_sim/src/sandbox_agent.rts --target wasm --fu
 rtsc bake-mesh assets/model.fbx -o assets/model.zpmesh
 rtsc bake-textures assets/textures
 
-# 8. Transpilar módulos Unreal Engine 5 (.h/.cpp UHT), Unity (C-ABI), Godot 4 (GDExtension / Módulo SCons), TypeScript SDK e gramática GBNF
+# 8. Targets Bare-Metal & OS-Dev (`x86_64` Ring 0 / Ring 3 freestanding, `0 XMM`, `W^X strict`) e AArch64
+rtsc build rts-core/kernel/boot/kernel_main.rts --target=baremetal-x86_64 -o rts-core/build/kernel_main.o
+rtsc build rts-core/user/rts_sh/rts_sh.rts --target=userspace-x86_64 -o rts-core/build/rts_sh.o
+
+# 9. Transpilar módulos Unreal Engine 5 (.h/.cpp UHT), Unity (C-ABI), Godot 4 (GDExtension / Módulo SCons), TypeScript SDK e gramática GBNF
 rtsc build examples/combat_unreal.rts --target=unreal --out-dir build/unreal
 rtsc build examples/engine_physics.rts --target=unity --out-dir build/unity
 rtsc build examples/combat_godot.rts --target=godot --out-dir build/godot
@@ -297,7 +301,7 @@ Quando um agente de IA tenta violar uma regra de memória ou permissão de hardw
 
 ```json
 {
-  "compiler_version": "2.3.1-rts",
+  "compiler_version": "2.4.0-rts",
   "status": "error",
   "diagnostics": [
     {
@@ -328,7 +332,9 @@ Quando um agente de IA tenta violar uma regra de memória ou permissão de hardw
 
 ## Estrutura do Repositório e Documentação
 
-* [`INSTALACAO_E_USO.md`](./INSTALACAO_E_USO.md) — **Guia Oficial de Instalação e Uso:** Instalação, build via Cargo, manual da CLI `rtsc`, backends MLIR/LLVM/SPIR-V/WGSL/WASI, exemplos e solução de problemas.
+* [`RELEASE_NOTES_v2.4.0.md`](./RELEASE_NOTES_v2.4.0.md) — **Release Notes `v2.4.0-rts`:** Targets bare-metal (`baremetal-x86_64`, `userspace-x86_64`, `baremetal-aarch64`), 5 atributos OS-dev, monomorfização de genéricos (`src/monomorphize.rs`), fix `zext` SoA e o microkernel `rts-core/`.
+* [`rts-core/docs/KERNEL_DOCUMENTATION.md`](./rts-core/docs/KERNEL_DOCUMENTATION.md) — **Microkernel `rts-core` & `rts-os v1.5.0-rts`:** Sistema operacional microkernel capability-based 100% em `.rts` puro (SMP 2 cores, AHCI SATA, Intel e1000, VirtIO, RTSFS v3, TCP/IP + DHCP + DNS + `wget`, Desktop Multi-Janela + File Manager GUI).
+* [`INSTALACAO_E_USO.md`](./INSTALACAO_E_USO.md) — **Guia Oficial de Instalação e Uso:** Instalação, build via Cargo, manual da CLI `rtsc`, backends MLIR/LLVM/Bare-Metal/SPIR-V/WGSL/WASI, exemplos e solução de problemas.
 * [`MANUAL_TIPOS_RUSTTS.md`](./MANUAL_TIPOS_RUSTTS.md) — **Manual Oficial de Tipos, Capacidades e Memória:** Referência dos 14 tipos escalares e seus aliases, inferência `let`, tipos SIMD, coleções `[T; N]`, tipos algébricos e tokens `cap`.
 * [`manual_e_matriz_de_regras_da_linguagem_rustts.md`](./manual_e_matriz_de_regras_da_linguagem_rustts.md) — **Manual e Matriz de Regras da Linguagem:** Regras sintáticas, capacidades, atributos e restrições semânticas.
 * [`roadmap_mestre_e_arquitetura_rustts_v3_0_0_pro.md`](./roadmap_mestre_e_arquitetura_rustts_v3_0_0_pro.md) — **Master Roadmap & Arquitetura da Engine 2D/3D (`v2.3.1-rts`):** RHI Vulkan nativo, `VramArena`, `Renderer3D`, `SpriteBatch2D` e compilação de shaders em `.rts`.
@@ -358,6 +364,7 @@ Quando um agente de IA tenta violar uma regra de memória ou permissão de hardw
 - [x] **Fase 11 (`v2.2.0-rts`):** Motor Gráfico Nativo 2D/3D em Vulkan (`src/engine/*`): RHI + `VramArena`, `Renderer3D`, `SpriteBatch2D` multi-textura, decodificador de texturas PNG/BMP/TGA + DMA Staging, loader `.OBJ`, áudio WAV (`engine.audio`), input completo + `rtsc_time_now_sec()`, e shaders gráficos `@vertex_shader` / `@fragment_shader` (`--target spirv-vert` / `spirv-frag`, `PushConstant Mat4`, `Sampler2D`) carregados em runtime (`cargo test` **73/73 PASS**).
 - [x] **Fase 12 (`v2.3.0-rts`):** Backend Godot 4 & Consolidação P0/P1/P2: gerador C++17 Godot 4 (`--target=godot` GDExtension/`godot-cpp`/`SConstruct`/`.gdextension` e `--target=godot-module` SCons), HAL FPS/Input/Windowed (`set_cursor_locked`, `open_windowed`, primitivas 2D), `FileSystem` + PNG nativo (`load_image_rgba`), `StaticArena` configurável em `rts.toml`, `@view struct`, `AudioDevice` mixer + `AudioInput`, `NetworkSocket`, PBR RHI (`PIPELINE_PBR_3D`), módulos `engine.{json,collections,threads,zpmesh,diagnostics}`, ferramentas nativas `rtsc bake-mesh` / `bake-textures` e verificação `rtsc check --verify-parity` (`cargo test` **80/80 PASS**).
 - [x] **Fase 13 (`v2.3.1-rts`):** RHI GPU Programável (`GfxDevice`, `RenderGraph` + `TargetPool`, `ShadowAtlas` Transacional e Compute/Storage Zero-Readback, pool Vulkan de 256 texturas, HUD 2D, `shadow_pass`, pós-processamento, MSAA e `fn_bdesc`), consolidação de ferramentas em `src/tools/` (`tools.{fbx_to_zpmesh,pack_textures,toml_loader}` e módulos zero-heap `coroutine`, `bvh`, `navmesh_3d`, `ui_text_input`/`ui_dropdown`), métodos `str.{len,byte_at}`, `StaticArena` até 1024 MB (`--arena-mb`), correções `--llvm` (*alloca hoisting* contra stack overflow, curto-circuito `&&`/`||`, retornos `u32` bit 31 e `math::{min,max,tanh,atan2,round}`), validação estática de funções indefinidas (`RTS-E0301`), HAL (`WindowHost::{native_handle,set_raw_mouse_input}`, `InputDevice::{raw_mouse_dx,raw_mouse_dy,gamepad_left_trigger,gamepad_right_trigger}`, `AudioDevice::{mixer_submit_pcm,mixer_stream_open,mixer_stream_update,mixer_stream_close}`, `FileSystem::write_raw_len` e `NetworkSocket` com portas efêmeras) (`cargo test` **88/88 PASS**).
+- [x] **Fase 14 (`v2.4.0-rts`):** **Bare-Metal OS-Dev, Monomorfização de Genéricos & Microkernel `rts-core`:** novos targets freestanding `--target=baremetal-x86_64`, `--target=userspace-x86_64` e `--target=baremetal-aarch64` (`W^X strict`, `0 XMM/SSE`), 5 atributos bare-metal (`@kernel_entry`, `@link_section`, `@interrupt_handler`, `@panic_handler`, `@align`), 7 capacidades físicas (`CpuControl`, `InterruptTable`, `PageTableRoot`, `PortIO<BASE>`, `MmioRegion<VA>`, `Framebuffer`, `UserSyscall`), monomorfização de genéricos (`src/monomorphize.rs`), fix `zext` em colunas SoA (`codegen_llvm.rs`) e microkernel completo `rts-core/` + `rts-os` (SMP, AHCI, Intel e1000, VirtIO, RTSFS v3, TCP/IP+DHCP+DNS+`wget`, Desktop Multi-Janela `rts-wm`, validado no QEMU 4-boot + VirtualBox real; `cargo test` **107/107 PASS**).
 
 ---
 

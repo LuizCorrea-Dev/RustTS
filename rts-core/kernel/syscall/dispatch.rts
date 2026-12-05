@@ -1,0 +1,1344 @@
+module rts_core.syscall.dispatch;
+
+import fb_console;
+import pmm;
+import mm.vmm;
+import mm.shm;
+import abi.constants;
+import fs.ramfs;
+import arch.ps2_kbd;
+import arch.ps2_mouse;
+import arch.apic_smp;
+import sched.proc;
+import ipc.ipc;
+import user.elf_loader;
+import user.fb_delegate;
+import sec.cspace;
+import drivers.virtio_blk;
+import drivers.ahci;
+import drivers.virtio_net;
+import drivers.e1000;
+
+// =============================================================================
+// rts-core v1.5.0 — Roteador Central de Syscalls Ring 3 (Zero Ambient Authority)
+//
+// Responsabilidade:
+//   - Receber todas as chamadas `SYSCALL` (RAX=nr, RDI=a0, RSI=a1, RDX=a2)
+//     vindas do espaço de usuário (Ring 3) em qualquer núcleo SMP (Core 0/1).
+//   - Validar explicitamente o handle de capacidade na CSpace do processo
+//     chamador (`cspace_check`) antes de executar qualquer operação privilegiada.
+//   - Validar ponteiros de usuário (`vmm_is_user_readable`) impedindo vazamento
+//     do higher-half ou `#PF` em Ring 0.
+//   - Delegar memória compartilhada para `mm.shm` e framebuffer/mouse para
+//     `user.fb_delegate`.
+//   - Garantir troca segura de CR3 ANTES de liberar a PML4 de processos encerrados.
+// =============================================================================
+
+// Estatísticas acumuladas de chamadas de sistema e proteções de memória em Ring 3.
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct Ring3Stats {
+    pub total_calls: u64,
+    pub write_calls: u64,
+    pub tick_calls: u64,
+    pub read_calls: u64,
+    pub spawn_calls: u64,
+    pub blocked_waits: u64,
+    pub rejected_writes: u64,
+    pub last_exit_code: u64,
+    pub code_phys: u64,
+    pub ro_phys: u64,
+    pub stack_phys: u64,
+    pub mmap_pages: u64,
+    pub mmap_rejected: u64,
+}
+
+// Zera todos os contadores de telemetria Ring 3 no início do boot.
+// Parâmetros: `r3` (coluna de estatísticas Ring 3).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn ring3_init_stats(r3: cap MutColumn<Ring3Stats>) {
+    r3[0] = Ring3Stats {
+        total_calls: 0,
+        write_calls: 0,
+        tick_calls: 0,
+        read_calls: 0,
+        spawn_calls: 0,
+        blocked_waits: 0,
+        rejected_writes: 0,
+        last_exit_code: 0,
+        code_phys: 0,
+        ro_phys: 0,
+        stack_phys: 0,
+        mmap_pages: 0,
+        mmap_rejected: 0,
+    };
+}
+
+// Escreve um byte na UART COM1 (0x3F8) com timeout de segurança (`UART_TX_TIMEOUT`).
+// Evita travamento infinito em PCs físicos ou VMs sem porta serial RS-232 anexada.
+// Parâmetros: `com1` (PortIO<0x3F8>), `ch` (byte a transmitir).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn dispatch_uart_putc(com1: cap PortIO<0x3F8>, ch: u8) {
+    let mut g: u32 = 0;
+    while (com1.in_u8(5) & 0x20) == 0 && g < UART_TX_TIMEOUT {
+        g += 1;
+    }
+    if g < UART_TX_TIMEOUT {
+        com1.out_u8(0, ch);
+    }
+}
+
+// Mapeia o payload mínimo de 40 bytes em Ring 3 (USER_RX, USER_RO, USER_RW)
+// usado pelo self-test do Stage 8 (SYSCALL/SYSRETQ).
+// Parâmetros: `mmu`, `pml4_phys`, `hhdm`, colunas PMM (`words`, `stats`) e `r3`.
+// Retorno: `true` se todas as 3 páginas foram alocadas e mapeadas, `false` em caso de falha.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn ring3_map_user_image(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>,
+    r3: cap MutColumn<Ring3Stats>
+) -> bool {
+    let code_phys: u64 = pmm_alloc_frame(words, stats);
+    let ro_phys: u64 = pmm_alloc_frame(words, stats);
+    let stack_phys: u64 = pmm_alloc_frame(words, stats);
+    if code_phys == 0 || ro_phys == 0 || stack_phys == 0 {
+        return false;
+    }
+
+    mmu.zero_phys_page(hhdm, code_phys);
+    mmu.zero_phys_page(hhdm, ro_phys);
+    mmu.zero_phys_page(hhdm, stack_phys);
+
+    // Payload x86_64 em Ring 3 (40 bytes): SYS_WRITE -> SYS_GET_TICKS -> SYS_EXIT(42)
+    mmu.write_phys_u64(hhdm, code_phys + 0,  0x1000BF00000001B8);
+    mmu.write_phys_u64(hhdm, code_phys + 8,  0x310000002ABE0040);
+    mmu.write_phys_u64(hhdm, code_phys + 16, 0x00000002B8050FD2);
+    mmu.write_phys_u64(hhdm, code_phys + 24, 0xBF0000003CB8050F);
+    mmu.write_phys_u64(hhdm, code_phys + 32, 0xFEEB050F0000002A);
+
+    // String RODATA: "[ring3] Hello from User Mode via SYSCALL!\n" (42 bytes)
+    mmu.write_phys_u64(hhdm, ro_phys + 0,  0x205D33676E69725B);
+    mmu.write_phys_u64(hhdm, ro_phys + 8,  0x7266206F6C6C6548);
+    mmu.write_phys_u64(hhdm, ro_phys + 16, 0x2072657355206D6F);
+    mmu.write_phys_u64(hhdm, ro_phys + 24, 0x6169762065646F4D);
+    mmu.write_phys_u64(hhdm, ro_phys + 32, 0x4C4C414353595320);
+    mmu.write_phys_u64(hhdm, ro_phys + 40, 0x0000000000000A21);
+
+    let ok_code: bool = vmm_map_page(mmu, pml4_phys, hhdm, USER_CODE_VA, code_phys, PAGE_PERM_USER_RX, words, stats);
+    let ok_ro: bool = vmm_map_page(mmu, pml4_phys, hhdm, USER_RO_VA, ro_phys, PAGE_PERM_USER_RO, words, stats);
+    let ok_stk: bool = vmm_map_page(mmu, pml4_phys, hhdm, USER_STACK_VA, stack_phys, PAGE_PERM_USER_RW, words, stats);
+    if !ok_code || !ok_ro || !ok_stk {
+        return false;
+    }
+
+    r3[0].code_phys = code_phys;
+    r3[0].ro_phys = ro_phys;
+    r3[0].stack_phys = stack_phys;
+    return true;
+}
+
+// Desmapeia e devolve ao PMM as 3 páginas do self-test Ring-3 (Stage 8).
+// Parâmetros: `mmu`, `pml4_phys`, `hhdm`, colunas PMM (`words`, `stats`) e `r3`.
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn ring3_unmap_user_image(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>,
+    r3: cap MutColumn<Ring3Stats>
+) {
+    if r3[0].code_phys != 0 {
+        let _u0: bool = vmm_unmap_page(mmu, pml4_phys, hhdm, USER_CODE_VA);
+        let _f0: bool = pmm_free_frame(r3[0].code_phys, words, stats);
+        r3[0].code_phys = 0;
+    }
+    if r3[0].ro_phys != 0 {
+        let _u1: bool = vmm_unmap_page(mmu, pml4_phys, hhdm, USER_RO_VA);
+        let _f1: bool = pmm_free_frame(r3[0].ro_phys, words, stats);
+        r3[0].ro_phys = 0;
+    }
+    if r3[0].stack_phys != 0 {
+        let _u2: bool = vmm_unmap_page(mmu, pml4_phys, hhdm, USER_STACK_VA);
+        let _f2: bool = pmm_free_frame(r3[0].stack_phys, words, stats);
+        r3[0].stack_phys = 0;
+    }
+}
+
+// Faz polling não-bloqueante de entrada de teclado PS/2 ou serial COM1.
+// Drena também bytes pendentes no controlador i8042 (fallback contra perda de bordas IRQ).
+// Parâmetros: `com1`, `kbd`, `cpu`, `kbd_state`, `kbd_ring` e `mouse`.
+// Retorno: byte ASCII lido ou `0` se não houver entrada disponível.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+fn dispatch_poll_input(
+    com1: cap PortIO<0x3F8>,
+    kbd: cap PortIO<0x60>,
+    cpu: cap CpuControl,
+    kbd_state: cap MutColumn<KbdState>,
+    kbd_ring: cap MutColumn<KbdRingSlot>,
+    mouse: cap MutColumn<MouseState>
+) -> u8 {
+    let _dr: u32 = ps2_drain_i8042(kbd, kbd_state, kbd_ring, mouse, cpu, 16);
+    let k_ch: u8 = ps2_kbd_pop(kbd_state, kbd_ring, cpu);
+    if (k_ch as u32) != 0 {
+        return k_ch;
+    }
+    let lsr: u8 = com1.in_u8(5);
+    if (lsr as u32) != 0xFF && (lsr & 0x01) != 0 {
+        return com1.in_u8(0);
+    }
+    return 0;
+}
+
+// Despacha todas as syscalls Ring 3 (1..36 e 60) aplicando validação de CSpace,
+// verificação de ponteiros de usuário, proteção SMP com spinlock e delegação
+// modular para `mm.shm` e `user.fb_delegate`.
+// Parâmetros: `nr` (número da syscall em RAX), `a0..a2` (RDI, RSI, RDX), capacidades de hardware e colunas ECS do kernel.
+// Retorno: resultado `u64` devolvido em RAX ao processo chamador (ou `CAP_EACCES` / `ABI_ERR_GENERIC`).
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn ring3_handle_syscall(
+    nr: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    com1: cap PortIO<0x3F8>,
+    kbd: cap PortIO<0x60>,
+    io_bus: cap PortIO<0x0000>,
+    ahci_mmio: cap MmioRegion<0xFFFFFFFF90030000>,
+    e1000_mmio: cap MmioRegion<0xFFFFFFFF90040000>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    r3: cap MutColumn<Ring3Stats>,
+    psched: cap MutColumn<PreemptSchedState>,
+    procs: cap MutColumn<ProcSlot>,
+    kbd_state: cap MutColumn<KbdState>,
+    kbd_ring: cap MutColumn<KbdRingSlot>,
+    fs_state: cap MutColumn<RamfsState>,
+    fs_entries: cap MutColumn<RamfsEntry>,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    ipc_chans: cap MutColumn<IpcChannel>,
+    ipc_msgs: cap MutColumn<IpcMsg>,
+    ipc_stats: cap MutColumn<IpcStats>,
+    caps: cap MutColumn<CapSlot>,
+    cap_stats: cap MutColumn<CSpaceStats>,
+    blk_state: cap MutColumn<VirtioBlkState>,
+    ahci_state: cap MutColumn<AhciState>,
+    vnet_state: cap MutColumn<VirtioNetState>,
+    e1000_state: cap MutColumn<E1000State>,
+    shms: cap MutColumn<ShmRegion>,
+    fb_del: cap MutColumn<FbDelegation>,
+    mouse: cap MutColumn<MouseState>,
+    tick_count: u64
+) -> u64 {
+    r3[0].total_calls = r3[0].total_calls + 1;
+    let caller_slot: u32 = if psched[0].active { psched[0].current_slot } else { 0 };
+
+    if nr == SYS_WRITE {
+        if !cspace_check(caps, cap_stats, caller_slot, a2, CAP_CONSOLE, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        if !vmm_is_user_readable(mmu, pml4_phys, hhdm, a0, a1) {
+            r3[0].rejected_writes = r3[0].rejected_writes + 1;
+            return 0;
+        }
+        kernel_spin_lock(cpu);
+        let mut i: u64 = 0;
+        while i < a1 {
+            let ch: u8 = mmu.read_virt_u8(a0 + i);
+            dispatch_uart_putc(com1, ch);
+            if !fb_del[0].wm_exclusive {
+                fb_console_putc(fb, con, ch);
+            }
+            i += 1;
+        }
+        r3[0].write_calls = r3[0].write_calls + 1;
+        kernel_spin_unlock(mmu, cpu);
+        return a1;
+    }
+
+    if nr == SYS_GET_TICKS {
+        r3[0].tick_calls = r3[0].tick_calls + 1;
+        // Drena até 4 bytes do i8042 se houver atividade de mouse/teclado durante os self-tests
+        if ((kbd.in_u8(4) as u32) & 0x01) != 0 {
+            let _dr_t: u32 = ps2_drain_i8042(kbd, kbd_state, kbd_ring, mouse, cpu, 4);
+        }
+        return tick_count;
+    }
+
+    if nr == SYS_GET_PID {
+        if psched[0].active {
+            return procs[caller_slot as usize].pid as u64;
+        }
+        return cpu.current_cpu_id();
+    }
+
+    if nr == SYS_GET_CPU {
+        return cpu.current_cpu_id();
+    }
+
+    if nr == SYS_READ_CHAR {
+        if !cspace_check(caps, cap_stats, caller_slot, a1, CAP_CONSOLE, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        r3[0].read_calls = r3[0].read_calls + 1;
+        let first_ch: u8 = dispatch_poll_input(com1, kbd, cpu, kbd_state, kbd_ring, mouse);
+        if (first_ch as u32) != 0 {
+            return first_ch as u64;
+        }
+        if a0 == 0 {
+            return 0;
+        }
+        if psched[0].active {
+            let next: i32 = proc_pick_next_runnable(procs, caller_slot);
+            if next >= 0 && (next as u32) != caller_slot {
+                procs[caller_slot as usize].saved_rsp = cpu.syscall_frame_rsp();
+                procs[caller_slot as usize].state = PROC_BLOCKED_READ;
+                let nu: u32 = next as u32;
+                psched[0].current_slot = nu;
+                cpu.set_kernel_stack(procs[nu as usize].kstack_top);
+                mmu.switch_root_phys(procs[nu as usize].pml4_phys);
+                cpu.resume_user_frame(procs[nu as usize].saved_rsp);
+                return 0;
+            }
+        }
+        while true {
+            let pol_ch: u8 = dispatch_poll_input(com1, kbd, cpu, kbd_state, kbd_ring, mouse);
+            if (pol_ch as u32) != 0 {
+                return pol_ch as u64;
+            }
+            cpu.sti();
+            cpu.hlt();
+            cpu.cli();
+        }
+        return 0;
+    }
+
+    if nr == SYS_SPAWN {
+        let spawn_cap: u64 = a2 >> 32;
+        let grant_mask: u64 = a2 & 0xFFFFFFFF;
+        if !cspace_check(caps, cap_stats, caller_slot, spawn_cap, CAP_PROC_SPAWN, RIGHT_SPAWN) {
+            return CAP_EACCES;
+        }
+        if !psched[0].active || a1 == 0 || a1 >= 64 {
+            return ABI_ERR_GENERIC;
+        }
+        if !vmm_is_user_readable(mmu, pml4_phys, hhdm, a0, a1) {
+            r3[0].rejected_writes = r3[0].rejected_writes + 1;
+            return ABI_ERR_GENERIC;
+        }
+        let mut fname: str64 = str64::new();
+        let mut ni: u64 = 0;
+        while ni < a1 {
+            fname.push_byte(mmu.read_virt_u8(a0 + ni));
+            ni += 1;
+        }
+        let fs_idx: i32 = ramfs_find_str(mmu, fs_state, fs_entries, fname.as_str());
+        if fs_idx < 0 {
+            return ABI_ERR_GENERIC;
+        }
+        let slot: i32 = proc_alloc_slot(procs);
+        if slot < 0 {
+            return ABI_ERR_GENERIC;
+        }
+        let child_pml4: u64 = vmm_clone_kernel_pml4(mmu, psched[0].kernel_pml4_phys, hhdm, pmm_words, pmm_stats);
+        if child_pml4 == 0 {
+            return ABI_ERR_GENERIC;
+        }
+        let entry: u64 = elf_load_into_pml4(
+            mmu,
+            child_pml4,
+            hhdm,
+            fs_entries[fs_idx as usize].data_va,
+            fs_entries[fs_idx as usize].size,
+            pmm_words,
+            pmm_stats
+        );
+        if entry == 0 {
+            vmm_free_user_pml4(mmu, child_pml4, hhdm, pmm_words, pmm_stats);
+            return ABI_ERR_GENERIC;
+        }
+        let su: u32 = slot as u32;
+        let kstack: u64 = cpu.proc_kstack_top(su);
+        let frame: u64 = cpu.prepare_user_frame(su, entry, ELF_STACK_TOP);
+        procs[su as usize] = ProcSlot {
+            state: PROC_RUNNABLE,
+            pid: su,
+            parent_pid: caller_slot,
+            wait_target: 0xFFFFFFFF,
+            ipc_wait_ch: 0xFFFFFFFF,
+            pml4_phys: child_pml4,
+            kstack_top: kstack,
+            saved_rsp: frame,
+            exit_code: 0,
+            ticks_ran: 0,
+        };
+
+        // Delegação estritamente atenuada (o pai só pode conceder direitos que possui).
+        cspace_clear_proc(caps, su);
+        if (grant_mask & GRANT_CONSOLE_WRITE) != 0
+            && cspace_has_cap(caps, caller_slot, CAP_CONSOLE, RIGHT_WRITE, 0)
+        {
+            cspace_grant(caps, cap_stats, su, 0, CAP_CONSOLE, RIGHT_WRITE, 0);
+        }
+        if (grant_mask & GRANT_IPC0_SEND) != 0
+            && cspace_has_cap(caps, caller_slot, CAP_IPC_ENDPOINT, RIGHT_SEND, 0)
+        {
+            cspace_grant(caps, cap_stats, su, 1, CAP_IPC_ENDPOINT, RIGHT_SEND, 0);
+        }
+        if (grant_mask & GRANT_RAMFS_READ) != 0
+            && cspace_has_cap(caps, caller_slot, CAP_RAMFS, RIGHT_READ, 0)
+        {
+            cspace_grant(caps, cap_stats, su, 2, CAP_RAMFS, RIGHT_READ, 0);
+        }
+        if (grant_mask & GRANT_BLK_READ) != 0
+            && cspace_has_cap(caps, caller_slot, CAP_BLK_DEVICE, RIGHT_READ, 0)
+        {
+            cspace_grant(caps, cap_stats, su, 3, CAP_BLK_DEVICE, RIGHT_READ, 0);
+        }
+        if (grant_mask & GRANT_FSD_SERVER) != 0 {
+            if cspace_has_cap(caps, caller_slot, CAP_BLK_DEVICE, RIGHT_READ | RIGHT_WRITE, 0) {
+                cspace_grant(caps, cap_stats, su, 1, CAP_BLK_DEVICE, RIGHT_READ | RIGHT_WRITE, 0);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_IPC_ENDPOINT, RIGHT_RECV, 1) {
+                cspace_grant(caps, cap_stats, su, 2, CAP_IPC_ENDPOINT, RIGHT_RECV, 1);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_IPC_ENDPOINT, RIGHT_SEND, 2) {
+                cspace_grant(caps, cap_stats, su, 3, CAP_IPC_ENDPOINT, RIGHT_SEND, 2);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 0) {
+                cspace_grant(caps, cap_stats, su, 4, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 0);
+            }
+        }
+        if (grant_mask & GRANT_NETD_SERVER) != 0 {
+            if cspace_has_cap(caps, caller_slot, CAP_NET_DEVICE, RIGHT_READ | RIGHT_WRITE, 0) {
+                cspace_grant(caps, cap_stats, su, 1, CAP_NET_DEVICE, RIGHT_READ | RIGHT_WRITE, 0);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_IPC_ENDPOINT, RIGHT_RECV, 3) {
+                cspace_grant(caps, cap_stats, su, 2, CAP_IPC_ENDPOINT, RIGHT_RECV, 3);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_IPC_ENDPOINT, RIGHT_SEND, 4) {
+                cspace_grant(caps, cap_stats, su, 3, CAP_IPC_ENDPOINT, RIGHT_SEND, 4);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 1) {
+                cspace_grant(caps, cap_stats, su, 4, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 1);
+            }
+        }
+        if (grant_mask & GRANT_WM_SERVER) != 0 {
+            if cspace_has_cap(caps, caller_slot, CAP_FRAMEBUFFER, RIGHT_WRITE, 0) {
+                cspace_grant(caps, cap_stats, su, 1, CAP_FRAMEBUFFER, RIGHT_WRITE, 0);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_IPC_ENDPOINT, RIGHT_RECV, 5) {
+                cspace_grant(caps, cap_stats, su, 2, CAP_IPC_ENDPOINT, RIGHT_RECV, 5);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_IPC_ENDPOINT, RIGHT_SEND, 6) {
+                cspace_grant(caps, cap_stats, su, 3, CAP_IPC_ENDPOINT, RIGHT_SEND, 6);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 0) {
+                cspace_grant(caps, cap_stats, su, 4, CAP_SHM, RIGHT_READ | RIGHT_WRITE, 0);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_IPC_ENDPOINT, RIGHT_SEND, 1) {
+                cspace_grant(caps, cap_stats, su, 5, CAP_IPC_ENDPOINT, RIGHT_SEND, 1);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_IPC_ENDPOINT, RIGHT_RECV, 2) {
+                cspace_grant(caps, cap_stats, su, 6, CAP_IPC_ENDPOINT, RIGHT_RECV, 2);
+            }
+            if cspace_has_cap(caps, caller_slot, CAP_PROC_SPAWN, RIGHT_SPAWN, 0) {
+                cspace_grant(caps, cap_stats, su, 7, CAP_PROC_SPAWN, RIGHT_SPAWN, 0);
+            }
+        }
+
+        r3[0].spawn_calls = r3[0].spawn_calls + 1;
+        return su as u64;
+    }
+
+    if nr == SYS_WAIT {
+        if !cspace_check(caps, cap_stats, caller_slot, a1, CAP_PROC_SPAWN, RIGHT_SPAWN) {
+            return CAP_EACCES;
+        }
+        if !psched[0].active || a0 >= (MAX_PROCS as u64) {
+            return ABI_ERR_GENERIC;
+        }
+        let c: u32 = a0 as u32;
+        if c == caller_slot || procs[c as usize].state == PROC_UNUSED || procs[c as usize].parent_pid != caller_slot {
+            return ABI_ERR_GENERIC;
+        }
+        if procs[c as usize].state == PROC_EXITED {
+            let code: u64 = procs[c as usize].exit_code;
+            let cpml4: u64 = procs[c as usize].pml4_phys;
+            cspace_clear_proc(caps, c);
+            procs[c as usize].pml4_phys = 0;
+            procs[c as usize].state = PROC_UNUSED;
+            if cpml4 != 0 && cpml4 != pml4_phys && cpml4 != psched[0].kernel_pml4_phys {
+                vmm_free_user_pml4(mmu, cpml4, hhdm, pmm_words, pmm_stats);
+            }
+            return code;
+        }
+        procs[caller_slot as usize].saved_rsp = cpu.syscall_frame_rsp();
+        procs[caller_slot as usize].state = PROC_BLOCKED_WAIT;
+        procs[caller_slot as usize].wait_target = c;
+        r3[0].blocked_waits = r3[0].blocked_waits + 1;
+
+        let next: i32 = proc_pick_next_runnable(procs, caller_slot);
+        if next >= 0 {
+            let nu: u32 = next as u32;
+            psched[0].current_slot = nu;
+            cpu.set_kernel_stack(procs[nu as usize].kstack_top);
+            mmu.switch_root_phys(procs[nu as usize].pml4_phys);
+            cpu.resume_user_frame(procs[nu as usize].saved_rsp);
+            return 0;
+        }
+        return ABI_ERR_GENERIC;
+    }
+
+    if nr == SYS_IPC_SEND {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_IPC_ENDPOINT, RIGHT_SEND) {
+            return CAP_EACCES;
+        }
+        psched[0].yielded_mask = 0;
+        let ch: u64 = cspace_object_id(caps, caller_slot, a0) as u64;
+        let sender_pid: u32 = if psched[0].active { procs[caller_slot as usize].pid } else { 0 };
+        return ipc_send(ch, a1, sender_pid, mmu, procs, ipc_chans, ipc_msgs, ipc_stats);
+    }
+
+    if nr == SYS_IPC_RECV {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_IPC_ENDPOINT, RIGHT_RECV) {
+            return CAP_EACCES;
+        }
+        let ch: u64 = cspace_object_id(caps, caller_slot, a0) as u64;
+        if ch >= (IPC_MAX_CHANNELS as u64) {
+            return ABI_ERR_GENERIC;
+        }
+        if ipc_has_msg(ch, ipc_chans) {
+            return ipc_pop_msg(ch, ipc_chans, ipc_msgs);
+        }
+        if psched[0].active {
+            procs[caller_slot as usize].saved_rsp = cpu.syscall_frame_rsp();
+            procs[caller_slot as usize].state = PROC_BLOCKED_IPC;
+            procs[caller_slot as usize].ipc_wait_ch = ch as u32;
+            ipc_stats[0].blocked_recvs = ipc_stats[0].blocked_recvs + 1;
+            let next: i32 = proc_pick_next_runnable(procs, caller_slot);
+            if next >= 0 {
+                let nu: u32 = next as u32;
+                psched[0].current_slot = nu;
+                cpu.set_kernel_stack(procs[nu as usize].kstack_top);
+                mmu.switch_root_phys(procs[nu as usize].pml4_phys);
+                cpu.resume_user_frame(procs[nu as usize].saved_rsp);
+                return 0;
+            }
+        }
+        return ABI_ERR_GENERIC;
+    }
+
+    if nr == SYS_LIST_FILES {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_RAMFS, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        ramfs_list(mmu, fs_state, fs_entries, com1, fb, con);
+        return fs_state[0].file_count as u64;
+    }
+
+    if nr == SYS_CAT_FILE {
+        if !cspace_check(caps, cap_stats, caller_slot, a2, CAP_RAMFS, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        if a1 == 0 || a1 >= 64 || !vmm_is_user_readable(mmu, pml4_phys, hhdm, a0, a1) {
+            r3[0].rejected_writes = r3[0].rejected_writes + 1;
+            return 0;
+        }
+        let mut fname: str64 = str64::new();
+        let mut ni: u64 = 0;
+        while ni < a1 {
+            fname.push_byte(mmu.read_virt_u8(a0 + ni));
+            ni += 1;
+        }
+        let idx: i32 = ramfs_find_str(mmu, fs_state, fs_entries, fname.as_str());
+        if idx < 0 {
+            return 0;
+        }
+        ramfs_cat(mmu, fs_entries, idx as u32, com1, fb, con);
+        return 1;
+    }
+
+    if nr == SYS_CAP_INSPECT {
+        cspace_dump_proc(caps, caller_slot, com1, fb, con);
+        return 1;
+    }
+
+    if nr == SYS_SHM_MAP {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_SHM, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        let sid: u32 = cspace_object_id(caps, caller_slot, a0);
+        return shm_map_into_pml4(mmu, pml4_phys, hhdm, sid, a1, pmm_words, pmm_stats, shms);
+    }
+
+    if nr == SYS_BLK_READ_SHM {
+        let shm_cap: u64 = a2 >> 32;
+        let shm_off: u64 = a2 & 0xFFFFFFFF;
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_BLK_DEVICE, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        if !cspace_check(caps, cap_stats, caller_slot, shm_cap, CAP_SHM, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        let sid: u32 = cspace_object_id(caps, caller_slot, shm_cap);
+        if sid >= SHM_MAX_REGIONS || (shm_off + 512) > (shms[sid as usize].num_pages * 4096) {
+            return 0;
+        }
+        let dst_p: u64 = shms[sid as usize].phys_base + shm_off;
+        if blk_state[0].ready {
+            virtio_blk_clear_buf(mmu, hhdm, blk_state);
+            if !virtio_blk_rw(io_bus, mmu, cpu, hhdm, blk_state, a1, false) {
+                return 0;
+            }
+            let src_p: u64 = blk_state[0].dma_phys + 512;
+            let mut qi: u64 = 0;
+            while qi < 64 {
+                let v: u64 = mmu.read_phys_u64(hhdm, src_p + qi * 8);
+                mmu.write_phys_u64(hhdm, dst_p + qi * 8, v);
+                qi += 1;
+            }
+            return 1;
+        }
+        if ahci_state[0].ready {
+            if !ahci_rw_sector(ahci_mmio, mmu, cpu, hhdm, ahci_state, a1, false) {
+                return 0;
+            }
+            let src_p: u64 = ahci_state[0].dma_phys;
+            let mut qi: u64 = 0;
+            while qi < 64 {
+                let v: u64 = mmu.read_phys_u64(hhdm, src_p + qi * 8);
+                mmu.write_phys_u64(hhdm, dst_p + qi * 8, v);
+                qi += 1;
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    if nr == SYS_BLK_WRITE_SHM {
+        let shm_cap: u64 = a2 >> 32;
+        let shm_off: u64 = a2 & 0xFFFFFFFF;
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_BLK_DEVICE, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        if !cspace_check(caps, cap_stats, caller_slot, shm_cap, CAP_SHM, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        let sid: u32 = cspace_object_id(caps, caller_slot, shm_cap);
+        if sid >= SHM_MAX_REGIONS || (shm_off + 512) > (shms[sid as usize].num_pages * 4096) {
+            return 0;
+        }
+        let src_p: u64 = shms[sid as usize].phys_base + shm_off;
+        if blk_state[0].ready {
+            let dst_p: u64 = blk_state[0].dma_phys + 512;
+            let mut qi: u64 = 0;
+            while qi < 64 {
+                let v: u64 = mmu.read_phys_u64(hhdm, src_p + qi * 8);
+                mmu.write_phys_u64(hhdm, dst_p + qi * 8, v);
+                qi += 1;
+            }
+            if !virtio_blk_rw(io_bus, mmu, cpu, hhdm, blk_state, a1, true) {
+                return 0;
+            }
+            return 1;
+        }
+        if ahci_state[0].ready {
+            let dst_p: u64 = ahci_state[0].dma_phys;
+            let mut qi: u64 = 0;
+            while qi < 64 {
+                let v: u64 = mmu.read_phys_u64(hhdm, src_p + qi * 8);
+                mmu.write_phys_u64(hhdm, dst_p + qi * 8, v);
+                qi += 1;
+            }
+            if !ahci_rw_sector(ahci_mmio, mmu, cpu, hhdm, ahci_state, a1, true) {
+                return 0;
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    if nr == SYS_SPAWN_SHM {
+        let elf_size: u64 = a2 >> 32;
+        let grant_mask: u64 = a2 & 0xFFFFFFFF;
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_PROC_SPAWN, RIGHT_SPAWN) {
+            return CAP_EACCES;
+        }
+        if !cspace_check(caps, cap_stats, caller_slot, a1, CAP_SHM, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        let sid: u32 = cspace_object_id(caps, caller_slot, a1);
+        if !psched[0].active || sid >= SHM_MAX_REGIONS || elf_size < 64 || elf_size > (shms[sid as usize].num_pages * 4096) {
+            return ABI_ERR_GENERIC;
+        }
+        let slot: i32 = proc_alloc_slot(procs);
+        if slot < 0 {
+            return ABI_ERR_GENERIC;
+        }
+        let child_pml4: u64 = vmm_clone_kernel_pml4(mmu, psched[0].kernel_pml4_phys, hhdm, pmm_words, pmm_stats);
+        if child_pml4 == 0 {
+            return ABI_ERR_GENERIC;
+        }
+        let elf_va: u64 = hhdm + shms[sid as usize].phys_base;
+        let entry: u64 = elf_load_into_pml4(mmu, child_pml4, hhdm, elf_va, elf_size, pmm_words, pmm_stats);
+        if entry == 0 {
+            vmm_free_user_pml4(mmu, child_pml4, hhdm, pmm_words, pmm_stats);
+            return ABI_ERR_GENERIC;
+        }
+        let su: u32 = slot as u32;
+        let kstack: u64 = cpu.proc_kstack_top(su);
+        let frame: u64 = cpu.prepare_user_frame(su, entry, ELF_STACK_TOP);
+        procs[su as usize] = ProcSlot {
+            state: PROC_RUNNABLE,
+            pid: su,
+            parent_pid: caller_slot,
+            wait_target: 0xFFFFFFFF,
+            ipc_wait_ch: 0xFFFFFFFF,
+            pml4_phys: child_pml4,
+            kstack_top: kstack,
+            saved_rsp: frame,
+            exit_code: 0,
+            ticks_ran: 0,
+        };
+        cspace_clear_proc(caps, su);
+        if (grant_mask & GRANT_CONSOLE_WRITE) != 0
+            && cspace_has_cap(caps, caller_slot, CAP_CONSOLE, RIGHT_WRITE, 0)
+        {
+            cspace_grant(caps, cap_stats, su, 0, CAP_CONSOLE, RIGHT_WRITE, 0);
+        }
+        r3[0].spawn_calls = r3[0].spawn_calls + 1;
+        return su as u64;
+    }
+
+    if nr == SYS_NET_GET_MAC {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_NET_DEVICE, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        if vnet_state[0].ready {
+            let m0: u64 = (vnet_state[0].mac0 as u64) & 0xFF;
+            let m1: u64 = (vnet_state[0].mac1 as u64) & 0xFF;
+            let m2: u64 = (vnet_state[0].mac2 as u64) & 0xFF;
+            let m3: u64 = (vnet_state[0].mac3 as u64) & 0xFF;
+            let m4: u64 = (vnet_state[0].mac4 as u64) & 0xFF;
+            let m5: u64 = (vnet_state[0].mac5 as u64) & 0xFF;
+            return m0 | (m1 << 8) | (m2 << 16) | (m3 << 24) | (m4 << 32) | (m5 << 40);
+        }
+        if e1000_state[0].ready {
+            let m0: u64 = (e1000_state[0].mac0 as u64) & 0xFF;
+            let m1: u64 = (e1000_state[0].mac1 as u64) & 0xFF;
+            let m2: u64 = (e1000_state[0].mac2 as u64) & 0xFF;
+            let m3: u64 = (e1000_state[0].mac3 as u64) & 0xFF;
+            let m4: u64 = (e1000_state[0].mac4 as u64) & 0xFF;
+            let m5: u64 = (e1000_state[0].mac5 as u64) & 0xFF;
+            return m0 | (m1 << 8) | (m2 << 16) | (m3 << 24) | (m4 << 32) | (m5 << 40);
+        }
+        return 0;
+    }
+
+    if nr == SYS_NET_TX_SHM {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_NET_DEVICE, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        if !cspace_check(caps, cap_stats, caller_slot, a1, CAP_SHM, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        let sid: u32 = cspace_object_id(caps, caller_slot, a1);
+        if sid >= SHM_MAX_REGIONS || a2 == 0 || a2 > 1514 {
+            return 0;
+        }
+        let src_p: u64 = shms[sid as usize].phys_base;
+        if vnet_state[0].ready {
+            let dst_p: u64 = virtio_net_tx_frame_phys(vnet_state);
+            let mut bi: u64 = 0;
+            while bi < a2 {
+                let b: u8 = mmu.read_phys_u8(hhdm, src_p + bi);
+                mmu.write_phys_u8(hhdm, dst_p + bi, b);
+                bi += 1;
+            }
+            if virtio_net_send(io_bus, mmu, cpu, hhdm, vnet_state, a2 as u32) {
+                return 1;
+            }
+            return 0;
+        }
+        if e1000_state[0].ready {
+            let dst_p: u64 = e1000_tx_frame_phys(e1000_state);
+            let mut bi: u64 = 0;
+            while bi < a2 {
+                let b: u8 = mmu.read_phys_u8(hhdm, src_p + bi);
+                mmu.write_phys_u8(hhdm, dst_p + bi, b);
+                bi += 1;
+            }
+            if e1000_send(e1000_mmio, mmu, cpu, hhdm, e1000_state, a2 as u32) {
+                return 1;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    if nr == SYS_NET_RX_SHM {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_NET_DEVICE, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        if !cspace_check(caps, cap_stats, caller_slot, a1, CAP_SHM, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        let sid: u32 = cspace_object_id(caps, caller_slot, a1);
+        if sid >= SHM_MAX_REGIONS {
+            return 0;
+        }
+        let dst_p: u64 = shms[sid as usize].phys_base + 2048;
+        if vnet_state[0].ready {
+            let rlen: u32 = virtio_net_poll_rx(io_bus, mmu, cpu, hhdm, vnet_state);
+            if rlen == 0 {
+                return 0;
+            }
+            let src_p: u64 = virtio_net_rx_scratch_phys(vnet_state);
+            let mut bi: u32 = 0;
+            while bi < rlen {
+                let b: u8 = mmu.read_phys_u8(hhdm, src_p + (bi as u64));
+                mmu.write_phys_u8(hhdm, dst_p + (bi as u64), b);
+                bi += 1;
+            }
+            return rlen as u64;
+        }
+        if e1000_state[0].ready {
+            let rlen: u32 = e1000_poll_rx(e1000_mmio, mmu, cpu, hhdm, e1000_state);
+            if rlen == 0 {
+                return 0;
+            }
+            let src_p: u64 = e1000_rx_scratch_phys(e1000_state);
+            let mut bi: u32 = 0;
+            while bi < rlen {
+                let b: u8 = mmu.read_phys_u8(hhdm, src_p + (bi as u64));
+                mmu.write_phys_u8(hhdm, dst_p + (bi as u64), b);
+                bi += 1;
+            }
+            return rlen as u64;
+        }
+        return 0;
+    }
+
+    if nr == SYS_FB_MAP {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_FRAMEBUFFER, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        return fb_del_map_to_user(mmu, pml4_phys, hhdm, caller_slot, a1, pmm_words, pmm_stats, fb_del);
+    }
+
+    if nr == SYS_SEED_RAMFS_TO_SHM {
+        let fs_cap: u64 = a2 >> 32;
+        let shm_cap: u64 = a2 & 0xFFFFFFFF;
+        if !cspace_check(caps, cap_stats, caller_slot, fs_cap, CAP_RAMFS, RIGHT_READ) {
+            return CAP_EACCES;
+        }
+        if !cspace_check(caps, cap_stats, caller_slot, shm_cap, CAP_SHM, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        let sid: u32 = cspace_object_id(caps, caller_slot, shm_cap);
+        if sid >= SHM_MAX_REGIONS || a1 == 0 || a1 >= 64 || !vmm_is_user_readable(mmu, pml4_phys, hhdm, a0, a1) {
+            return 0;
+        }
+        let mut fname: str64 = str64::new();
+        let mut ni: u64 = 0;
+        while ni < a1 {
+            fname.push_byte(mmu.read_virt_u8(a0 + ni));
+            ni += 1;
+        }
+        let idx: i32 = ramfs_find_str(mmu, fs_state, fs_entries, fname.as_str());
+        if idx < 0 {
+            return 0;
+        }
+        let fsz: u64 = fs_entries[idx as usize].size;
+        let dva: u64 = fs_entries[idx as usize].data_va;
+        let max_b: u64 = shms[sid as usize].num_pages * 4096;
+        if fsz == 0 || fsz > max_b {
+            return 0;
+        }
+        let dst_p: u64 = shms[sid as usize].phys_base;
+        let mut bi: u64 = 0;
+        while bi < fsz {
+            let b: u8 = mmu.read_virt_u8(dva + bi);
+            mmu.write_phys_u8(hhdm, dst_p + bi, b);
+            bi += 1;
+        }
+        return fsz;
+    }
+
+    if nr == SYS_MMAP {
+        let factory_cap: u64 = a2 >> 32;
+        let prot_flags: u64 = a2 & 0xFFFFFFFF;
+        if !cspace_check(caps, cap_stats, caller_slot, factory_cap, CAP_FACTORY, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        let mut perm: u32 = PAGE_PERM_USER_RW;
+        if prot_flags == MMAP_PROT_RO {
+            perm = PAGE_PERM_USER_RO;
+        } else if prot_flags == MMAP_PROT_RX {
+            perm = PAGE_PERM_USER_RX;
+        } else if prot_flags != MMAP_PROT_RW {
+            r3[0].mmap_rejected = r3[0].mmap_rejected + 1;
+            return 0;
+        }
+        if a1 == 0 || a1 > 16 || (r3[0].mmap_pages + a1) > MAX_PROC_MMAP_PAGES {
+            r3[0].mmap_rejected = r3[0].mmap_rejected + 1;
+            return 0;
+        }
+        let mut target_va: u64 = a0;
+        if target_va == 0 {
+            let mut cand: u64 = USER_MMAP_AUTO_BASE;
+            let mut found: bool = false;
+            while cand < USER_MMAP_AUTO_LIMIT && !found {
+                let mut free_ok: bool = true;
+                let mut cp: u64 = 0;
+                while cp < a1 {
+                    if vmm_translate(mmu, pml4_phys, hhdm, cand + cp * 4096) != 0 {
+                        free_ok = false;
+                        break;
+                    }
+                    cp += 1;
+                }
+                if free_ok {
+                    target_va = cand;
+                    found = true;
+                } else {
+                    cand = cand + 4096;
+                }
+            }
+            if !found {
+                return 0;
+            }
+        } else {
+            let end_va: u64 = target_va + a1 * 4096;
+            if target_va < USER_VA_MIN
+                || target_va >= USER_CANONICAL_LIMIT
+                || end_va < target_va
+                || end_va >= USER_CANONICAL_LIMIT
+                || (target_va & 0xFFF) != 0
+            {
+                r3[0].mmap_rejected = r3[0].mmap_rejected + 1;
+                return 0;
+            }
+            let mut cp: u64 = 0;
+            while cp < a1 {
+                if vmm_translate(mmu, pml4_phys, hhdm, target_va + cp * 4096) != 0 {
+                    r3[0].mmap_rejected = r3[0].mmap_rejected + 1;
+                    return 0;
+                }
+                cp += 1;
+            }
+        }
+        let mut pg: u64 = 0;
+        while pg < a1 {
+            let frame: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+            if frame == 0 {
+                return 0;
+            }
+            mmu.zero_phys_page(hhdm, frame);
+            let ok: bool = vmm_map_page(
+                mmu,
+                pml4_phys,
+                hhdm,
+                target_va + pg * 4096,
+                frame,
+                perm,
+                pmm_words,
+                pmm_stats
+            );
+            if !ok {
+                let _f: bool = pmm_free_frame(frame, pmm_words, pmm_stats);
+                return 0;
+            }
+            pg += 1;
+        }
+        r3[0].mmap_pages = r3[0].mmap_pages + a1;
+        return target_va;
+    }
+
+    if nr == SYS_IPC_CREATE {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_FACTORY, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        let ch: i32 = ipc_alloc_channel(ipc_chans);
+        if ch < 0 {
+            return ABI_ERR_GENERIC;
+        }
+        let h: i32 = cspace_alloc_grant(caps, cap_stats, caller_slot, CAP_IPC_ENDPOINT, RIGHT_SEND | RIGHT_RECV, ch as u32);
+        if h < 0 {
+            return ABI_ERR_GENERIC;
+        }
+        return h as u64;
+    }
+
+    if nr == SYS_SHM_CREATE {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_FACTORY, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        let sid: i32 = shm_alloc_region(mmu, hhdm, a1, pmm_words, pmm_stats, shms);
+        if sid < 0 {
+            return ABI_ERR_GENERIC;
+        }
+        let h: i32 = cspace_alloc_grant(caps, cap_stats, caller_slot, CAP_SHM, RIGHT_READ | RIGHT_WRITE, sid as u32);
+        if h < 0 {
+            return ABI_ERR_GENERIC;
+        }
+        return h as u64;
+    }
+
+    if nr == SYS_IPC_SEND_CAP {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_IPC_ENDPOINT, RIGHT_SEND) {
+            return CAP_EACCES;
+        }
+        psched[0].yielded_mask = 0;
+        // Rejeita explicitamente payload > 48 bits em vez de truncar silenciosamente!
+        if (a1 >> 48) != 0 {
+            return ABI_ERR_GENERIC;
+        }
+        let src_h: u64 = a2 >> 32;
+        let req_mask: u32 = (a2 & 0xFFFFFFFF) as u32;
+        let ct: u32 = cspace_get_type(caps, caller_slot, src_h);
+        if ct == CAP_NONE {
+            return CAP_EACCES;
+        }
+        let sr: u32 = cspace_get_rights(caps, caller_slot, src_h);
+        let obj: u32 = cspace_object_id(caps, caller_slot, src_h);
+        let attenuated: u32 = if req_mask == 0 { sr } else { sr & req_mask };
+        let ch: u64 = cspace_object_id(caps, caller_slot, a0) as u64;
+        let sender_pid: u32 = if psched[0].active { procs[caller_slot as usize].pid } else { 0 };
+        return ipc_send_cap(
+            ch,
+            a1,
+            sender_pid,
+            ct,
+            attenuated,
+            obj,
+            mmu,
+            procs,
+            ipc_chans,
+            ipc_msgs,
+            ipc_stats,
+            caps,
+            cap_stats
+        );
+    }
+
+    if nr == SYS_IPC_RECV_CAP {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_IPC_ENDPOINT, RIGHT_RECV) {
+            return CAP_EACCES;
+        }
+        let ch: u64 = cspace_object_id(caps, caller_slot, a0) as u64;
+        if ch >= (IPC_MAX_CHANNELS as u64) {
+            return ABI_ERR_GENERIC;
+        }
+        if ipc_has_msg(ch, ipc_chans) {
+            return ipc_pop_msg_cap(ch, caller_slot, ipc_chans, ipc_msgs, caps, cap_stats);
+        }
+        if psched[0].active {
+            procs[caller_slot as usize].saved_rsp = cpu.syscall_frame_rsp();
+            procs[caller_slot as usize].state = PROC_BLOCKED_IPC;
+            procs[caller_slot as usize].ipc_wait_ch = ch as u32;
+            ipc_stats[0].blocked_recvs = ipc_stats[0].blocked_recvs + 1;
+            let next: i32 = proc_pick_next_runnable(procs, caller_slot);
+            if next >= 0 {
+                let nu: u32 = next as u32;
+                psched[0].current_slot = nu;
+                cpu.set_kernel_stack(procs[nu as usize].kstack_top);
+                mmu.switch_root_phys(procs[nu as usize].pml4_phys);
+                cpu.resume_user_frame(procs[nu as usize].saved_rsp);
+                return 0;
+            }
+        }
+        return ABI_ERR_GENERIC;
+    }
+
+    if nr == SYS_MOUSE_GET {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_FRAMEBUFFER, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        let _dr_m: u32 = ps2_drain_i8042(kbd, kbd_state, kbd_ring, mouse, cpu, 16);
+        return fb_del_pack_mouse(mouse);
+    }
+
+    if nr == SYS_IPC_TRY_RECV {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_IPC_ENDPOINT, RIGHT_RECV) {
+            return CAP_EACCES;
+        }
+        let ch: u64 = cspace_object_id(caps, caller_slot, a0) as u64;
+        if ch >= (IPC_MAX_CHANNELS as u64) {
+            return ABI_ERR_GENERIC;
+        }
+        if ipc_has_msg(ch, ipc_chans) {
+            return ipc_pop_msg(ch, ipc_chans, ipc_msgs);
+        }
+        return 0;
+    }
+
+    if nr == SYS_YIELD {
+        // Semântica correta de yield cooperativo sem starvation no VirtualBox NEM:
+        // 1. Marca que o chamador já cedeu neste ciclo (yielded_mask).
+        // 2. Se houver outro PROC_RUNNABLE que AINDA não cedeu, troca de contexto imediatamente SEM hlt.
+        // 3. Somente quando todos os processos prontos já cederam (rodada completa ociosa),
+        //    executa `sti; hlt; cli` no Core 0 para liberar VirtualSync e manter CPU halted.
+        if psched[0].active {
+            let bit: u32 = 1 << (caller_slot & 7);
+            psched[0].yielded_mask = psched[0].yielded_mask | bit;
+
+            // Busca próximo PROC_RUNNABLE que ainda não cedeu neste ciclo
+            let mut off: u32 = 1;
+            let mut unyielded: i32 = -1;
+            while off < MAX_PROCS {
+                let cand: u32 = (caller_slot + off) % MAX_PROCS;
+                if procs[cand as usize].state == PROC_RUNNABLE && (psched[0].yielded_mask & (1 << cand)) == 0 {
+                    unyielded = cand as i32;
+                    break;
+                }
+                off += 1;
+            }
+            if unyielded >= 0 {
+                let nu: u32 = unyielded as u32;
+                procs[caller_slot as usize].saved_rsp = cpu.syscall_frame_rsp();
+                psched[0].current_slot = nu;
+                psched[0].preempt_switches = psched[0].preempt_switches + 1;
+                cpu.set_kernel_stack(procs[nu as usize].kstack_top);
+                mmu.switch_root_phys(procs[nu as usize].pml4_phys);
+                cpu.resume_user_frame(procs[nu as usize].saved_rsp);
+                return 0;
+            }
+
+            // Rodada completa ociosa: todos os processos prontos já cederam -> hlt no Core 0
+            psched[0].yielded_mask = 0;
+            if cpu.current_cpu_id() == 0 {
+                cpu.sti();
+                cpu.hlt();
+                cpu.cli();
+            }
+            let next: i32 = proc_pick_next_runnable(procs, caller_slot);
+            if next >= 0 && (next as u32) != caller_slot {
+                let nu: u32 = next as u32;
+                procs[caller_slot as usize].saved_rsp = cpu.syscall_frame_rsp();
+                psched[0].current_slot = nu;
+                psched[0].preempt_switches = psched[0].preempt_switches + 1;
+                cpu.set_kernel_stack(procs[nu as usize].kstack_top);
+                mmu.switch_root_phys(procs[nu as usize].pml4_phys);
+                cpu.resume_user_frame(procs[nu as usize].saved_rsp);
+                return 0;
+            }
+            return 0;
+        }
+        if cpu.current_cpu_id() == 0 {
+            cpu.sti();
+            cpu.hlt();
+            cpu.cli();
+        }
+        return 0;
+    }
+
+    if nr == SYS_NET_STATUS {
+        if vnet_state[0].ready {
+            let mac: u64 = ((vnet_state[0].mac0 as u64) & 0xFF)
+                | (((vnet_state[0].mac1 as u64) & 0xFF) << 8)
+                | (((vnet_state[0].mac2 as u64) & 0xFF) << 16)
+                | (((vnet_state[0].mac3 as u64) & 0xFF) << 24)
+                | (((vnet_state[0].mac4 as u64) & 0xFF) << 32)
+                | (((vnet_state[0].mac5 as u64) & 0xFF) << 40);
+            return (1 << 48) | mac;
+        }
+        if e1000_state[0].ready {
+            let mac: u64 = ((e1000_state[0].mac0 as u64) & 0xFF)
+                | (((e1000_state[0].mac1 as u64) & 0xFF) << 8)
+                | (((e1000_state[0].mac2 as u64) & 0xFF) << 16)
+                | (((e1000_state[0].mac3 as u64) & 0xFF) << 24)
+                | (((e1000_state[0].mac4 as u64) & 0xFF) << 32)
+                | (((e1000_state[0].mac5 as u64) & 0xFF) << 40);
+            return (2 << 48) | mac;
+        }
+        return 0;
+    }
+
+    if nr == SYS_NET_INFO {
+        if vnet_state[0].ready {
+            if a0 == 0 {
+                let io_b: u64 = (vnet_state[0].io_base as u64) & 0xFFFF;
+                let rq: u64 = (vnet_state[0].rx_qsz as u64) & 0xFFFF;
+                let tq: u64 = (vnet_state[0].tx_qsz as u64) & 0xFFFF;
+                return (1 as u64) | (io_b << 16) | (rq << 32) | (tq << 48);
+            }
+            if a0 == 1 { return vnet_state[0].tx_packets; }
+            if a0 == 2 { return vnet_state[0].rx_packets; }
+            if a0 == 3 { return vnet_state[0].tx_bytes; }
+            if a0 == 4 { return vnet_state[0].rx_bytes; }
+            if a0 == 5 {
+                return ((vnet_state[0].mac0 as u64) & 0xFF)
+                    | (((vnet_state[0].mac1 as u64) & 0xFF) << 8)
+                    | (((vnet_state[0].mac2 as u64) & 0xFF) << 16)
+                    | (((vnet_state[0].mac3 as u64) & 0xFF) << 24)
+                    | (((vnet_state[0].mac4 as u64) & 0xFF) << 32)
+                    | (((vnet_state[0].mac5 as u64) & 0xFF) << 40);
+            }
+            if a0 == 6 { return (vnet_state[0].io_base as u64) & 0xFFFF; }
+            return 0;
+        }
+        if e1000_state[0].ready {
+            if a0 == 0 {
+                let did: u64 = (e1000_state[0].dev_id as u64) & 0xFFFF;
+                return (2 as u64) | (did << 16) | ((32 as u64) << 32) | ((16 as u64) << 48);
+            }
+            if a0 == 1 { return e1000_state[0].tx_packets; }
+            if a0 == 2 { return e1000_state[0].rx_packets; }
+            if a0 == 3 { return e1000_state[0].tx_bytes; }
+            if a0 == 4 { return e1000_state[0].rx_bytes; }
+            if a0 == 5 {
+                return ((e1000_state[0].mac0 as u64) & 0xFF)
+                    | (((e1000_state[0].mac1 as u64) & 0xFF) << 8)
+                    | (((e1000_state[0].mac2 as u64) & 0xFF) << 16)
+                    | (((e1000_state[0].mac3 as u64) & 0xFF) << 24)
+                    | (((e1000_state[0].mac4 as u64) & 0xFF) << 32)
+                    | (((e1000_state[0].mac5 as u64) & 0xFF) << 40);
+            }
+            if a0 == 6 { return e1000_state[0].mmio_phys; }
+            return 0;
+        }
+        return 0;
+    }
+
+    if nr == SYS_BLK_FLUSH {
+        if !cspace_check(caps, cap_stats, caller_slot, a0, CAP_BLK_DEVICE, RIGHT_WRITE) {
+            return CAP_EACCES;
+        }
+        if ahci_state[0].ready {
+            return if ahci_flush(ahci_mmio, mmu, cpu, hhdm, ahci_state) { 1 } else { 0 };
+        }
+        if blk_state[0].ready {
+            return 1;
+        }
+        return 0;
+    }
+
+    if nr == SYS_BLK_INFO {
+        if blk_state[0].ready {
+            if a0 == 0 { return 1; }
+            if a0 == 1 { return blk_state[0].capacity_sectors; }
+            if a0 == 2 { return blk_state[0].read_ops; }
+            if a0 == 3 { return blk_state[0].write_ops; }
+            return 0;
+        }
+        if ahci_state[0].ready {
+            if a0 == 0 { return 2 | ((ahci_state[0].port as u64) << 8); }
+            if a0 == 1 { return ahci_state[0].capacity_sectors; }
+            if a0 == 2 { return ahci_state[0].read_ops; }
+            if a0 == 3 { return ahci_state[0].write_ops; }
+            if a0 == 4 { return ahci_state[0].flush_ops; }
+            return 0;
+        }
+        return 0;
+    }
+
+    if nr == SYS_KBD_SET_LAYOUT {
+        if a0 == 0 {
+            kbd_state[0].layout = 0;
+        } else if a0 == 1 {
+            kbd_state[0].layout = 1;
+        }
+        return kbd_state[0].layout as u64;
+    }
+
+    if nr == SYS_EXIT {
+        r3[0].last_exit_code = a0;
+        fb_del_release_if_owner(fb_del, caller_slot);
+        if !psched[0].active {
+            cpu.finish_user_mode();
+            return a0;
+        }
+        let cur: u32 = caller_slot;
+        let exiting_pid: u32 = procs[cur as usize].pid;
+        let exiting_pml4: u64 = procs[cur as usize].pml4_phys;
+        procs[cur as usize].state = PROC_EXITED;
+        procs[cur as usize].exit_code = a0;
+
+        let mut reaped_by_waiter: bool = false;
+        let mut w: u32 = 0;
+        while w < MAX_PROCS {
+            if procs[w as usize].state == PROC_BLOCKED_WAIT && procs[w as usize].wait_target == exiting_pid {
+                proc_wake_slot(mmu, procs, w, a0);
+                reaped_by_waiter = true;
+            }
+            w += 1;
+        }
+
+        let next: i32 = proc_pick_next_runnable(procs, cur);
+        if next >= 0 {
+            let nu: u32 = next as u32;
+            psched[0].current_slot = nu;
+            cpu.set_kernel_stack(procs[nu as usize].kstack_top);
+            // Troca o CR3 ANTES de liberar a PML4 do processo encerrado.
+            mmu.switch_root_phys(procs[nu as usize].pml4_phys);
+            if reaped_by_waiter && exiting_pml4 != 0 && exiting_pml4 != psched[0].kernel_pml4_phys {
+                cspace_clear_proc(caps, cur);
+                procs[cur as usize].pml4_phys = 0;
+                procs[cur as usize].state = PROC_UNUSED;
+                vmm_free_user_pml4(mmu, exiting_pml4, hhdm, pmm_words, pmm_stats);
+            }
+            cpu.resume_user_frame(procs[nu as usize].saved_rsp);
+            return a0;
+        }
+
+        let rd: i32 = proc_find_blocked_read(procs);
+        if rd >= 0 {
+            let ru: u32 = rd as u32;
+            mmu.switch_root_phys(procs[ru as usize].pml4_phys);
+            if reaped_by_waiter && exiting_pml4 != 0 && exiting_pml4 != psched[0].kernel_pml4_phys {
+                cspace_clear_proc(caps, cur);
+                procs[cur as usize].pml4_phys = 0;
+                procs[cur as usize].state = PROC_UNUSED;
+                vmm_free_user_pml4(mmu, exiting_pml4, hhdm, pmm_words, pmm_stats);
+            }
+            let mut got_ch: u8 = 0;
+            while (got_ch as u32) == 0 {
+                got_ch = dispatch_poll_input(com1, kbd, cpu, kbd_state, kbd_ring, mouse);
+                if (got_ch as u32) == 0 {
+                    cpu.sti();
+                    cpu.hlt();
+                    cpu.cli();
+                }
+            }
+            proc_wake_slot(mmu, procs, ru, got_ch as u64);
+            psched[0].current_slot = ru;
+            cpu.set_kernel_stack(procs[ru as usize].kstack_top);
+            cpu.resume_user_frame(procs[ru as usize].saved_rsp);
+            return a0;
+        }
+
+        psched[0].active = false;
+        // Troca o CR3 para a PML4 do kernel ANTES de liberar a PML4 do processo encerrado.
+        mmu.switch_root_phys(psched[0].kernel_pml4_phys);
+        cpu.set_kernel_stack(cpu.proc_kstack_top(255));
+        if reaped_by_waiter && exiting_pml4 != 0 && exiting_pml4 != psched[0].kernel_pml4_phys {
+            cspace_clear_proc(caps, cur);
+            procs[cur as usize].pml4_phys = 0;
+            procs[cur as usize].state = PROC_UNUSED;
+            vmm_free_user_pml4(mmu, exiting_pml4, hhdm, pmm_words, pmm_stats);
+        }
+        cpu.finish_user_mode();
+        return a0;
+    }
+
+    return 0;
+}

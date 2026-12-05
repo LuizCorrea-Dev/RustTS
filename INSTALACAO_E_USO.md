@@ -2,7 +2,7 @@
   <img src="./rustts_language_logo.png" alt="RustTS Logo" width="220">
 </p>
 
-# Guia Oficial de Instalação e Uso — RustTS (`rtsc v2.3.1-rts`)
+# Guia Oficial de Instalação e Uso — RustTS (`rtsc v2.4.0-rts`)
 
 Bem-vindo ao **RustTS (`.rts`)**, o compilador determinístico de sistemas, motores em tempo real e controle físico de hardware baseado em **Capacidades (`cap`)**, **Arenas Escopadas ($O(1)$)** e geração nativa **SoA/AVX2**.
 
@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/LuizCorrea-Dev/RustTS/main/scripts/
 export PATH="$HOME/.rtsc/bin:$PATH"
 ```
 
-### B. Compilando a Partir do Código-Fonte (`v2.3.1-rts`)
+### B. Compilando a Partir do Código-Fonte (`v2.4.0-rts`)
 
 Com o toolchain **Rust (`cargo` / `rustc`)** instalado (via [rustup.rs](https://rustup.rs) ou `winget install Rustlang.Rustup` no Windows):
 
@@ -36,7 +36,7 @@ Com o toolchain **Rust (`cargo` / `rustc`)** instalado (via [rustup.rs](https://
 git clone https://github.com/LuizCorrea-Dev/RustTS.git
 cd RustTS
 
-# Executa os 88 testes automatizados do compilador
+# Executa os 107 testes automatizados do compilador
 cargo test
 
 # Compila o executável otimizado (LTO fat, opt-level 3)
@@ -49,7 +49,7 @@ cargo install --path .
 ### Validar a Instalação
 ```bash
 rtsc --version
-# Saída esperada: rtsc 2.3.1-rts
+# Saída esperada: rtsc 2.4.0-rts
 ```
 
 ### Requisito Opcional para Execução Nativa (`rtsc run` e `--bin`)
@@ -61,7 +61,7 @@ rtsc --version
 
 ---
 
-## 2. Manual de Comandos do Compilador (`rtsc 2.3.1-rts`)
+## 2. Manual de Comandos do Compilador (`rtsc 2.4.0-rts`)
 
 ### 2.1. Criar Novo Projeto (`rtsc init`)
 Gera `rts.toml`, `.gitignore`, `src/main.rts` (com `pub fn main() -> i32`) e `build/`:
@@ -78,7 +78,7 @@ rtsc check examples/kanori_zone_sim/src/main.rts --json-diagnostics
 ```
 Saída esperada:
 ```text
-[rtsc 2.3.1-rts] OK: 0 capability violations, 0 transitive leaks, 0 capability forgeries, 0 arena escapes.
+[rtsc 2.4.0-rts] OK: 0 capability violations, 0 transitive leaks, 0 capability forgeries, 0 arena escapes.
 ```
 
 ### 2.3. Compilar e Executar Imediatamente (`rtsc run`)
@@ -111,6 +111,11 @@ rtsc build examples/kanori_gpu_wasi_sim/src/main.rts --target mlir -o build/kano
 # Emitir LLVM IR textual (.ll) ou compilar direto de LLVM IR para binário nativo (--bin)
 rtsc build examples/kanori_gpu_wasi_sim/src/main.rts --target llvm-ir -o build/kanori.ll
 rtsc build examples/kanori_gpu_wasi_sim/src/main.rts --target llvm-ir --bin -o build/kanori_llvm.exe
+
+# Compilar alvos Bare-Metal & OS-Dev freestanding (`0 XMM`, `W^X strict`)
+rtsc build rts-core/kernel/boot/kernel_main.rts --target=baremetal-x86_64 -o rts-core/build/kernel_main.o
+rtsc build rts-core/user/rts_sh/rts_sh.rts --target=userspace-x86_64 -o rts-core/build/rts_sh.o
+rtsc build firmware.rts --target=baremetal-aarch64 -o build/firmware.o
 ```
 
 ### 2.5. Gerar Compute Shaders GPU: WebGPU (`--target=wgsl`) e Vulkan/DX12 (`--target=spirv` / `spv`)

@@ -1,0 +1,306 @@
+module rts_core.ipc.ipc;
+
+import sched.proc;
+import sec.cspace;
+
+// =============================================================================
+// rts-core v1.3.0 — Comunicação Entre Processos (IPC: 16 Canais x FIFO de 8 Slots)
+//
+// Papel no microkernel:
+//   - Implementa troca de mensagens síncrona (entrega direta acordando receptor
+//     bloqueado) e assíncrona (fila circular FIFO de 8 posições por canal) entre
+//     servidores de espaço de usuário (ex.: rts-sh, fsd, netd).
+//   - Suporta alocação dinâmica de canais (7..15) e transferência atômica de
+//     capacidades (`CapSlot`) embutidas em mensagens IPC.
+// =============================================================================
+
+const IPC_MAX_CHANNELS: u32 = 16;
+const IPC_QUEUE_CAP: u32 = 8;
+const IPC_QUEUE_MASK: u32 = 7;
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Controla a fila circular (head, tail, count) e o estado de alocação de um canal IPC.
+@component
+pub struct IpcChannel {
+    pub head: u32,
+    pub tail: u32,
+    pub count: u32,
+    pub allocated: bool,
+}
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Armazena uma mensagem enfileirada no canal IPC, incluindo payload de 64 bits, PID remetente
+// e os metadados opcionais de uma capacidade delegada (`cap_type`, `cap_rights`, `cap_obj`).
+@component
+pub struct IpcMsg {
+    pub payload: u64,
+    pub sender_pid: u32,
+    pub cap_type: u32,
+    pub cap_rights: u32,
+    pub cap_obj: u32,
+}
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Contabiliza métricas globais de IPC (entregas, recepções bloqueadas, descartes e transferências de cap).
+@component
+pub struct IpcStats {
+    pub deliveries: u64,
+    pub blocked_recvs: u64,
+    pub dropped: u64,
+    pub cap_transfers: u64,
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Inicializa todos os 16 canais IPC (reservando canais 0..6 como pré-alocados para serviços
+// do sistema), limpa os 128 slots de mensagens e zera `stats[0]`.
+@sealed_sig
+pub fn ipc_init(
+    chans: cap MutColumn<IpcChannel>,
+    msgs: cap MutColumn<IpcMsg>,
+    stats: cap MutColumn<IpcStats>
+) {
+    let mut c: u32 = 0;
+    while c < IPC_MAX_CHANNELS {
+        chans[c as usize] = IpcChannel {
+            head: 0,
+            tail: 0,
+            count: 0,
+            allocated: c < 7,
+        };
+        c += 1;
+    }
+    let mut m: u32 = 0;
+    while m < IPC_MAX_CHANNELS * IPC_QUEUE_CAP {
+        msgs[m as usize] = IpcMsg {
+            payload: 0,
+            sender_pid: 0,
+            cap_type: CAP_NONE,
+            cap_rights: 0,
+            cap_obj: 0,
+        };
+        m += 1;
+    }
+    stats[0] = IpcStats {
+        deliveries: 0,
+        blocked_recvs: 0,
+        dropped: 0,
+        cap_transfers: 0,
+    };
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Aloca dinamicamente o primeiro canal IPC livre no intervalo 7..15 e retorna seu ID (`>= 7`),
+// ou `-1` se todos os canais estiverem ocupados.
+@sealed_sig
+pub fn ipc_alloc_channel(chans: cap MutColumn<IpcChannel>) -> i32 {
+    let mut c: u32 = 7;
+    while c < IPC_MAX_CHANNELS {
+        if !chans[c as usize].allocated {
+            chans[c as usize] = IpcChannel {
+                head: 0,
+                tail: 0,
+                count: 0,
+                allocated: true,
+            };
+            return c as i32;
+        }
+        c += 1;
+    }
+    return -1;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Envia `payload` no canal `ch` a partir de `sender_pid`. Se houver processo bloqueado em
+// `PROC_BLOCKED_IPC` aguardando `ch`, acorda-o com entrega direta; caso contrário, enfileira
+// na FIFO do canal. Retorna `1` em sucesso ou `0` se o canal for inválido ou estiver cheio.
+@sealed_sig
+pub fn ipc_send(
+    ch: u64,
+    payload: u64,
+    sender_pid: u32,
+    mmu: cap PageTableRoot,
+    procs: cap MutColumn<ProcSlot>,
+    chans: cap MutColumn<IpcChannel>,
+    msgs: cap MutColumn<IpcMsg>,
+    stats: cap MutColumn<IpcStats>
+) -> u64 {
+    if ch >= (IPC_MAX_CHANNELS as u64) {
+        return 0;
+    }
+    let ch32: u32 = ch as u32;
+
+    // Direct delivery if a receiver process is blocked waiting on this channel.
+    let mut w: u32 = 0;
+    while w < MAX_PROCS {
+        if procs[w as usize].state == PROC_BLOCKED_IPC && procs[w as usize].ipc_wait_ch == ch32 {
+            proc_wake_slot(mmu, procs, w, payload);
+            stats[0].deliveries = stats[0].deliveries + 1;
+            return 1;
+        }
+        w += 1;
+    }
+
+    if chans[ch32 as usize].count >= IPC_QUEUE_CAP {
+        stats[0].dropped = stats[0].dropped + 1;
+        return 0;
+    }
+
+    let head: u32 = chans[ch32 as usize].head;
+    let slot_idx: u32 = ch32 * IPC_QUEUE_CAP + head;
+    msgs[slot_idx as usize] = IpcMsg {
+        payload: payload,
+        sender_pid: sender_pid,
+        cap_type: CAP_NONE,
+        cap_rights: 0,
+        cap_obj: 0,
+    };
+    chans[ch32 as usize].head = (head + 1) & IPC_QUEUE_MASK;
+    chans[ch32 as usize].count = chans[ch32 as usize].count + 1;
+    stats[0].deliveries = stats[0].deliveries + 1;
+    return 1;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Envia `payload` acompanhado de uma capacidade (`cap_type`, `cap_rights`, `cap_obj`) no canal `ch`.
+// Em entrega direta, já cria o handle no CSpace do receptor e empacota `(handle << 48) | payload[47:0]`;
+// caso contrário, enfileira a capacidade na FIFO para concessão no momento do pop. Retorna `1` ou `0`.
+@sealed_sig
+pub fn ipc_send_cap(
+    ch: u64,
+    payload: u64,
+    sender_pid: u32,
+    cap_type: u32,
+    cap_rights: u32,
+    cap_obj: u32,
+    mmu: cap PageTableRoot,
+    procs: cap MutColumn<ProcSlot>,
+    chans: cap MutColumn<IpcChannel>,
+    msgs: cap MutColumn<IpcMsg>,
+    stats: cap MutColumn<IpcStats>,
+    caps: cap MutColumn<CapSlot>,
+    cap_stats: cap MutColumn<CSpaceStats>
+) -> u64 {
+    if ch >= (IPC_MAX_CHANNELS as u64) || cap_type == CAP_NONE {
+        return 0;
+    }
+    let ch32: u32 = ch as u32;
+
+    // Direct delivery if a receiver process is blocked waiting on this channel.
+    let mut w: u32 = 0;
+    while w < MAX_PROCS {
+        if procs[w as usize].state == PROC_BLOCKED_IPC && procs[w as usize].ipc_wait_ch == ch32 {
+            let new_h: i32 = cspace_alloc_grant(caps, cap_stats, w, cap_type, cap_rights, cap_obj);
+            if new_h < 0 {
+                return 0;
+            }
+            let packed: u64 = ((new_h as u64) << 48) | (payload & 0x0000FFFFFFFFFFFF);
+            proc_wake_slot(mmu, procs, w, packed);
+            stats[0].deliveries = stats[0].deliveries + 1;
+            stats[0].cap_transfers = stats[0].cap_transfers + 1;
+            return 1;
+        }
+        w += 1;
+    }
+
+    if chans[ch32 as usize].count >= IPC_QUEUE_CAP {
+        stats[0].dropped = stats[0].dropped + 1;
+        return 0;
+    }
+
+    let head: u32 = chans[ch32 as usize].head;
+    let slot_idx: u32 = ch32 * IPC_QUEUE_CAP + head;
+    msgs[slot_idx as usize] = IpcMsg {
+        payload: payload,
+        sender_pid: sender_pid,
+        cap_type: cap_type,
+        cap_rights: cap_rights,
+        cap_obj: cap_obj,
+    };
+    chans[ch32 as usize].head = (head + 1) & IPC_QUEUE_MASK;
+    chans[ch32 as usize].count = chans[ch32 as usize].count + 1;
+    stats[0].deliveries = stats[0].deliveries + 1;
+    stats[0].cap_transfers = stats[0].cap_transfers + 1;
+    return 1;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Retira a próxima mensagem da FIFO do canal `ch` para o processo `receiver_slot`.
+// Se a mensagem contiver uma capacidade, concede-a no CSpace do receptor e retorna
+// `(new_handle << 48) | payload[47:0]`; se vazia/inválida, retorna `0xFFFFFFFFFFFFFFFF`.
+@sealed_sig
+pub fn ipc_pop_msg_cap(
+    ch: u64,
+    receiver_slot: u32,
+    chans: cap MutColumn<IpcChannel>,
+    msgs: cap MutColumn<IpcMsg>,
+    caps: cap MutColumn<CapSlot>,
+    cap_stats: cap MutColumn<CSpaceStats>
+) -> u64 {
+    if ch >= (IPC_MAX_CHANNELS as u64) {
+        return 0xFFFFFFFFFFFFFFFF;
+    }
+    let ch32: u32 = ch as u32;
+    if chans[ch32 as usize].count == 0 {
+        return 0xFFFFFFFFFFFFFFFF;
+    }
+    let tail: u32 = chans[ch32 as usize].tail;
+    let slot_idx: u32 = ch32 * IPC_QUEUE_CAP + tail;
+    let val: u64 = msgs[slot_idx as usize].payload;
+    let ct: u32 = msgs[slot_idx as usize].cap_type;
+    let cr: u32 = msgs[slot_idx as usize].cap_rights;
+    let co: u32 = msgs[slot_idx as usize].cap_obj;
+    chans[ch32 as usize].tail = (tail + 1) & IPC_QUEUE_MASK;
+    chans[ch32 as usize].count = chans[ch32 as usize].count - 1;
+    if ct != CAP_NONE {
+        let new_h: i32 = cspace_alloc_grant(caps, cap_stats, receiver_slot, ct, cr, co);
+        if new_h >= 0 {
+            return ((new_h as u64) << 48) | (val & 0x0000FFFFFFFFFFFF);
+        }
+    }
+    return val;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Verifica se o canal `ch` é válido e possui ao menos uma mensagem pendente na FIFO.
+// Retorna `true` se houver mensagem disponível, ou `false` caso contrário.
+@sealed_sig
+pub fn ipc_has_msg(ch: u64, chans: cap MutColumn<IpcChannel>) -> bool {
+    if ch >= (IPC_MAX_CHANNELS as u64) {
+        return false;
+    }
+    return chans[ch as usize].count > 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Remove e retorna o `payload` da próxima mensagem na FIFO do canal `ch` sem processar
+// transferência de capacidades. Retorna `0xFFFFFFFFFFFFFFFF` se o canal for inválido ou vazio.
+@sealed_sig
+pub fn ipc_pop_msg(
+    ch: u64,
+    chans: cap MutColumn<IpcChannel>,
+    msgs: cap MutColumn<IpcMsg>
+) -> u64 {
+    if ch >= (IPC_MAX_CHANNELS as u64) {
+        return 0xFFFFFFFFFFFFFFFF;
+    }
+    let ch32: u32 = ch as u32;
+    if chans[ch32 as usize].count == 0 {
+        return 0xFFFFFFFFFFFFFFFF;
+    }
+    let tail: u32 = chans[ch32 as usize].tail;
+    let slot_idx: u32 = ch32 * IPC_QUEUE_CAP + tail;
+    let val: u64 = msgs[slot_idx as usize].payload;
+    chans[ch32 as usize].tail = (tail + 1) & IPC_QUEUE_MASK;
+    chans[ch32 as usize].count = chans[ch32 as usize].count - 1;
+    return val;
+}

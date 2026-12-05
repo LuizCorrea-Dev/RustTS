@@ -1,0 +1,353 @@
+module rts_core.drivers.virtio_blk;
+
+import pmm;
+import drivers.pci;
+
+// =============================================================================
+// rts-core v1.0.0 — Driver VirtIO-Blk Legado (PCI Vendor 0x1AF4, Dev 0x1001)
+//
+// Papel no microkernel:
+//   - Fornece leitura e escrita síncrona de blocos (setores de 512 bytes) em
+//     discos virtuais VirtIO no QEMU/KVM, 100% em RustTS puro.
+//   - Configura a Virtqueue 0 em frames físicos contíguos de DMA via HHDM e
+//     comunica-se com o barramento de I/O limitado (`PortIO<0x0000>`).
+// =============================================================================
+
+const VIRTIO_PCI_VENDOR: u32 = 0x1AF4;
+const VIRTIO_PCI_BLK_DEV: u32 = 0x1001;
+
+const VRING_DESC_F_NEXT: u16 = 1;
+const VRING_DESC_F_WRITE: u16 = 2;
+
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Armazena o estado da fila Virtqueue 0, endereços DMA, capacidade em setores e contadores de I/O.
+@component
+pub struct VirtioBlkState {
+    pub ready: bool,
+    pub io_base: u16,
+    pub queue_size: u16,
+    pub used_offset: u64,
+    pub ring_phys: u64,
+    pub dma_phys: u64,
+    pub avail_idx: u16,
+    pub capacity_sectors: u64,
+    pub read_ops: u64,
+    pub write_ops: u64,
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Escreve um inteiro `val` de 16 bits em little-endian no endereço físico `phys` via HHDM.
+@sealed_sig
+fn virtio_phys_write_u16(mmu: cap PageTableRoot, hhdm: u64, phys: u64, val: u16) {
+    mmu.write_phys_u8(hhdm, phys + 0, (val & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, phys + 1, ((val >> 8) & 0xFF) as u8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Lê e retorna um inteiro de 16 bits em little-endian a partir do endereço físico `phys` via HHDM.
+@sealed_sig
+fn virtio_phys_read_u16(mmu: cap PageTableRoot, hhdm: u64, phys: u64) -> u16 {
+    let b0: u16 = mmu.read_phys_u8(hhdm, phys + 0) as u16;
+    let b1: u16 = mmu.read_phys_u8(hhdm, phys + 1) as u16;
+    return b0 | (b1 << 8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Escreve um inteiro `val` de 32 bits em little-endian no endereço físico `phys` via HHDM.
+@sealed_sig
+fn virtio_phys_write_u32(mmu: cap PageTableRoot, hhdm: u64, phys: u64, val: u32) {
+    mmu.write_phys_u8(hhdm, phys + 0, (val & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, phys + 1, ((val >> 8) & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, phys + 2, ((val >> 16) & 0xFF) as u8);
+    mmu.write_phys_u8(hhdm, phys + 3, ((val >> 24) & 0xFF) as u8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Descobre o dispositivo VirtIO-Blk no PCI, negocia features legadas, aloca a Virtqueue 0
+// e o frame de DMA no PMM, lê a capacidade total de setores e ativa o estado DRIVER_OK.
+// Preenche `blk[0]` e retorna `true` se a inicialização for concluída com sucesso.
+@sealed_sig
+pub fn virtio_blk_init(
+    pci_cfg: cap PortIO<0xCF8>,
+    io_bus: cap PortIO<0x0000>,
+    mmu: cap PageTableRoot,
+    cpu: cap CpuControl,
+    hhdm: u64,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    pmm_stats: cap MutColumn<PmmStats>,
+    pci_dev: cap MutColumn<PciDevice>,
+    blk: cap MutColumn<VirtioBlkState>
+) -> bool {
+    blk[0] = VirtioBlkState {
+        ready: false,
+        io_base: 0,
+        queue_size: 0,
+        used_offset: 0,
+        ring_phys: 0,
+        dma_phys: 0,
+        avail_idx: 0,
+        capacity_sectors: 0,
+        read_ops: 0,
+        write_ops: 0,
+    };
+
+    if !pci_find_device(pci_cfg, VIRTIO_PCI_VENDOR, VIRTIO_PCI_BLK_DEV, pci_dev) {
+        return false;
+    }
+    let bar0: u32 = pci_dev[0].bar0;
+    if (bar0 & 1) == 0 {
+        return false;
+    }
+    let io_base: u16 = (bar0 & 0xFFFC) as u16;
+
+    // Reset + Acknowledge + Driver (bounded to 64-byte VirtIO BAR0 window)
+    pci_bar_out_u8(io_bus, io_base, 64 as u16, 0x12 as u16, 0 as u8);
+    cpu.barrier();
+    pci_bar_out_u8(io_bus, io_base, 64 as u16, 0x12 as u16, 1 as u8);
+    cpu.barrier();
+    pci_bar_out_u8(io_bus, io_base, 64 as u16, 0x12 as u16, 3 as u8);
+    cpu.barrier();
+
+    let _dev_feat: u32 = pci_bar_in_u32(io_bus, io_base, 64 as u16, 0x00 as u16);
+    pci_bar_out_u32(io_bus, io_base, 64 as u16, 0x04 as u16, 0 as u32);
+
+    // Select queue 0 and query its size
+    pci_bar_out_u16(io_bus, io_base, 64 as u16, 0x0E as u16, 0 as u16);
+    cpu.barrier();
+    let qsz: u16 = pci_bar_in_u16(io_bus, io_base, 64 as u16, 0x0C as u16);
+    if qsz < 8 || qsz > 256 {
+        return false;
+    }
+
+    let qsz64: u64 = qsz as u64;
+    let avail_end: u64 = 16 * qsz64 + 6 + 2 * qsz64;
+    let used_off: u64 = (avail_end + 4095) & 0xFFFFFFFFFFFFF000;
+    let total_ring_bytes: u64 = used_off + 6 + 8 * qsz64;
+    let ring_pages: u64 = (total_ring_bytes + 4095) / 4096;
+
+    let ring_phys: u64 = pmm_alloc_contiguous(ring_pages, pmm_words, pmm_stats);
+    let dma_phys: u64 = pmm_alloc_frame(pmm_words, pmm_stats);
+    if ring_phys == 0 || dma_phys == 0 {
+        return false;
+    }
+
+    let mut p: u64 = 0;
+    while p < ring_pages {
+        mmu.zero_phys_page(hhdm, ring_phys + p * 4096);
+        p += 1;
+    }
+    mmu.zero_phys_page(hhdm, dma_phys);
+
+    pci_bar_out_u32(io_bus, io_base, 64 as u16, 0x08 as u16, (ring_phys >> 12) as u32);
+    cpu.barrier();
+
+    let cap_lo: u64 = pci_bar_in_u32(io_bus, io_base, 64 as u16, 0x14 as u16) as u64;
+    let cap_hi: u64 = pci_bar_in_u32(io_bus, io_base, 64 as u16, 0x18 as u16) as u64;
+    let cap_sectors: u64 = cap_lo | (cap_hi << 32);
+
+    pci_bar_out_u8(io_bus, io_base, 64 as u16, 0x12 as u16, 7 as u8);
+    cpu.barrier();
+
+    blk[0] = VirtioBlkState {
+        ready: true,
+        io_base: io_base,
+        queue_size: qsz,
+        used_offset: used_off,
+        ring_phys: ring_phys,
+        dma_phys: dma_phys,
+        avail_idx: 0,
+        capacity_sectors: cap_sectors,
+        read_ops: 0,
+        write_ops: 0,
+    };
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Zera os 512 bytes do buffer de dados de setor localizado em `blk[0].dma_phys + 512`.
+@sealed_sig
+pub fn virtio_blk_clear_buf(
+    mmu: cap PageTableRoot,
+    hhdm: u64,
+    blk: cap MutColumn<VirtioBlkState>
+) {
+    if !blk[0].ready {
+        return;
+    }
+    let buf_phys: u64 = blk[0].dma_phys + 512;
+    let mut i: u64 = 0;
+    while i < 512 {
+        mmu.write_phys_u8(hhdm, buf_phys + i, 0 as u8);
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Limpa o buffer de setor e copia a string `s` (até 511 bytes) para o payload DMA em `dma_phys + 512`.
+@sealed_sig
+pub fn virtio_blk_buf_write_str(
+    mmu: cap PageTableRoot,
+    hhdm: u64,
+    blk: cap MutColumn<VirtioBlkState>,
+    s: str
+) {
+    if !blk[0].ready {
+        return;
+    }
+    virtio_blk_clear_buf(mmu, hhdm, blk);
+    let buf_phys: u64 = blk[0].dma_phys + 512;
+    let n: usize = s.len();
+    let limit: usize = if n > 511 { 511 } else { n };
+    let mut i: usize = 0;
+    while i < limit {
+        mmu.write_phys_u8(hhdm, buf_phys + (i as u64), s.byte_at(i));
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Compara o início do buffer DMA de setor (`dma_phys + 512`) com a string `expected`.
+// Retorna `true` se todos os bytes coincidirem e o driver estiver pronto.
+@sealed_sig
+pub fn virtio_blk_buf_matches_str(
+    mmu: cap PageTableRoot,
+    hhdm: u64,
+    blk: cap MutColumn<VirtioBlkState>,
+    expected: str
+) -> bool {
+    if !blk[0].ready {
+        return false;
+    }
+    let buf_phys: u64 = blk[0].dma_phys + 512;
+    let n: usize = expected.len();
+    if n > 511 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let b: u8 = mmu.read_phys_u8(hhdm, buf_phys + (i as u64));
+        if b != expected.byte_at(i) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Submete uma cadeia de 3 descritores VirtIO (cabeçalho, dados de 512 bytes, byte de status)
+// para leitura (`is_write == false`) ou escrita (`is_write == true`) no setor `sector`,
+// notifica a Virtqueue 0 e aguarda conclusão em polling. Retorna `true` se o status for 0 (OK).
+@sealed_sig
+pub fn virtio_blk_rw(
+    io_bus: cap PortIO<0x0000>,
+    mmu: cap PageTableRoot,
+    cpu: cap CpuControl,
+    hhdm: u64,
+    blk: cap MutColumn<VirtioBlkState>,
+    sector: u64,
+    is_write: bool
+) -> bool {
+    if !blk[0].ready || sector >= blk[0].capacity_sectors {
+        return false;
+    }
+
+    let io_base: u16 = blk[0].io_base;
+    let qsz: u64 = blk[0].queue_size as u64;
+    let ring_phys: u64 = blk[0].ring_phys;
+    let used_off: u64 = blk[0].used_offset;
+    let dma_phys: u64 = blk[0].dma_phys;
+
+    let hdr_phys: u64 = dma_phys;
+    let data_phys: u64 = dma_phys + 512;
+    let status_phys: u64 = dma_phys + 1024;
+
+    let req_type: u32 = if is_write { VIRTIO_BLK_T_OUT } else { VIRTIO_BLK_T_IN };
+    virtio_phys_write_u32(mmu, hhdm, hdr_phys + 0, req_type);
+    virtio_phys_write_u32(mmu, hhdm, hdr_phys + 4, 0 as u32);
+    mmu.write_phys_u64(hhdm, hdr_phys + 8, sector);
+    mmu.write_phys_u8(hhdm, status_phys, 0xFF as u8);
+
+    // desc[0]: 16-byte virtio_blk_outhdr (device-readable, NEXT -> 1)
+    let d0: u64 = ring_phys;
+    mmu.write_phys_u64(hhdm, d0 + 0, hdr_phys);
+    virtio_phys_write_u32(mmu, hhdm, d0 + 8, 16 as u32);
+    virtio_phys_write_u16(mmu, hhdm, d0 + 12, VRING_DESC_F_NEXT);
+    virtio_phys_write_u16(mmu, hhdm, d0 + 14, 1 as u16);
+
+    // desc[1]: 512-byte sector payload (device-writable for read, NEXT -> 2)
+    let d1: u64 = ring_phys + 16;
+    let d1_flags: u16 = if is_write {
+        VRING_DESC_F_NEXT
+    } else {
+        VRING_DESC_F_NEXT | VRING_DESC_F_WRITE
+    };
+    mmu.write_phys_u64(hhdm, d1 + 0, data_phys);
+    virtio_phys_write_u32(mmu, hhdm, d1 + 8, 512 as u32);
+    virtio_phys_write_u16(mmu, hhdm, d1 + 12, d1_flags);
+    virtio_phys_write_u16(mmu, hhdm, d1 + 14, 2 as u16);
+
+    // desc[2]: 1-byte completion status (device-writable, no NEXT)
+    let d2: u64 = ring_phys + 32;
+    mmu.write_phys_u64(hhdm, d2 + 0, status_phys);
+    virtio_phys_write_u32(mmu, hhdm, d2 + 8, 1 as u32);
+    virtio_phys_write_u16(mmu, hhdm, d2 + 12, VRING_DESC_F_WRITE);
+    virtio_phys_write_u16(mmu, hhdm, d2 + 14, 0 as u16);
+
+    // avail.ring[avail_idx % qsz] = 0; avail.idx += 1
+    let avail_base: u64 = ring_phys + 16 * qsz;
+    let cur_avail: u16 = blk[0].avail_idx;
+    let ring_slot: u64 = (cur_avail as u64) % qsz;
+    virtio_phys_write_u16(mmu, hhdm, avail_base + 4 + 2 * ring_slot, 0 as u16);
+    cpu.barrier();
+
+    let next_avail: u16 = cur_avail + 1;
+    virtio_phys_write_u16(mmu, hhdm, avail_base + 2, next_avail);
+    cpu.barrier();
+    blk[0].avail_idx = next_avail;
+
+    // Kick Virtqueue 0
+    pci_bar_out_u16(io_bus, io_base, 64 as u16, 0x10 as u16, 0 as u16);
+
+    // Synchronous poll on used.idx with timeout guard
+    let used_idx_phys: u64 = ring_phys + used_off + 2;
+    let mut spins: u64 = 0;
+    let mut completed: bool = false;
+    while spins < 5000000 {
+        cpu.barrier();
+        let u_idx: u16 = virtio_phys_read_u16(mmu, hhdm, used_idx_phys);
+        if u_idx == next_avail {
+            completed = true;
+            break;
+        }
+        spins += 1;
+    }
+
+    let _isr: u8 = pci_bar_in_u8(io_bus, io_base, 64 as u16, 0x13 as u16);
+    if !completed {
+        return false;
+    }
+    let st: u8 = mmu.read_phys_u8(hhdm, status_phys);
+    if (st as u32) != 0 {
+        return false;
+    }
+
+    if is_write {
+        blk[0].write_ops = blk[0].write_ops + 1;
+    } else {
+        blk[0].read_ops = blk[0].read_ops + 1;
+    }
+    return true;
+}

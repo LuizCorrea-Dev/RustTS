@@ -1,0 +1,2441 @@
+module rts_user.rts_sh;
+
+// =============================================================================
+// rts-core v1.6.0 — Shell Interativo Baseado em Capacidades em Ring 3 (`rts-sh`)
+//
+// Processo de usuário principal que orquestra os servidores de Ring 3 (`fsd.elf`,
+// `netd.elf`, `rts-wm.elf`) sob demanda, delegando subconjuntos mínimos de
+// capacidades (princípio do menor privilégio) e oferecendo comandos de disco
+// (RTSFS v3), rede (DHCP/DNS/ICMP/HTTP/UDP), editor de texto e testes de kernel.
+//
+// Capacidades Explícitas (CSpace Handles):
+//   0  : CAP_CONSOLE (READ | WRITE — entrada de teclado e saída serial)
+//   1  : CAP_RAMFS (READ — acesso somente leitura ao initrd)
+//   2  : CAP_PROC_SPAWN (SPAWN — criação e espera de processos filhos)
+//   3  : CAP_IPC_ENDPOINT (ch=0, SEND | RECV — canal com `ipc_worker`)
+//   4  : CAP_BLK_DEVICE (READ | WRITE — delegado ao `fsd.elf`)
+//   5  : CAP_IPC_ENDPOINT (ch=1, SEND | RECV — requisições ao `fsd.elf`)
+//   6  : CAP_IPC_ENDPOINT (ch=2, SEND | RECV — respostas do `fsd.elf`)
+//   7  : CAP_NET_DEVICE (READ | WRITE — delegado ao `netd.elf`)
+//   8  : CAP_SHM (id=0, 64 KiB em 0x00500000 compartilhada com `fsd` e `netd`)
+//   9  : CAP_SHM (id=1, 4 KiB delegada ao `netd.elf` para TX/RX L2)
+//   10 : CAP_IPC_ENDPOINT (ch=3, SEND | RECV — requisições ao `netd.elf`)
+//   11 : CAP_IPC_ENDPOINT (ch=4, SEND | RECV — respostas do `netd.elf`)
+//   12 : CAP_FRAMEBUFFER (WRITE — delegado ao `rts-wm.elf`)
+//   13 : CAP_IPC_ENDPOINT (ch=5, SEND | RECV — requisições ao `rts-wm.elf`)
+//   14 : CAP_IPC_ENDPOINT (ch=6, SEND | RECV — respostas do `rts-wm.elf`)
+//   15 : CAP_FACTORY (WRITE — criação dinâmica de endpoints IPC, SHM e `SYS_MMAP`)
+// =============================================================================
+
+const CAP_CON: u64 = 0;
+const CAP_FS: u64 = 1;
+const CAP_SPAWN: u64 = 2;
+const CAP_IPC0: u64 = 3;
+const CAP_FS_REQ: u64 = 5;
+const CAP_FS_REP: u64 = 6;
+const CAP_SHM0: u64 = 8;
+const CAP_NET_REQ: u64 = 10;
+const CAP_NET_REP: u64 = 11;
+const CAP_WM_REQ: u64 = 13;
+const CAP_WM_REP: u64 = 14;
+const CAP_FACTORY: u64 = 15;
+
+const GRANT_CONSOLE_WRITE: u64 = 1;
+const GRANT_IPC0_SEND: u64 = 2;
+const GRANT_FSD_SERVER: u64 = 16;
+const GRANT_NETD_SERVER: u64 = 32;
+const GRANT_WM_SERVER: u64 = 64;
+
+const SYS_READ_CHAR: u64 = 4;
+const SYS_SPAWN: u64 = 5;
+const SYS_WAIT: u64 = 6;
+const SYS_IPC_SEND: u64 = 7;
+const SYS_IPC_RECV: u64 = 8;
+const SYS_LIST_FILES: u64 = 9;
+const SYS_CAT_FILE: u64 = 10;
+const SYS_CAP_INSPECT: u64 = 14;
+const SYS_SHM_MAP: u64 = 20;
+const SYS_SPAWN_SHM: u64 = 23;
+const SYS_SEED_RAMFS_TO_SHM: u64 = 28;
+const SYS_MMAP: u64 = 29;
+const SYS_IPC_CREATE: u64 = 30;
+const SYS_SHM_CREATE: u64 = 31;
+const SYS_IPC_SEND_CAP: u64 = 32;
+const SYS_IPC_RECV_CAP: u64 = 33;
+const SYS_GET_CPU: u64 = 35;
+const SYS_YIELD: u64 = 37;
+const SYS_NET_INFO: u64 = 39;
+const SYS_BLK_INFO: u64 = 41;
+const SYS_KBD_SET_LAYOUT: u64 = 42;
+
+const FS_OP_FORMAT: u64 = 1;
+const FS_OP_WRITE_SHM: u64 = 2;
+const FS_OP_LS: u64 = 3;
+const FS_OP_CAT: u64 = 4;
+const FS_OP_RM: u64 = 5;
+const FS_OP_SHUTDOWN: u64 = 6;
+const FS_OP_LOAD_SHM: u64 = 7;
+const FS_OP_SYNC: u64 = 8;
+const FS_OP_STAT: u64 = 9;
+const FS_OP_MKDIR: u64 = 10;
+const FS_OP_RMDIR: u64 = 11;
+
+const SHM_TABLE_OFF: u32 = 0xE800;
+const SHM_SUPER_OFF: u32 = 0xF000;
+const RTSFS3_MAGIC: u64 = 0x3330305346535452;
+const MAX_FS_ENTRIES: u32 = 64;
+const ENTRY_FILE: u64 = 1;
+const ENTRY_DIR: u64 = 2;
+
+const CAP_EACCES: u64 = 0xFFFFFFFFFFFFFFF3;
+const FS_ERR_EXISTS: u64 = 0xFFFFFFFFFFFFFF01;
+const FS_ERR_FULL: u64 = 0xFFFFFFFFFFFFFF02;
+const FS_ERR_INVAL: u64 = 0xFFFFFFFFFFFFFF03;
+const FS_ERR_IO: u64 = 0xFFFFFFFFFFFFFF04;
+
+const NET_OP_PING: u64 = 1;
+const NET_OP_UDP_HOST: u64 = 2;
+const NET_OP_SHUTDOWN: u64 = 3;
+const NET_OP_UDP_GET: u64 = 4;
+const NET_OP_ATTACH_DL_SHM: u64 = 5;
+const NET_OP_TCP_HTTP: u64 = 6;
+const NET_OP_PING_RICH: u64 = 7;
+const NET_OP_DNS: u64 = 8;
+const NET_OP_HTTPGET: u64 = 9;
+const NET_OP_DHCP: u64 = 10;
+const NET_OP_WGET: u64 = 11;
+
+const NET_OUT_OFF: u32 = 57344;
+const NET_CFG_OFF: u32 = 63488;
+const NET_ARG_OFF: u32 = 61440;
+
+const WM_OP_PRINT: u64 = 1;
+const WM_OP_POLL_MOUSE: u64 = 2;
+const WM_OP_SHUTDOWN: u64 = 3;
+const WM_OP_PUTC: u64 = 4;
+const WM_OP_CLEAR: u64 = 5;
+
+const SHM_VA: u64 = 0x00500000;
+const HEAP_VA: u64 = 0x01000000;
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Compara duas strings `a` e `b` byte a byte e retorna `true` se forem idênticas.
+@sealed_sig
+fn str_eq(a: str, b: str) -> bool {
+    let na: usize = a.len();
+    let nb: usize = b.len();
+    if na != nb {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < na {
+        if a.byte_at(i) != b.byte_at(i) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Verifica se `s` começa com `prefix` e possui ao menos um caractere após o
+// prefixo (usado para comandos que exigem argumento). Retorna `true` se casar.
+@sealed_sig
+fn str_starts_with(s: str, prefix: str) -> bool {
+    let ns: usize = s.len();
+    let np: usize = prefix.len();
+    if ns <= np {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < np {
+        if s.byte_at(i) != prefix.byte_at(i) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Empacota até 8 bytes da string `s` a partir do deslocamento `off` em um `u64`
+// little-endian para envio em mensagens IPC (nomes de arquivos/mensagens).
+@sealed_sig
+fn pack_str_u64(s: str, off: usize) -> u64 {
+    let n: usize = s.len();
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 && (off + i) < n {
+        let b: u64 = s.byte_at(off + i) as u64;
+        acc = acc | (b << ((i as u64) * 8));
+        i += 1;
+    }
+    return acc;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Garante que o servidor de arquivos `fsd.elf` esteja em execução: se `cur_pid`
+// for inválido, inicia o processo via `SYS_SPAWN` delegando `GRANT_FSD_SERVER`.
+// Retorna o PID ativo do `fsd`.
+@sealed_sig
+fn ensure_fsd(sys: cap UserSyscall, cur_pid: u64) -> u64 {
+    if cur_pid < 8 {
+        return cur_pid;
+    }
+    let pid: u64 = sys.call_str(
+        SYS_SPAWN,
+        "fsd.elf",
+        (CAP_SPAWN << 32) | (GRANT_CONSOLE_WRITE | GRANT_FSD_SERVER)
+    );
+    if pid < 8 {
+        return pid;
+    }
+    return pid;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Garante que o servidor de rede `netd.elf` esteja em execução: se `cur_pid`
+// for inválido (>= 8), inicia o processo via `SYS_SPAWN` delegando `GRANT_NETD_SERVER`.
+// Retorna o PID ativo do `netd` (0..7) ou código de erro (`CAP_EACCES` / `ABI_ERR_GENERIC`).
+@sealed_sig
+fn ensure_netd(sys: cap UserSyscall, cur_pid: u64) -> u64 {
+    if cur_pid < 8 {
+        return cur_pid;
+    }
+    return sys.call_str(
+        SYS_SPAWN,
+        "netd.elf",
+        (CAP_SPAWN << 32) | (GRANT_CONSOLE_WRITE | GRANT_NETD_SERVER)
+    );
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Garante que o compositor gráfico `rts-wm.elf` esteja em execução: se `cur_pid`
+// for inválido (>= 8), inicia o processo via `SYS_SPAWN` delegando `GRANT_WM_SERVER`.
+// Retorna o PID ativo do `rts-wm` (0..7) ou código de erro.
+@sealed_sig
+fn ensure_wm(sys: cap UserSyscall, cur_pid: u64) -> u64 {
+    if cur_pid < 8 {
+        return cur_pid;
+    }
+    return sys.call_str(
+        SYS_SPAWN,
+        "rts-wm.elf",
+        (CAP_SPAWN << 32) | (GRANT_CONSOLE_WRITE | GRANT_WM_SERVER)
+    );
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Envia a palavra `word` ao endpoint `CAP_WM_REQ` do `rts-wm` via `sys`,
+// cedendo a CPU (`SYS_YIELD`) em caso de fila cheia até conseguir enviar.
+// Retorna valor diferente de 0 em sucesso ou 0 se exceder as tentativas.
+@sealed_sig
+fn wm_ipc_send(sys: cap UserSyscall, word: u64) -> u64 {
+    let mut tries: u32 = 0;
+    while tries < 50000 {
+        let ok: u64 = sys.call(SYS_IPC_SEND, CAP_WM_REQ, word, 0);
+        if ok != 0 {
+            return ok;
+        }
+        let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+        tries += 1;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Encaminha a string `s` ao terminal gráfico do `rts-wm` (se `wm_pid` estiver
+// ativo) empacotando até 6 bytes por mensagem `WM_OP_PUTC`.
+@sealed_sig
+fn wm_send_str(sys: cap UserSyscall, wm_pid: u64, s: str) {
+    if wm_pid == 0xFFFFFFFFFFFFFFFF {
+        return;
+    }
+    let n: usize = s.len();
+    let mut i: usize = 0;
+    while i < n {
+        let mut cnt: u64 = 0;
+        let mut pack: u64 = 0;
+        while cnt < 6 && (i + (cnt as usize)) < n {
+            let b: u64 = s.byte_at(i + (cnt as usize)) as u64;
+            pack = pack | (b << (cnt * 8));
+            cnt += 1;
+        }
+        let msg: u64 = (WM_OP_PUTC << 56) | (cnt << 48) | pack;
+        let _s: u64 = wm_ipc_send(sys, msg);
+        i += cnt as usize;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Envia um único byte `b` (ex.: backspace) ao terminal gráfico do `rts-wm` via
+// `WM_OP_PUTC` quando `wm_pid` está ativo.
+@sealed_sig
+fn wm_send_byte(sys: cap UserSyscall, wm_pid: u64, b: u8) {
+    if wm_pid == 0xFFFFFFFFFFFFFFFF {
+        return;
+    }
+    let msg: u64 = (WM_OP_PUTC << 56) | (1 << 48) | (b as u64);
+    let _s: u64 = wm_ipc_send(sys, msg);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Escreve a string `s` simultaneamente no console serial (`sys.write`) e, se o
+// compositor gráfico estiver ativo (`wm_pid`), no terminal do `rts-wm`.
+@sealed_sig
+fn sh_print(sys: cap UserSyscall, wm_pid: u64, s: str) {
+    let _w: u64 = sys.write(s);
+    wm_send_str(sys, wm_pid, s);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Converte os 4 bits inferiores de `v` no dígito hexadecimal ASCII ('0'..'9', 'A'..'F').
+@sealed_sig
+fn sh_hex_nib(v: u8) -> u8 {
+    let n: u8 = v & 0x0F;
+    if n < 10 {
+        return (48 as u8) + n;
+    }
+    return (55 as u8) + n;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Lê `out_len` bytes (limitado a 4000) do buffer `NET_OUT_OFF` na `shm` e
+// imprime em blocos de até 60 bytes via `sh_print`.
+@sealed_sig
+fn sh_print_shm_out(
+    sys: cap UserSyscall,
+    wm_pid: u64,
+    shm: cap MmioRegion<0x00500000>,
+    out_len: u64
+) {
+    let total: u32 = if out_len > 4000 { 4000 } else { out_len as u32 };
+    let mut chunk: str64 = str64::new();
+    let mut i: u32 = 0;
+    while i < total {
+        chunk.clear();
+        let mut c: u32 = 0;
+        while c < 60 && i < total {
+            chunk.push_byte(shm.read_u8_volatile(NET_OUT_OFF + i));
+            i += 1;
+            c += 1;
+        }
+        sh_print(sys, wm_pid, chunk.as_str());
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Converte um endereço IPv4 textual (`a.b.c.d`) em `s` a partir do índice
+// `start` para `u32` big-endian. Retorna 0 se o formato for inválido.
+@sealed_sig
+fn sh_parse_ip4(s: str, start: usize) -> u32 {
+    let n: usize = s.len();
+    if start >= n {
+        return 0;
+    }
+    let mut acc: u32 = 0;
+    let mut cur: u32 = 0;
+    let mut digits: u32 = 0;
+    let mut parts: u32 = 0;
+    let mut i: usize = start;
+    while i < n {
+        let ch: u32 = s.byte_at(i) as u32;
+        if ch >= 48 && ch <= 57 {
+            cur = cur * 10 + (ch - 48);
+            digits += 1;
+            if cur > 255 || digits > 3 {
+                return 0;
+            }
+        } else if ch == 46 {
+            if digits == 0 || parts >= 3 {
+                return 0;
+            }
+            acc = (acc << 8) | cur;
+            cur = 0;
+            digits = 0;
+            parts += 1;
+        } else {
+            return 0;
+        }
+        i += 1;
+    }
+    if parts != 3 || digits == 0 {
+        return 0;
+    }
+    return (acc << 8) | cur;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Formata o endereço IPv4 `ip` (`u32`) como `a.b.c.d` e imprime via `sh_print`.
+@sealed_sig
+fn sh_print_ip4(sys: cap UserSyscall, wm_pid: u64, ip: u32) {
+    let mut s: str64 = str64::new();
+    s.push_u32((ip >> 24) & 0xFF);
+    s.push_str(".");
+    s.push_u32((ip >> 16) & 0xFF);
+    s.push_str(".");
+    s.push_u32((ip >> 8) & 0xFF);
+    s.push_str(".");
+    s.push_u32(ip & 0xFF);
+    sh_print(sys, wm_pid, s.as_str());
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Consulta `SYS_NET_INFO` via `sys` e a configuração IPv4/DHCP em `shm[NET_CFG_OFF]`,
+// imprimindo o relatório completo da interface de rede (`netinfo`).
+@sealed_sig
+fn sh_print_netinfo(sys: cap UserSyscall, wm_pid: u64, shm: cap MmioRegion<0x00500000>) {
+    let info0: u64 = sys.call(SYS_NET_INFO, 0, 0, 0);
+    let kind: u64 = info0 & 0xFF;
+    if kind == 0 {
+        sh_print(sys, wm_pid, "Status   : OFFLINE (no supported NIC)\n");
+        return;
+    }
+    let id_or_bar: u32 = ((info0 >> 16) & 0xFFFF) as u32;
+    let rx_qsz: u32 = ((info0 >> 32) & 0xFFFF) as u32;
+    let tx_qsz: u32 = ((info0 >> 48) & 0xFFFF) as u32;
+    let tx_pkts: u64 = sys.call(SYS_NET_INFO, 1, 0, 0);
+    let rx_pkts: u64 = sys.call(SYS_NET_INFO, 2, 0, 0);
+    let tx_bytes: u64 = sys.call(SYS_NET_INFO, 3, 0, 0);
+    let rx_bytes: u64 = sys.call(SYS_NET_INFO, 4, 0, 0);
+    let mac: u64 = sys.call(SYS_NET_INFO, 5, 0, 0);
+
+    sh_print(sys, wm_pid, "Status   : ONLINE\n");
+    let mut l1: str128 = str128::new();
+    if kind == 2 {
+        l1.push_str("Driver   : Intel e1000 (dev=0x");
+    } else {
+        l1.push_str("Driver   : VirtIO-Net Legacy (BAR0=0x");
+    }
+    l1.push_byte(sh_hex_nib(((id_or_bar >> 12) & 0xF) as u8));
+    l1.push_byte(sh_hex_nib(((id_or_bar >> 8) & 0xF) as u8));
+    l1.push_byte(sh_hex_nib(((id_or_bar >> 4) & 0xF) as u8));
+    l1.push_byte(sh_hex_nib((id_or_bar & 0xF) as u8));
+    l1.push_str(", qsz=");
+    l1.push_u32(rx_qsz);
+    l1.push_str("/");
+    l1.push_u32(tx_qsz);
+    l1.push_str(")\n");
+    sh_print(sys, wm_pid, l1.as_str());
+
+    let mut l2: str64 = str64::new();
+    l2.push_str("MAC      : ");
+    let mut mi: u32 = 0;
+    while mi < 6 {
+        let b: u8 = ((mac >> ((mi as u64) * 8)) & 0xFF) as u8;
+        l2.push_byte(sh_hex_nib(b >> 4));
+        l2.push_byte(sh_hex_nib(b));
+        if mi < 5 {
+            l2.push_byte(58 as u8);
+        }
+        mi += 1;
+    }
+    l2.push_str("\n");
+    sh_print(sys, wm_pid, l2.as_str());
+
+    let cfg_ip: u32 = shm.read_u32_volatile(NET_CFG_OFF + 0);
+    let cfg_mask: u32 = shm.read_u32_volatile(NET_CFG_OFF + 4);
+    let cfg_gw: u32 = shm.read_u32_volatile(NET_CFG_OFF + 8);
+    let cfg_dns: u32 = shm.read_u32_volatile(NET_CFG_OFF + 12);
+    let cfg_dhcp: u32 = shm.read_u32_volatile(NET_CFG_OFF + 16);
+
+    let eff_ip: u32 = if cfg_ip != 0 { cfg_ip } else { 0x0A00020F };
+    let eff_mask: u32 = if cfg_mask != 0 { cfg_mask } else { 0xFFFFFF00 };
+    let eff_gw: u32 = if cfg_gw != 0 { cfg_gw } else { 0x0A000202 };
+    let eff_dns: u32 = if cfg_dns != 0 { cfg_dns } else { 0x01010101 };
+
+    sh_print(sys, wm_pid, "IPv4     : ");
+    sh_print_ip4(sys, wm_pid, eff_ip);
+    sh_print(sys, wm_pid, " / ");
+    sh_print_ip4(sys, wm_pid, eff_mask);
+    if cfg_dhcp == 1 {
+        sh_print(sys, wm_pid, " (DHCP)\n");
+    } else {
+        sh_print(sys, wm_pid, " (Static Fallback)\n");
+    }
+
+    sh_print(sys, wm_pid, "Gateway  : ");
+    sh_print_ip4(sys, wm_pid, eff_gw);
+    sh_print(sys, wm_pid, "\n");
+
+    sh_print(sys, wm_pid, "DNS      : ");
+    sh_print_ip4(sys, wm_pid, eff_dns);
+    sh_print(sys, wm_pid, ":53 (UDP)\n");
+
+    let mut l3: str128 = str128::new();
+    l3.push_str("TX       : ");
+    l3.push_u64(tx_pkts);
+    l3.push_str(" pkts (");
+    l3.push_u64(tx_bytes);
+    l3.push_str(" bytes)\n");
+    sh_print(sys, wm_pid, l3.as_str());
+
+    let mut l4: str128 = str128::new();
+    l4.push_str("RX       : ");
+    l4.push_u64(rx_pkts);
+    l4.push_str(" pkts (");
+    l4.push_u64(rx_bytes);
+    l4.push_str(" bytes)\n");
+    sh_print(sys, wm_pid, l4.as_str());
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Imprime `len` bytes imprimíveis (até 2048) a partir de `shm + base_off` no
+// console e no terminal gráfico, garantindo quebra de linha ao final.
+@sealed_sig
+fn sh_print_shm_range(
+    sys: cap UserSyscall,
+    wm_pid: u64,
+    shm: cap MmioRegion<0x00500000>,
+    base_off: u32,
+    len: u64
+) {
+    let total: u32 = if len > 2048 { 2048 } else { len as u32 };
+    let mut chunk: str64 = str64::new();
+    let mut i: u32 = 0;
+    let mut last_nl: bool = false;
+    while i < total {
+        chunk.clear();
+        let mut c: u32 = 0;
+        while c < 60 && i < total {
+            let b: u8 = shm.read_u8_volatile(base_off + i);
+            let bv: u32 = b as u32;
+            if bv == 10 {
+                chunk.push_byte(b);
+                last_nl = true;
+            } else if bv >= 32 && bv <= 126 {
+                chunk.push_byte(b);
+                last_nl = false;
+            }
+            i += 1;
+            c += 1;
+        }
+        sh_print(sys, wm_pid, chunk.as_str());
+    }
+    if !last_nl {
+        sh_print(sys, wm_pid, "\n");
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Percorre a tabela de entradas RTSFS v3 em `shm` e imprime todos os diretórios
+// e arquivos filhos de `dir_id` (ou `(empty)` se vazio).
+@sealed_sig
+fn sh_print_dir_from_shm(
+    sys: cap UserSyscall,
+    wm_pid: u64,
+    shm: cap MmioRegion<0x00500000>,
+    dir_id: u64
+) {
+    let mut count: u32 = 0;
+    let mut e: u32 = 0;
+    while e < MAX_FS_ENTRIES {
+        let eoff: u32 = SHM_TABLE_OFF + e * 32;
+        let meta: u64 = shm.read_u64_volatile(eoff + 0);
+        let et: u64 = meta & 0xFF;
+        if (et == ENTRY_FILE || et == ENTRY_DIR) && ((meta >> 24) & 0xFF) == dir_id {
+            let nlen: u64 = (meta >> 8) & 0xFF;
+            let fsz: u64 = (meta >> 32) & 0xFFFFFFFF;
+            let elo: u64 = shm.read_u64_volatile(eoff + 16);
+            let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+            let mut row: str64 = str64::new();
+            if et == ENTRY_DIR {
+                row.push_str("  <DIR>  ");
+            } else {
+                row.push_str("         ");
+            }
+            let mut ni: u64 = 0;
+            while ni < nlen && ni < 16 {
+                let b: u64 = if ni < 8 { (elo >> (ni * 8)) & 0xFF } else { (ehi >> ((ni - 8) * 8)) & 0xFF };
+                if b == 0 {
+                    break;
+                }
+                row.push_byte(b as u8);
+                ni += 1;
+            }
+            if et == ENTRY_FILE {
+                row.push_str("  (");
+                row.push_u64(fsz);
+                row.push_str(" bytes)");
+            }
+            row.push_str("\n");
+            sh_print(sys, wm_pid, row.as_str());
+            count += 1;
+        }
+        e += 1;
+    }
+    if count == 0 {
+        sh_print(sys, wm_pid, "  (empty)\n");
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Traduz um código de erro retornado pelo servidor `fsd` ou kernel (`CAP_EACCES`,
+// `FS_ERR_*`) em uma mensagem clara no console e no Terminal GUI.
+@sealed_sig
+fn sh_print_fs_err(sys: cap UserSyscall, wm_pid: u64, err_code: u64) {
+    if err_code == CAP_EACCES {
+        sh_print(sys, wm_pid, "Error: CAP_EACCES (permission denied)\n");
+    } else if err_code == FS_ERR_EXISTS {
+        sh_print(sys, wm_pid, "Error: already exists\n");
+    } else if err_code == FS_ERR_FULL {
+        sh_print(sys, wm_pid, "Error: disk full or max 64 entries\n");
+    } else if err_code == FS_ERR_INVAL {
+        sh_print(sys, wm_pid, "Error: invalid path or name\n");
+    } else if err_code == FS_ERR_IO {
+        sh_print(sys, wm_pid, "Error: disk I/O failure\n");
+    } else {
+        sh_print(sys, wm_pid, "Error: filesystem operation failed\n");
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Consulta na tabela RTSFS v3 em `shm` o tipo (`ENTRY_FILE=1`, `ENTRY_DIR=2` ou
+// `0` se ausente) de uma entrada chamada `name` dentro do diretório `parent_id`.
+@sealed_sig
+fn sh_find_entry_type(
+    shm: cap MmioRegion<0x00500000>,
+    parent_id: u64,
+    name: str
+) -> u64 {
+    let nlo: u64 = pack_str_u64(name, 0);
+    let nhi: u64 = pack_str_u64(name, 8);
+    let mut e: u32 = 0;
+    while e < MAX_FS_ENTRIES {
+        let eoff: u32 = SHM_TABLE_OFF + e * 32;
+        let meta: u64 = shm.read_u64_volatile(eoff + 0);
+        let et: u64 = meta & 0xFF;
+        if (et == ENTRY_FILE || et == ENTRY_DIR) && ((meta >> 24) & 0xFF) == parent_id {
+            let elo: u64 = shm.read_u64_volatile(eoff + 16);
+            let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+            if elo == nlo && ehi == nhi {
+                return et;
+            }
+        }
+        e += 1;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Busca na tabela RTSFS v3 em `shm` um subdiretório chamado `name` dentro de
+// `parent_id`. Retorna o `entry_id` do diretório encontrado ou -1 se ausente.
+@sealed_sig
+fn sh_find_dir_child(
+    shm: cap MmioRegion<0x00500000>,
+    parent_id: u64,
+    name: str
+) -> i64 {
+    let nlo: u64 = pack_str_u64(name, 0);
+    let nhi: u64 = pack_str_u64(name, 8);
+    let mut e: u32 = 0;
+    while e < MAX_FS_ENTRIES {
+        let eoff: u32 = SHM_TABLE_OFF + e * 32;
+        let meta: u64 = shm.read_u64_volatile(eoff + 0);
+        if (meta & 0xFF) == ENTRY_DIR && ((meta >> 24) & 0xFF) == parent_id {
+            let elo: u64 = shm.read_u64_volatile(eoff + 16);
+            let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+            if elo == nlo && ehi == nhi {
+                return ((meta >> 16) & 0xFF) as i64;
+            }
+        }
+        e += 1;
+    }
+    return -1;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Retorna o ID do diretório pai de `dir_id` consultando a tabela RTSFS v3 em
+// `shm` (retorna 0 para a raiz ou se não encontrado).
+@sealed_sig
+fn sh_parent_of_dir(shm: cap MmioRegion<0x00500000>, dir_id: u64) -> u64 {
+    if dir_id == 0 {
+        return 0;
+    }
+    let mut e: u32 = 0;
+    while e < MAX_FS_ENTRIES {
+        let eoff: u32 = SHM_TABLE_OFF + e * 32;
+        let meta: u64 = shm.read_u64_volatile(eoff + 0);
+        if (meta & 0xFF) == ENTRY_DIR && ((meta >> 16) & 0xFF) == dir_id {
+            return (meta >> 24) & 0xFF;
+        }
+        e += 1;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Resolve um caminho relativo ou absoluto `path` a partir de `cwd_id` na tabela
+// RTSFS v3 em `shm` (suporta `.`, `..` e `/` inicial). Retorna o ID do diretório
+// resultante ou -1 se algum componente não existir.
+@sealed_sig
+fn sh_resolve_dir(
+    shm: cap MmioRegion<0x00500000>,
+    cwd_id: u64,
+    path: str
+) -> i64 {
+    let n: usize = path.len();
+    if n == 0 {
+        return cwd_id as i64;
+    }
+    let mut cur: u64 = cwd_id;
+    let mut i: usize = 0;
+    if (path.byte_at(0) as u32) == 47 {
+        cur = 0;
+        i = 1;
+    }
+    let mut seg: str64 = str64::new();
+    while i < n {
+        while i < n && (path.byte_at(i) as u32) == 47 {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        seg.clear();
+        while i < n && (path.byte_at(i) as u32) != 47 && seg.len() < 16 {
+            seg.push_byte(path.byte_at(i));
+            i += 1;
+        }
+        let s: str = seg.as_str();
+        if str_eq(s, ".") {
+            // stay
+        } else if str_eq(s, "..") {
+            cur = sh_parent_of_dir(shm, cur);
+        } else {
+            let nxt: i64 = sh_find_dir_child(shm, cur, s);
+            if nxt < 0 {
+                return -1;
+            }
+            cur = nxt as u64;
+        }
+    }
+    return cur as i64;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Resolve o diretório pai de `path` (tudo antes da última barra `/`) a partir
+// de `cwd_id` em `shm`. Retorna o ID do diretório pai ou -1 se inválido.
+@sealed_sig
+fn sh_resolve_parent_id(
+    shm: cap MmioRegion<0x00500000>,
+    cwd_id: u64,
+    path: str
+) -> i64 {
+    let mut end: usize = path.len();
+    while end > 1 && (path.byte_at(end - 1) as u32) == 47 {
+        end -= 1;
+    }
+    let mut last_slash: i64 = -1;
+    let mut i: usize = 0;
+    while i < end {
+        if (path.byte_at(i) as u32) == 47 {
+            last_slash = i as i64;
+        }
+        i += 1;
+    }
+    if last_slash < 0 {
+        return cwd_id as i64;
+    }
+    if last_slash == 0 {
+        return 0;
+    }
+    let mut dir_part: str128 = str128::new();
+    let mut j: usize = 0;
+    while j < (last_slash as usize) {
+        dir_part.push_byte(path.byte_at(j));
+        j += 1;
+    }
+    return sh_resolve_dir(shm, cwd_id, dir_part.as_str());
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Reconstrói o caminho absoluto do diretório atual `cwd_id` subindo pelos pais
+// na tabela RTSFS v3 em `shm` e imprime o resultado (`pwd`).
+@sealed_sig
+fn sh_print_pwd(
+    sys: cap UserSyscall,
+    wm_pid: u64,
+    shm: cap MmioRegion<0x00500000>,
+    cwd_id: u64
+) {
+    if cwd_id == 0 {
+        sh_print(sys, wm_pid, "/\n");
+        return;
+    }
+    let mut chain: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut depth: usize = 0;
+    let mut cur: u64 = cwd_id;
+    while cur != 0 && depth < 8 {
+        chain[depth] = cur;
+        depth += 1;
+        cur = sh_parent_of_dir(shm, cur);
+    }
+    let mut out: str128 = str128::new();
+    let mut k: usize = depth;
+    while k > 0 {
+        k -= 1;
+        out.push_byte(47 as u8);
+        let tid: u64 = chain[k];
+        let mut e: u32 = 0;
+        while e < MAX_FS_ENTRIES {
+            let eoff: u32 = SHM_TABLE_OFF + e * 32;
+            let meta: u64 = shm.read_u64_volatile(eoff + 0);
+            if (meta & 0xFF) == ENTRY_DIR && ((meta >> 16) & 0xFF) == tid {
+                let nlen: u64 = (meta >> 8) & 0xFF;
+                let elo: u64 = shm.read_u64_volatile(eoff + 16);
+                let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+                let mut ni: u64 = 0;
+                while ni < nlen && ni < 16 {
+                    let b: u64 = if ni < 8 { (elo >> (ni * 8)) & 0xFF } else { (ehi >> ((ni - 8) * 8)) & 0xFF };
+                    if b == 0 { break; }
+                    out.push_byte(b as u8);
+                    ni += 1;
+                }
+                break;
+            }
+            e += 1;
+        }
+    }
+    out.push_str("\n");
+    sh_print(sys, wm_pid, out.as_str());
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Redesenha a interface do editor de texto interativo (`edit <arquivo>`): limpa
+// o terminal gráfico, exibe cabeçalho com nome `fname`, tamanho `buf_len` e
+// estado `status`, renderiza o conteúdo em `shm` com cursor `|` em `cur_pos`.
+@sealed_sig
+fn sh_editor_redraw(
+    sys: cap UserSyscall,
+    wm_pid: u64,
+    shm: cap MmioRegion<0x00500000>,
+    fname: str,
+    buf_len: u32,
+    cur_pos: u32,
+    status: u32
+) {
+    if wm_pid != 0xFFFFFFFFFFFFFFFF {
+        let _c0: u64 = wm_ipc_send(sys, WM_OP_CLEAR << 56);
+        let _crep: u64 = sys.call(SYS_IPC_RECV, CAP_WM_REP, 0, 0);
+    }
+    let mut hdr: str64 = str64::new();
+    hdr.push_str("=== EDIT: ");
+    hdr.push_str(fname);
+    hdr.push_str(" (");
+    hdr.push_u32(buf_len);
+    hdr.push_str("B) ");
+    if status == 1 {
+        hdr.push_str("[SAVED] ===\n");
+    } else if status == 2 {
+        hdr.push_str("[MOD] ===\n");
+    } else if status == 3 {
+        hdr.push_str("[SAVE FAIL] ===\n");
+    } else {
+        hdr.push_str("===\n");
+    }
+    sh_print(sys, wm_pid, hdr.as_str());
+
+    let mut chunk: str64 = str64::new();
+    let mut i: u32 = 0;
+    let mut lines: u32 = 0;
+    while i <= buf_len && lines < 30 {
+        chunk.clear();
+        let mut c: u32 = 0;
+        while c < 56 && i <= buf_len && lines < 30 {
+            if i == cur_pos {
+                chunk.push_byte(124 as u8); // '|' cursor
+                c += 1;
+                if i == buf_len {
+                    i += 1;
+                    break;
+                }
+            }
+            if i < buf_len {
+                let b: u8 = shm.read_u8_volatile(i);
+                let bv: u32 = b as u32;
+                if bv == 10 {
+                    chunk.push_byte(10 as u8);
+                    lines += 1;
+                    c += 1;
+                } else if bv >= 32 && bv <= 126 {
+                    chunk.push_byte(b);
+                    c += 1;
+                }
+            }
+            i += 1;
+        }
+        sh_print(sys, wm_pid, chunk.as_str());
+    }
+    sh_print(sys, wm_pid, "\n--- [Ctrl+S: Save]  [Ctrl+Q / ESC: Exit] ---\n");
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Executa o editor de texto interativo sobre `fname` (em `parent_id`): carrega
+// o arquivo em `shm` via `fsd`, trata setas, edição, backspace, `Ctrl+S` (salva
+// em disco com flush) e `Ctrl+Q`/ESC (sai do editor).
+@sealed_sig
+fn sh_run_editor(
+    sys: cap UserSyscall,
+    wm_pid: u64,
+    shm: cap MmioRegion<0x00500000>,
+    parent_id: u64,
+    fname: str
+) {
+    let hdr_ld: u64 = (FS_OP_LOAD_SHM << 56) | ((fname.len() as u64) << 48) | ((parent_id & 0xFF) << 16);
+    let _l0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr_ld, 0);
+    let _l1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(fname, 0), 0);
+    let _l2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(fname, 8), 0);
+    let loaded: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+    if loaded >= 0xFFFFFFFFFFFFFF00 {
+        sh_print_fs_err(sys, wm_pid, loaded);
+        return;
+    }
+
+    let mut buf_len: u32 = if loaded > 4000 { 4000 } else { loaded as u32 };
+    let mut cur_pos: u32 = buf_len;
+    let mut status: u32 = 0;
+    sh_editor_redraw(sys, wm_pid, shm, fname, buf_len, cur_pos, status);
+
+    let mut editing: bool = true;
+    while editing {
+        let ch: u64 = sys.call(SYS_READ_CHAR, 1, CAP_CON, 0);
+        if ch == 17 || ch == 27 {
+            // Ctrl+Q or ESC -> exit editor
+            editing = false;
+        } else if ch == 19 {
+            // Ctrl+S -> save to RTSFS v3 + flush
+            let save_len: u32 = if buf_len == 0 { 1 } else { buf_len };
+            if buf_len == 0 {
+                shm.write_u8_volatile(0, 10 as u8);
+            }
+            let hdr_sv: u64 = (FS_OP_WRITE_SHM << 56)
+                | ((fname.len() as u64) << 48)
+                | ((save_len as u64) << 32)
+                | ((parent_id & 0xFF) << 16);
+            let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr_sv, 0);
+            let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(fname, 0), 0);
+            let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(fname, 8), 0);
+            let rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+            if rep >= 0xFFFFFFFFFFFFFF00 {
+                status = 3;
+            } else {
+                status = 1;
+            }
+            sh_editor_redraw(sys, wm_pid, shm, fname, buf_len, cur_pos, status);
+        } else if ch == 131 {
+            // Left arrow
+            if cur_pos > 0 {
+                cur_pos -= 1;
+                sh_editor_redraw(sys, wm_pid, shm, fname, buf_len, cur_pos, status);
+            }
+        } else if ch == 132 {
+            // Right arrow
+            if cur_pos < buf_len {
+                cur_pos += 1;
+                sh_editor_redraw(sys, wm_pid, shm, fname, buf_len, cur_pos, status);
+            }
+        } else if ch == 129 {
+            // Up arrow -> move to previous newline
+            if cur_pos > 0 {
+                let mut p: u32 = cur_pos - 1;
+                while p > 0 && (shm.read_u8_volatile(p) as u32) != 10 {
+                    p -= 1;
+                }
+                cur_pos = p;
+                sh_editor_redraw(sys, wm_pid, shm, fname, buf_len, cur_pos, status);
+            }
+        } else if ch == 130 {
+            // Down arrow -> move after next newline
+            let mut p: u32 = cur_pos;
+            while p < buf_len && (shm.read_u8_volatile(p) as u32) != 10 {
+                p += 1;
+            }
+            if p < buf_len {
+                cur_pos = p + 1;
+            } else {
+                cur_pos = buf_len;
+            }
+            sh_editor_redraw(sys, wm_pid, shm, fname, buf_len, cur_pos, status);
+        } else if ch == 8 || ch == 127 {
+            if cur_pos > 0 && buf_len > 0 {
+                let mut m: u32 = cur_pos - 1;
+                while m + 1 < buf_len {
+                    shm.write_u8_volatile(m, shm.read_u8_volatile(m + 1));
+                    m += 1;
+                }
+                buf_len -= 1;
+                cur_pos -= 1;
+                status = 2;
+                sh_editor_redraw(sys, wm_pid, shm, fname, buf_len, cur_pos, status);
+            }
+        } else if ch == 10 || ch == 13 || (ch >= 32 && ch <= 126) {
+            if buf_len < 4000 {
+                let ins: u8 = if ch == 13 { 10 as u8 } else { ch as u8 };
+                let mut m: u32 = buf_len;
+                while m > cur_pos {
+                    shm.write_u8_volatile(m, shm.read_u8_volatile(m - 1));
+                    m -= 1;
+                }
+                shm.write_u8_volatile(cur_pos, ins);
+                buf_len += 1;
+                cur_pos += 1;
+                status = 2;
+                sh_editor_redraw(sys, wm_pid, shm, fname, buf_len, cur_pos, status);
+            }
+        }
+    }
+
+    if wm_pid != 0xFFFFFFFFFFFFFFFF {
+        let _c1: u64 = wm_ipc_send(sys, WM_OP_CLEAR << 56);
+        let _crep1: u64 = sys.call(SYS_IPC_RECV, CAP_WM_REP, 0, 0);
+    }
+    let mut done_m: str64 = str64::new();
+    done_m.push_str("Closed editor (");
+    done_m.push_str(fname);
+    done_m.push_str(")\n");
+    sh_print(sys, wm_pid, done_m.as_str());
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Ponto de entrada do shell `rts-sh`: mapeia `shm` (SHM0 de 64 KiB), exibe o
+// prompt `rts-sh> `, lê comandos do teclado via `sys` e despacha todas as
+// operações de disco, rede, GUI, testes de memória (`heap`/`mmaptest`), capxfer
+// e encerramento ordenado dos servidores filhos. Retorna 0 ao executar `exit`.
+@sealed_sig
+pub fn main(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    heap: cap MmioRegion<0x01000000>
+) -> u64 {
+    let _sm: u64 = sys.call(SYS_SHM_MAP, CAP_SHM0, SHM_VA, 0);
+    let _b: u64 = sys.write("[rts-sh] Ring-3 shell v1.5.0 online (type 'help')\n");
+    let mut line: str128 = str128::new();
+    let mut cmd_buf: str64 = str64::new();
+    let mut args_buf: str128 = str128::new();
+    let mut arg: str128 = str128::new();
+    let mut ch_buf: str64 = str64::new();
+    let mut fsd_pid: u64 = 0xFFFFFFFFFFFFFFFF;
+    let mut netd_pid: u64 = 0xFFFFFFFFFFFFFFFF;
+    let mut wm_pid: u64 = 0xFFFFFFFFFFFFFFFF;
+    let mut netd_dl_attached: bool = false;
+    let mut cwd_id: u64 = 0;
+
+    let mut first_wm_prompt: bool = false;
+
+    while true {
+        let _p: u64 = sys.write("rts-sh> ");
+        if wm_pid != 0xFFFFFFFFFFFFFFFF {
+            if first_wm_prompt {
+                first_wm_prompt = false;
+            } else {
+                wm_send_str(sys, wm_pid, "rts-sh> ");
+            }
+        }
+        line.clear();
+        let mut reading: bool = true;
+        while reading {
+            let ch: u64 = sys.call(SYS_READ_CHAR, 1, CAP_CON, 0);
+            if ch == 10 || ch == 13 {
+                sh_print(sys, wm_pid, "\n");
+                reading = false;
+            } else if ch == 8 || ch == 127 {
+                if line.len() > 0 {
+                    arg.clear();
+                    let mut bi: usize = 0;
+                    let target_len: usize = line.len() - 1;
+                    while bi < target_len {
+                        arg.push_byte(line.byte_at(bi));
+                        bi += 1;
+                    }
+                    line.clear();
+                    let mut bj: usize = 0;
+                    while bj < arg.len() {
+                        line.push_byte(arg.byte_at(bj));
+                        bj += 1;
+                    }
+                    let _bs: u64 = sys.write("\x08 \x08");
+                    wm_send_byte(sys, wm_pid, 8 as u8);
+                }
+            } else if ch >= 32 && ch <= 126 {
+                line.push_byte(ch as u8);
+                ch_buf.clear();
+                ch_buf.push_byte(ch as u8);
+                sh_print(sys, wm_pid, ch_buf.as_str());
+            }
+        }
+
+        let raw_cmd: str = line.as_str();
+        // Separa o nome exato do comando (até o primeiro espaço) dos argumentos já limpos (sem espaços extras)
+        let mut r_start: usize = 0;
+        let mut r_end: usize = raw_cmd.len();
+        while r_start < r_end && (raw_cmd.byte_at(r_start) as u32) == 32 {
+            r_start += 1;
+        }
+        while r_end > r_start && (raw_cmd.byte_at(r_end - 1) as u32) == 32 {
+            r_end -= 1;
+        }
+        cmd_buf.clear();
+        args_buf.clear();
+        let mut ti: usize = r_start;
+        while ti < r_end && (raw_cmd.byte_at(ti) as u32) != 32 && cmd_buf.len() < 60 {
+            cmd_buf.push_byte(raw_cmd.byte_at(ti));
+            ti += 1;
+        }
+        while ti < r_end && (raw_cmd.byte_at(ti) as u32) == 32 {
+            ti += 1;
+        }
+        while ti < r_end && args_buf.len() < 120 {
+            args_buf.push_byte(raw_cmd.byte_at(ti));
+            ti += 1;
+        }
+        let cmd_name: str = cmd_buf.as_str();
+        let args_s: str = args_buf.as_str();
+
+        if cmd_name.len() == 0 {
+            // blank line
+        } else if str_eq(cmd_name, "help") {
+            sh_print(sys, wm_pid, "Disk: diskinfo, pwd, cd [dir], mkdir <d>, rmdir <d>, ls [dir]\n");
+            sh_print(sys, wm_pid, "      cat <f>, write <f> <txt>, rm <f>, cp <s> <d>\n");
+            sh_print(sys, wm_pid, "      edit <f>, exec <f>, sync\n");
+            sh_print(sys, wm_pid, "Net : dhcp, netping [ip], netinfo, dns <host>\n");
+            sh_print(sys, wm_pid, "      httpget <host> [path], wget <host> <path> <file>\n");
+            sh_print(sys, wm_pid, "Term: clear, cls, keymap [pt|us]\n");
+            sh_print(sys, wm_pid, "OS  : help, caps, mmaptest, capxfer, wmstart, faulttest, exit\n");
+        } else if str_eq(cmd_name, "clear") || str_eq(cmd_name, "cls") {
+            if wm_pid < 8 {
+                let _c0: u64 = wm_ipc_send(sys, WM_OP_CLEAR << 56);
+                let _crep: u64 = sys.call(SYS_IPC_RECV, CAP_WM_REP, 0, 0);
+            }
+        } else if str_eq(cmd_name, "keymap") {
+            let mut req_lay: u64 = 2; // query only
+            let mut bad_arg: bool = false;
+            if str_eq(args_s, "pt") {
+                req_lay = 1;
+            } else if str_eq(args_s, "us") {
+                req_lay = 0;
+            } else if args_s.len() > 0 {
+                bad_arg = true;
+            }
+            if bad_arg {
+                sh_print(sys, wm_pid, "Usage: keymap [pt|us]\n");
+            } else {
+                let cur_lay: u64 = sys.call(SYS_KBD_SET_LAYOUT, req_lay, 0, 0);
+                if cur_lay == 1 {
+                    sh_print(sys, wm_pid, "Keymap   : PT-PT (ISO 105)\n");
+                } else {
+                    sh_print(sys, wm_pid, "Keymap   : US (ANSI)\n");
+                }
+            }
+        } else if str_eq(cmd_name, "caps") {
+            let _c: u64 = sys.call(SYS_CAP_INSPECT, 0, 0, 0);
+            sh_print(sys, wm_pid, "CSpace   : handles 0..15 active (CON,RAMFS,SPAWN,IPC,BLK,NET,SHM,FB,FACTORY)\n");
+        } else if str_eq(cmd_name, "mmaptest") {
+            let fcap: u64 = CAP_FACTORY << 32;
+            // 1. Rejeita colisão sobre página de pilha ativa (0x00800000)
+            let collide: u64 = sys.call(SYS_MMAP, 0x00800000, 1, fcap | 0);
+            // 2. Rejeita endereço do higher-half do kernel (0xFFFFFFFF80000000)
+            let hi_half: u64 = sys.call(SYS_MMAP, 0xFFFFFFFF80000000, 1, fcap | 0);
+            // 3. Rejeita overflow / fronteira não-canônica (0x00007FFFFFFFF000 + 8192)
+            let ovf: u64 = sys.call(SYS_MMAP, 0x00007FFFFFFFF000, 2, fcap | 0);
+            // 4. Alocação automática (va=0 -> 0x01000000) com CAP_FACTORY e prot=RW(0)
+            let base: u64 = sys.call(SYS_MMAP, 0, 2, fcap | 0);
+            let cpu_id: u64 = sys.call(SYS_GET_CPU, 0, 0, 0);
+            if base == CAP_EACCES {
+                sh_print(sys, wm_pid, "Error: CAP_EACCES (SYS_MMAP denied)\n");
+            } else if collide == 0 && hi_half == 0 && ovf == 0 && base == HEAP_VA && cpu_id == 0 {
+                heap.write_u64_volatile(0, 0xDEADBEEF1337C0DE);
+                heap.write_u64_volatile(4096, 0xCAFEBABE42424242);
+                let v0: u64 = heap.read_u64_volatile(0);
+                let v1: u64 = heap.read_u64_volatile(4096);
+                if v0 == 0xDEADBEEF1337C0DE && v1 == 0xCAFEBABE42424242 {
+                    sh_print(sys, wm_pid, "[rts-sh] SYS_MMAP guard+bounds+auto 8KiB @0x01000000 R/W OK\n");
+                } else {
+                    sh_print(sys, wm_pid, "[rts-sh] SYS_MMAP verify FAIL\n");
+                }
+            } else {
+                sh_print(sys, wm_pid, "[rts-sh] SYS_MMAP FAIL\n");
+            }
+        } else if str_eq(cmd_name, "capxfer") {
+            let dyn_ep: u64 = sys.call(SYS_IPC_CREATE, CAP_FACTORY, 0, 0);
+            let dyn_shm: u64 = sys.call(SYS_SHM_CREATE, CAP_FACTORY, 1, 0);
+            // Verifica que payload > 48 bits é rejeitado (sem truncamento silencioso)
+            let trunc_rej: u64 = sys.call(SYS_IPC_SEND_CAP, dyn_ep, 0x0001000000001337, (dyn_shm << 32) | 3);
+            if dyn_ep == CAP_EACCES || dyn_shm == CAP_EACCES {
+                sh_print(sys, wm_pid, "Error: CAP_EACCES (CAP_FACTORY denied)\n");
+            } else if dyn_ep < 24 && dyn_shm < 24 && trunc_rej == 0xFFFFFFFFFFFFFFFF {
+                let _s: u64 = sys.call(SYS_IPC_SEND_CAP, dyn_ep, 0x1337, (dyn_shm << 32) | 3);
+                let raw: u64 = sys.call(SYS_IPC_RECV_CAP, dyn_ep, 0, 0);
+                let new_h: u64 = raw >> 48;
+                let tag: u64 = raw & 0x0000FFFFFFFFFFFF;
+                let mut cm: str128 = str128::new();
+                cm.push_str("[rts-sh] Dynamic capxfer OK (ep=");
+                cm.push_u64(dyn_ep);
+                cm.push_str(", shm=");
+                cm.push_u64(dyn_shm);
+                cm.push_str(" -> recv_h=");
+                cm.push_u64(new_h);
+                cm.push_str(", tag=");
+                cm.push_hex(tag as u32);
+                cm.push_str(")\n");
+                sh_print(sys, wm_pid, cm.as_str());
+            } else {
+                sh_print(sys, wm_pid, "[rts-sh] Dynamic capxfer FAIL\n");
+            }
+        } else if str_eq(cmd_name, "diskinfo") {
+            let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+            let bkind: u64 = b0 & 0xFF;
+            if bkind == 0 {
+                sh_print(sys, wm_pid, "Disk     : NONE (RAMFS-only mode)\n");
+            } else {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                if fsd_pid >= 8 {
+                    if fsd_pid == CAP_EACCES { sh_print(sys, wm_pid, "Error: CAP_EACCES (cannot spawn fsd)\n"); }
+                    else { sh_print(sys, wm_pid, "Error: fsd not running\n"); }
+                } else {
+                    let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                    let fcnt: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                    if fcnt >= 0xFFFFFFFFFFFFFF00 {
+                        sh_print_fs_err(sys, wm_pid, fcnt);
+                    } else {
+                        let sectors: u64 = sys.call(SYS_BLK_INFO, 1, 0, 0);
+                        let r_ops: u64 = sys.call(SYS_BLK_INFO, 2, 0, 0);
+                        let w_ops: u64 = sys.call(SYS_BLK_INFO, 3, 0, 0);
+                        let f_ops: u64 = sys.call(SYS_BLK_INFO, 4, 0, 0);
+                        let kib: u64 = sectors / 2;
+                        let mib: u64 = kib / 1024;
+
+                        let mut d1: str64 = str64::new();
+                        if bkind == 2 {
+                            d1.push_str("Driver   : AHCI SATA (Port ");
+                            d1.push_u64((b0 >> 8) & 0xFF);
+                            d1.push_str(")\n");
+                        } else {
+                            d1.push_str("Driver   : VirtIO-Blk PCI\n");
+                        }
+                        sh_print(sys, wm_pid, d1.as_str());
+
+                        let mut d2: str128 = str128::new();
+                        d2.push_str("Capacity : ");
+                        d2.push_u64(mib);
+                        d2.push_str(" MiB (");
+                        d2.push_u64(kib);
+                        d2.push_str(" KiB, ");
+                        d2.push_u64(sectors);
+                        d2.push_str(" sectors)\n");
+                        sh_print(sys, wm_pid, d2.as_str());
+
+                        let sb_magic: u64 = shm.read_u64_volatile(SHM_SUPER_OFF + 0);
+                        let next_sec: u64 = shm.read_u64_volatile(SHM_SUPER_OFF + 8);
+                        let mut d3: str128 = str128::new();
+                        if sb_magic == RTSFS3_MAGIC {
+                            let free_sec: u64 = if sectors > next_sec { sectors - next_sec } else { 0 };
+                            d3.push_str("RTSFS v3 : VALID (entries=");
+                            d3.push_u64(fcnt);
+                            d3.push_str("/64, free=");
+                            d3.push_u64(free_sec / 2);
+                            d3.push_str(" KiB)\n");
+                        } else {
+                            d3.push_str("RTSFS v3 : UNFORMATTED (run 'fsformat')\n");
+                        }
+                        sh_print(sys, wm_pid, d3.as_str());
+
+                        let mut d4: str128 = str128::new();
+                        d4.push_str("I/O Ops  : read=");
+                        d4.push_u64(r_ops);
+                        d4.push_str(" write=");
+                        d4.push_u64(w_ops);
+                        d4.push_str(" flush=");
+                        d4.push_u64(f_ops);
+                        d4.push_str("\n");
+                        sh_print(sys, wm_pid, d4.as_str());
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "pwd") {
+            let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+            if (b0 & 0xFF) != 0 {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                if fsd_pid >= 8 {
+                    sh_print(sys, wm_pid, "Error: fsd not running\n");
+                } else {
+                    let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                    let _cnt: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                    sh_print_pwd(sys, wm_pid, shm, cwd_id);
+                }
+            } else {
+                sh_print(sys, wm_pid, "/\n");
+            }
+        } else if str_eq(cmd_name, "cd") {
+            let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+            if (b0 & 0xFF) == 0 {
+                sh_print(sys, wm_pid, "Error: no persistent disk\n");
+            } else if args_s.len() == 0 {
+                cwd_id = 0;
+                sh_print(sys, wm_pid, "/\n");
+            } else {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                if fsd_pid >= 8 {
+                    sh_print(sys, wm_pid, "Error: fsd not running\n");
+                } else {
+                    let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                    let st_rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                    if st_rep >= 0xFFFFFFFFFFFFFF00 {
+                        sh_print_fs_err(sys, wm_pid, st_rep);
+                    } else {
+                        let target_d: i64 = sh_resolve_dir(shm, cwd_id, args_s);
+                        if target_d < 0 {
+                            let pid_chk: i64 = sh_resolve_parent_id(shm, cwd_id, args_s);
+                            let mut leaf_c: str64 = str64::new();
+                            let mut ls_c: usize = 0;
+                            let mut kc: usize = 0;
+                            while kc < args_s.len() {
+                                if (args_s.byte_at(kc) as u32) == 47 { ls_c = kc + 1; }
+                                kc += 1;
+                            }
+                            while ls_c < args_s.len() && leaf_c.len() < 16 {
+                                leaf_c.push_byte(args_s.byte_at(ls_c));
+                                ls_c += 1;
+                            }
+                            if pid_chk >= 0 && leaf_c.len() > 0 && sh_find_entry_type(shm, pid_chk as u64, leaf_c.as_str()) == ENTRY_FILE {
+                                sh_print(sys, wm_pid, "Error: not a directory\n");
+                            } else {
+                                sh_print(sys, wm_pid, "Error: directory not found\n");
+                            }
+                        } else {
+                            cwd_id = target_d as u64;
+                            sh_print_pwd(sys, wm_pid, shm, cwd_id);
+                        }
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "mkdir") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: mkdir <dir>\n");
+            } else {
+                let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+                if (b0 & 0xFF) == 0 {
+                    sh_print(sys, wm_pid, "Error: no persistent disk\n");
+                } else {
+                    fsd_pid = ensure_fsd(sys, fsd_pid);
+                    if fsd_pid >= 8 {
+                        if fsd_pid == CAP_EACCES { sh_print(sys, wm_pid, "Error: CAP_EACCES (cannot spawn fsd)\n"); }
+                        else { sh_print(sys, wm_pid, "Error: fsd not running\n"); }
+                    } else {
+                        let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                        let st_rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        if st_rep >= 0xFFFFFFFFFFFFFF00 {
+                            sh_print_fs_err(sys, wm_pid, st_rep);
+                        } else {
+                            let pid_res: i64 = sh_resolve_parent_id(shm, cwd_id, args_s);
+                            let mut leaf: str64 = str64::new();
+                            let mut end: usize = args_s.len();
+                            while end > 1 && (args_s.byte_at(end - 1) as u32) == 47 { end -= 1; }
+                            let mut ls_pos: usize = 0;
+                            let mut k: usize = 0;
+                            while k < end {
+                                if (args_s.byte_at(k) as u32) == 47 { ls_pos = k + 1; }
+                                k += 1;
+                            }
+                            while ls_pos < end && leaf.len() < 16 {
+                                leaf.push_byte(args_s.byte_at(ls_pos));
+                                ls_pos += 1;
+                            }
+                            let l_str: str = leaf.as_str();
+                            if pid_res < 0 {
+                                sh_print(sys, wm_pid, "Error: parent directory not found\n");
+                            } else if l_str.len() == 0 {
+                                sh_print(sys, wm_pid, "Error: invalid directory name\n");
+                            } else {
+                                let hdr: u64 = (FS_OP_MKDIR << 56) | ((l_str.len() as u64) << 48) | (((pid_res as u64) & 0xFF) << 16);
+                                let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                                let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 0), 0);
+                                let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 8), 0);
+                                let new_id: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                                if new_id >= 0xFFFFFFFFFFFFFF00 {
+                                    sh_print_fs_err(sys, wm_pid, new_id);
+                                } else if new_id > 0 {
+                                    let mut mm: str64 = str64::new();
+                                    mm.push_str("Created dir ");
+                                    mm.push_str(l_str);
+                                    mm.push_str(" (synced)\n");
+                                    sh_print(sys, wm_pid, mm.as_str());
+                                } else {
+                                    sh_print(sys, wm_pid, "Error: mkdir failed (exists or full)\n");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "rmdir") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: rmdir <dir>\n");
+            } else {
+                let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+                if (b0 & 0xFF) == 0 {
+                    sh_print(sys, wm_pid, "Error: no persistent disk\n");
+                } else {
+                    fsd_pid = ensure_fsd(sys, fsd_pid);
+                    if fsd_pid >= 8 {
+                        sh_print(sys, wm_pid, "Error: fsd not running\n");
+                    } else {
+                        let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                        let st_rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        if st_rep >= 0xFFFFFFFFFFFFFF00 {
+                            sh_print_fs_err(sys, wm_pid, st_rep);
+                        } else {
+                            let pid_res: i64 = sh_resolve_parent_id(shm, cwd_id, args_s);
+                            let mut leaf: str64 = str64::new();
+                            let mut end: usize = args_s.len();
+                            while end > 1 && (args_s.byte_at(end - 1) as u32) == 47 { end -= 1; }
+                            let mut ls_pos: usize = 0;
+                            let mut k: usize = 0;
+                            while k < end {
+                                if (args_s.byte_at(k) as u32) == 47 { ls_pos = k + 1; }
+                                k += 1;
+                            }
+                            while ls_pos < end && leaf.len() < 16 {
+                                leaf.push_byte(args_s.byte_at(ls_pos));
+                                ls_pos += 1;
+                            }
+                            let l_str: str = leaf.as_str();
+                            if pid_res < 0 || l_str.len() == 0 {
+                                sh_print(sys, wm_pid, "Error: directory not found\n");
+                            } else {
+                                let hdr: u64 = (FS_OP_RMDIR << 56) | ((l_str.len() as u64) << 48) | (((pid_res as u64) & 0xFF) << 16);
+                                let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                                let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 0), 0);
+                                let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 8), 0);
+                                let rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                                if rep >= 0xFFFFFFFFFFFFFF00 {
+                                    sh_print_fs_err(sys, wm_pid, rep);
+                                } else if rep == 1 {
+                                    sh_print(sys, wm_pid, "Removed dir (synced)\n");
+                                } else if rep == 2 {
+                                    sh_print(sys, wm_pid, "Error: directory not empty\n");
+                                } else {
+                                    sh_print(sys, wm_pid, "Error: directory not found\n");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "ls") {
+            let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+            if (b0 & 0xFF) != 0 {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                if fsd_pid >= 8 {
+                    sh_print(sys, wm_pid, "Error: fsd not running\n");
+                } else {
+                    let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                    let st_rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                    if st_rep >= 0xFFFFFFFFFFFFFF00 {
+                        sh_print_fs_err(sys, wm_pid, st_rep);
+                    } else {
+                        let mut target_d: i64 = cwd_id as i64;
+                        if args_s.len() > 0 {
+                            target_d = sh_resolve_dir(shm, cwd_id, args_s);
+                        }
+                        if target_d < 0 {
+                            sh_print(sys, wm_pid, "Error: directory not found\n");
+                        } else {
+                            sh_print_dir_from_shm(sys, wm_pid, shm, target_d as u64);
+                        }
+                    }
+                }
+            } else {
+                let _n: u64 = sys.call(SYS_LIST_FILES, CAP_FS, 0, 0);
+                sh_print(sys, wm_pid, "(RAMFS file list sent to console)\n");
+            }
+        } else if str_eq(cmd_name, "cat") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: cat <file>\n");
+            } else {
+                let p_str: str = args_s;
+                let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+                if (b0 & 0xFF) != 0 {
+                    fsd_pid = ensure_fsd(sys, fsd_pid);
+                    if fsd_pid >= 8 {
+                        sh_print(sys, wm_pid, "Error: fsd not running\n");
+                    } else {
+                        let _st: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                        let _sc: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        let pid_res: i64 = sh_resolve_parent_id(shm, cwd_id, p_str);
+                        let mut leaf: str64 = str64::new();
+                        let mut ls_pos: usize = 0;
+                        let mut k: usize = 0;
+                        while k < p_str.len() {
+                            if (p_str.byte_at(k) as u32) == 47 { ls_pos = k + 1; }
+                            k += 1;
+                        }
+                        while ls_pos < p_str.len() && leaf.len() < 16 {
+                            leaf.push_byte(p_str.byte_at(ls_pos));
+                            ls_pos += 1;
+                        }
+                        let l_str: str = leaf.as_str();
+                        let mut fsz: u64 = 0;
+                        if pid_res >= 0 && l_str.len() > 0 {
+                            let hdr: u64 = (FS_OP_LOAD_SHM << 56) | ((l_str.len() as u64) << 48) | (((pid_res as u64) & 0xFF) << 16);
+                            let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                            let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 0), 0);
+                            let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 8), 0);
+                            fsz = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        }
+                        if fsz >= 0xFFFFFFFFFFFFFF00 {
+                            sh_print_fs_err(sys, wm_pid, fsz);
+                        } else if fsz > 0 {
+                            sh_print_shm_range(sys, wm_pid, shm, 0, fsz);
+                        } else {
+                            let ok_r: u64 = sys.call_str(SYS_CAT_FILE, p_str, CAP_FS);
+                            if ok_r == CAP_EACCES {
+                                sh_print(sys, wm_pid, "Error: CAP_EACCES (RAMFS read denied)\n");
+                            } else if ok_r == 0 {
+                                sh_print(sys, wm_pid, "Error: file not found\n");
+                            }
+                        }
+                    }
+                } else {
+                    let ok_r: u64 = sys.call_str(SYS_CAT_FILE, p_str, CAP_FS);
+                    if ok_r == CAP_EACCES {
+                        sh_print(sys, wm_pid, "Error: CAP_EACCES (RAMFS read denied)\n");
+                    } else if ok_r == 0 {
+                        sh_print(sys, wm_pid, "Error: file not found\n");
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "write") {
+            let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+            if (b0 & 0xFF) == 0 {
+                sh_print(sys, wm_pid, "Error: no persistent disk attached\n");
+            } else {
+                arg.clear();
+                let mut i: usize = 0;
+                while i < args_s.len() {
+                    let b: u8 = args_s.byte_at(i);
+                    if (b as u32) == 32 {
+                        i += 1;
+                        break;
+                    }
+                    arg.push_byte(b);
+                    i += 1;
+                }
+                while i < args_s.len() && (args_s.byte_at(i) as u32) == 32 {
+                    i += 1;
+                }
+                let mut dlen: u32 = 0;
+                while i < args_s.len() && dlen < 4096 {
+                    shm.write_u8_volatile(dlen, args_s.byte_at(i));
+                    dlen += 1;
+                    i += 1;
+                }
+                let p_str: str = arg.as_str();
+                if p_str.len() == 0 || dlen == 0 {
+                    sh_print(sys, wm_pid, "Usage: write <path> <text...>\n");
+                } else {
+                    fsd_pid = ensure_fsd(sys, fsd_pid);
+                    if fsd_pid >= 8 {
+                        sh_print(sys, wm_pid, "Error: fsd not running\n");
+                    } else {
+                        let _st: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                        let _sc: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        let pid_res: i64 = sh_resolve_parent_id(shm, cwd_id, p_str);
+                        let mut leaf: str64 = str64::new();
+                        let mut ls_pos: usize = 0;
+                        let mut k: usize = 0;
+                        while k < p_str.len() {
+                            if (p_str.byte_at(k) as u32) == 47 { ls_pos = k + 1; }
+                            k += 1;
+                        }
+                        while ls_pos < p_str.len() && leaf.len() < 16 {
+                            leaf.push_byte(p_str.byte_at(ls_pos));
+                            ls_pos += 1;
+                        }
+                        let l_str: str = leaf.as_str();
+                        if pid_res < 0 || l_str.len() == 0 {
+                            sh_print(sys, wm_pid, "Error: parent directory not found\n");
+                        } else {
+                            let hdr: u64 = (FS_OP_WRITE_SHM << 56)
+                                | ((l_str.len() as u64) << 48)
+                                | ((dlen as u64) << 32)
+                                | (((pid_res as u64) & 0xFF) << 16);
+                            let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                            let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 0), 0);
+                            let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 8), 0);
+                            let rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                            if rep < 0xFFFFFFFFFFFFFF00 {
+                                let mut wm: str64 = str64::new();
+                                wm.push_str("Wrote ");
+                                wm.push_str(l_str);
+                                wm.push_str(" (");
+                                wm.push_u32(dlen);
+                                wm.push_str(" bytes, synced)\n");
+                                sh_print(sys, wm_pid, wm.as_str());
+                            } else {
+                                sh_print_fs_err(sys, wm_pid, rep);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "cp") {
+            let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+            if (b0 & 0xFF) == 0 {
+                sh_print(sys, wm_pid, "Error: no persistent disk attached\n");
+            } else {
+                let mut src_p: str128 = str128::new();
+                let mut dst_p: str128 = str128::new();
+                let mut i: usize = 0;
+                while i < args_s.len() {
+                    let b: u8 = args_s.byte_at(i);
+                    if (b as u32) == 32 { i += 1; break; }
+                    src_p.push_byte(b);
+                    i += 1;
+                }
+                while i < args_s.len() && (args_s.byte_at(i) as u32) == 32 { i += 1; }
+                while i < args_s.len() {
+                    dst_p.push_byte(args_s.byte_at(i));
+                    i += 1;
+                }
+                let s_str: str = src_p.as_str();
+                let d_str: str = dst_p.as_str();
+                if s_str.len() == 0 || d_str.len() == 0 {
+                    sh_print(sys, wm_pid, "Usage: cp <src> <dst>\n");
+                } else {
+                    fsd_pid = ensure_fsd(sys, fsd_pid);
+                    if fsd_pid >= 8 {
+                        sh_print(sys, wm_pid, "Error: fsd not running\n");
+                    } else {
+                        let _st: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                        let _sc: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+
+                        let mut cp_sz: u64 = 0;
+                        if str_starts_with(s_str, "/initrd/") {
+                            let mut rname: str64 = str64::new();
+                            let mut ri: usize = 8;
+                            while ri < s_str.len() && rname.len() < 32 {
+                                rname.push_byte(s_str.byte_at(ri));
+                                ri += 1;
+                            }
+                            cp_sz = sys.call_str(SYS_SEED_RAMFS_TO_SHM, rname.as_str(), (CAP_FS << 32) | CAP_SHM0);
+                        } else {
+                            let spid: i64 = sh_resolve_parent_id(shm, cwd_id, s_str);
+                            let mut sleaf: str64 = str64::new();
+                            let mut ls_pos: usize = 0;
+                            let mut k: usize = 0;
+                            while k < s_str.len() {
+                                if (s_str.byte_at(k) as u32) == 47 { ls_pos = k + 1; }
+                                k += 1;
+                            }
+                            while ls_pos < s_str.len() && sleaf.len() < 16 {
+                                sleaf.push_byte(s_str.byte_at(ls_pos));
+                                ls_pos += 1;
+                            }
+                            if spid >= 0 && sleaf.len() > 0 {
+                                let sl: str = sleaf.as_str();
+                                let hdr_l: u64 = (FS_OP_LOAD_SHM << 56) | ((sl.len() as u64) << 48) | (((spid as u64) & 0xFF) << 16);
+                                let _l0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr_l, 0);
+                                let _l1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(sl, 0), 0);
+                                let _l2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(sl, 8), 0);
+                                cp_sz = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                            }
+                        }
+
+                        if cp_sz >= 0xFFFFFFFFFFFFFF00 {
+                            sh_print_fs_err(sys, wm_pid, cp_sz);
+                        } else if cp_sz == 0 {
+                            sh_print(sys, wm_pid, "Error: cp source not found\n");
+                        } else {
+                            let dpid: i64 = sh_resolve_parent_id(shm, cwd_id, d_str);
+                            let mut dleaf: str64 = str64::new();
+                            let mut ls_pos: usize = 0;
+                            let mut k: usize = 0;
+                            while k < d_str.len() {
+                                if (d_str.byte_at(k) as u32) == 47 { ls_pos = k + 1; }
+                                k += 1;
+                            }
+                            while ls_pos < d_str.len() && dleaf.len() < 16 {
+                                dleaf.push_byte(d_str.byte_at(ls_pos));
+                                ls_pos += 1;
+                            }
+                            let dl: str = dleaf.as_str();
+                            if dpid < 0 || dl.len() == 0 {
+                                sh_print(sys, wm_pid, "Error: cp destination directory not found\n");
+                            } else {
+                                let hdr_w: u64 = (FS_OP_WRITE_SHM << 56)
+                                    | ((dl.len() as u64) << 48)
+                                    | (cp_sz << 32)
+                                    | (((dpid as u64) & 0xFF) << 16);
+                                let _w0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr_w, 0);
+                                let _w1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(dl, 0), 0);
+                                let _w2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(dl, 8), 0);
+                                let rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                                if rep < 0xFFFFFFFFFFFFFF00 {
+                                    let mut cm: str128 = str128::new();
+                                    cm.push_str("Copied ");
+                                    cm.push_str(s_str);
+                                    cm.push_str(" -> ");
+                                    cm.push_str(d_str);
+                                    cm.push_str(" (");
+                                    cm.push_u64(cp_sz);
+                                    cm.push_str("B, synced)\n");
+                                    sh_print(sys, wm_pid, cm.as_str());
+                                } else {
+                                    sh_print_fs_err(sys, wm_pid, rep);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "exec") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: exec <elf_path>\n");
+            } else {
+                let p_str: str = args_s;
+                let mut elf_sz: u64 = 0;
+                let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+                if (b0 & 0xFF) != 0 {
+                    fsd_pid = ensure_fsd(sys, fsd_pid);
+                    if fsd_pid < 8 {
+                        let _st: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                        let _sc: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        let pid_res: i64 = sh_resolve_parent_id(shm, cwd_id, p_str);
+                        let mut leaf: str64 = str64::new();
+                        let mut ls_pos: usize = 0;
+                        let mut k: usize = 0;
+                        while k < p_str.len() {
+                            if (p_str.byte_at(k) as u32) == 47 { ls_pos = k + 1; }
+                            k += 1;
+                        }
+                        while ls_pos < p_str.len() && leaf.len() < 16 {
+                            leaf.push_byte(p_str.byte_at(ls_pos));
+                            ls_pos += 1;
+                        }
+                        let l_str: str = leaf.as_str();
+                        if pid_res >= 0 && l_str.len() > 0 {
+                            let hdr: u64 = (FS_OP_LOAD_SHM << 56) | ((l_str.len() as u64) << 48) | (((pid_res as u64) & 0xFF) << 16);
+                            let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                            let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 0), 0);
+                            let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 8), 0);
+                            elf_sz = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        }
+                    }
+                }
+                if elf_sz >= 64 && elf_sz < 0xFFFFFFFFFFFFFF00 {
+                    let child: u64 = sys.call(SYS_SPAWN_SHM, CAP_SPAWN, CAP_SHM0, (elf_sz << 32) | GRANT_CONSOLE_WRITE);
+                    if child == CAP_EACCES {
+                        sh_print(sys, wm_pid, "Error: CAP_EACCES (exec denied)\n");
+                    } else if child < 8 {
+                        let code: u64 = sys.call(SYS_WAIT, child, CAP_SPAWN, 0);
+                        let mut em: str128 = str128::new();
+                        em.push_str("[rts-sh] exec ");
+                        em.push_str(p_str);
+                        em.push_str(" (disk) exit=");
+                        em.push_u64(code);
+                        em.push_str("\n");
+                        sh_print(sys, wm_pid, em.as_str());
+                    } else {
+                        sh_print(sys, wm_pid, "Error: exec spawn failed (invalid ELF or proc table full)\n");
+                    }
+                } else {
+                    // Fallback para RAMFS/initrd
+                    let child_r: u64 = sys.call_str(SYS_SPAWN, p_str, (CAP_SPAWN << 32) | GRANT_CONSOLE_WRITE);
+                    if child_r == CAP_EACCES {
+                        sh_print(sys, wm_pid, "Error: CAP_EACCES (exec denied)\n");
+                    } else if child_r < 8 {
+                        let code_r: u64 = sys.call(SYS_WAIT, child_r, CAP_SPAWN, 0);
+                        let mut em2: str128 = str128::new();
+                        em2.push_str("[rts-sh] exec ");
+                        em2.push_str(p_str);
+                        em2.push_str(" (initrd) exit=");
+                        em2.push_u64(code_r);
+                        em2.push_str("\n");
+                        sh_print(sys, wm_pid, em2.as_str());
+                    } else {
+                        sh_print(sys, wm_pid, "Error: exec ELF not found\n");
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "edit") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: edit <file>\n");
+            } else {
+                let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+                if (b0 & 0xFF) == 0 {
+                    sh_print(sys, wm_pid, "Error: no persistent disk attached\n");
+                } else {
+                    let p_str: str = args_s;
+                    fsd_pid = ensure_fsd(sys, fsd_pid);
+                    if fsd_pid >= 8 {
+                        sh_print(sys, wm_pid, "Error: fsd not running\n");
+                    } else {
+                        let _st: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                        let st_rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        if st_rep >= 0xFFFFFFFFFFFFFF00 {
+                            sh_print_fs_err(sys, wm_pid, st_rep);
+                        } else {
+                            let pid_res: i64 = sh_resolve_parent_id(shm, cwd_id, p_str);
+                            let mut leaf: str64 = str64::new();
+                            let mut ls_pos: usize = 0;
+                            let mut k: usize = 0;
+                            while k < p_str.len() {
+                                if (p_str.byte_at(k) as u32) == 47 { ls_pos = k + 1; }
+                                k += 1;
+                            }
+                            while ls_pos < p_str.len() && leaf.len() < 16 {
+                                leaf.push_byte(p_str.byte_at(ls_pos));
+                                ls_pos += 1;
+                            }
+                            if pid_res < 0 {
+                                sh_print(sys, wm_pid, "Error: parent directory not found\n");
+                            } else if leaf.len() == 0 {
+                                sh_print(sys, wm_pid, "Error: invalid file name\n");
+                            } else if sh_find_entry_type(shm, pid_res as u64, leaf.as_str()) == ENTRY_DIR {
+                                sh_print(sys, wm_pid, "Error: cannot edit a directory\n");
+                            } else {
+                                sh_run_editor(sys, wm_pid, shm, pid_res as u64, leaf.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "rm") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: rm <file>\n");
+            } else {
+                let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+                if (b0 & 0xFF) == 0 {
+                    sh_print(sys, wm_pid, "Error: no persistent disk attached\n");
+                } else {
+                    let p_str: str = args_s;
+                    fsd_pid = ensure_fsd(sys, fsd_pid);
+                    if fsd_pid >= 8 {
+                        sh_print(sys, wm_pid, "Error: fsd not running\n");
+                    } else {
+                        let _st: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                        let _sc: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        let pid_res: i64 = sh_resolve_parent_id(shm, cwd_id, p_str);
+                        let mut leaf: str64 = str64::new();
+                        let mut ls_pos: usize = 0;
+                        let mut k: usize = 0;
+                        while k < p_str.len() {
+                            if (p_str.byte_at(k) as u32) == 47 { ls_pos = k + 1; }
+                            k += 1;
+                        }
+                        while ls_pos < p_str.len() && leaf.len() < 16 {
+                            leaf.push_byte(p_str.byte_at(ls_pos));
+                            ls_pos += 1;
+                        }
+                        let l_str: str = leaf.as_str();
+                        if pid_res < 0 || l_str.len() == 0 {
+                            sh_print(sys, wm_pid, "Error: file not found\n");
+                        } else {
+                            let hdr: u64 = (FS_OP_RM << 56) | ((l_str.len() as u64) << 48) | (((pid_res as u64) & 0xFF) << 16);
+                            let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                            let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 0), 0);
+                            let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 8), 0);
+                            let rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                            if rep >= 0xFFFFFFFFFFFFFF00 {
+                                sh_print_fs_err(sys, wm_pid, rep);
+                            } else if rep == 1 {
+                                let mut rm_m: str64 = str64::new();
+                                rm_m.push_str("Removed ");
+                                rm_m.push_str(l_str);
+                                rm_m.push_str(" (synced)\n");
+                                sh_print(sys, wm_pid, rm_m.as_str());
+                            } else {
+                                sh_print(sys, wm_pid, "Error: file not found\n");
+                            }
+                        }
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "sync") {
+            let b0: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+            if (b0 & 0xFF) == 0 {
+                sh_print(sys, wm_pid, "Sync skipped (no persistent disk)\n");
+            } else {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                if fsd_pid >= 8 {
+                    sh_print(sys, wm_pid, "Error: fsd not running\n");
+                } else {
+                    let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_SYNC << 56, 0);
+                    let ok: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                    if ok == CAP_EACCES {
+                        sh_print(sys, wm_pid, "Error: CAP_EACCES (flush denied)\n");
+                    } else if ok == 1 {
+                        sh_print(sys, wm_pid, "Sync OK (disk cache flushed)\n");
+                    } else {
+                        sh_print(sys, wm_pid, "Error: sync failed\n");
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "fsformat") {
+            fsd_pid = ensure_fsd(sys, fsd_pid);
+            if fsd_pid >= 8 {
+                sh_print(sys, wm_pid, "Error: fsd not running\n");
+            } else {
+                let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_FORMAT << 56, 0);
+                let rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                if rep >= 0xFFFFFFFFFFFFFF00 {
+                    sh_print_fs_err(sys, wm_pid, rep);
+                } else {
+                    cwd_id = 0;
+                    sh_print(sys, wm_pid, "Formatted RTSFS v3 (64 entries, synced)\n");
+                }
+            }
+        } else if str_eq(cmd_name, "fswrite") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: fswrite <name>\n");
+            } else {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                arg.clear();
+                let mut i: usize = 0;
+                while i < args_s.len() && arg.len() < 16 {
+                    arg.push_byte(args_s.byte_at(i));
+                    i += 1;
+                }
+                let a_str: str = arg.as_str();
+                let body: str = "Hello RTSFS v2 from SHM!";
+                let dlen: u32 = body.len() as u32;
+                let mut bi: u32 = 0;
+                while bi < dlen {
+                    shm.write_u8_volatile(bi, body.byte_at(bi as usize));
+                    bi += 1;
+                }
+                let hdr: u64 = (FS_OP_WRITE_SHM << 56) | ((a_str.len() as u64) << 48) | ((dlen as u64) << 32);
+                let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 0), 0);
+                let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 8), 0);
+                let _rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+            }
+        } else if str_eq(cmd_name, "fsinstall") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: fsinstall <ramfs_file>\n");
+            } else {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                arg.clear();
+                let mut i: usize = 0;
+                while i < args_s.len() && arg.len() < 16 {
+                    arg.push_byte(args_s.byte_at(i));
+                    i += 1;
+                }
+                let a_str: str = arg.as_str();
+                let fsz: u64 = sys.call_str(SYS_SEED_RAMFS_TO_SHM, a_str, (CAP_FS << 32) | CAP_SHM0);
+                if fsz > 0 && fsz < 0xFFFFFFFFFFFFFF00 {
+                    let hdr: u64 = (FS_OP_WRITE_SHM << 56) | ((a_str.len() as u64) << 48) | (fsz << 32);
+                    let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                    let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 0), 0);
+                    let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 8), 0);
+                    let _rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                } else {
+                    sh_print(sys, wm_pid, "Error: RAMFS file not found\n");
+                }
+            }
+        } else if str_eq(cmd_name, "fsls") {
+            fsd_pid = ensure_fsd(sys, fsd_pid);
+            let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_LS << 56, 0);
+            let cnt: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+            let mut lm: str64 = str64::new();
+            lm.push_str("[rts-sh] fsls files=");
+            lm.push_u64(cnt);
+            lm.push_str("\n");
+            sh_print(sys, wm_pid, lm.as_str());
+        } else if str_eq(cmd_name, "fscat") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: fscat <file>\n");
+            } else {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                arg.clear();
+                let mut i: usize = 0;
+                while i < args_s.len() && arg.len() < 16 {
+                    arg.push_byte(args_s.byte_at(i));
+                    i += 1;
+                }
+                let a_str: str = arg.as_str();
+                let hdr: u64 = (FS_OP_CAT << 56) | ((a_str.len() as u64) << 48);
+                let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 0), 0);
+                let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 8), 0);
+                let _rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+            }
+        } else if str_eq(cmd_name, "fsexec") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: fsexec <file>\n");
+            } else {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                arg.clear();
+                let mut i: usize = 0;
+                while i < args_s.len() && arg.len() < 16 {
+                    arg.push_byte(args_s.byte_at(i));
+                    i += 1;
+                }
+                let a_str: str = arg.as_str();
+                let hdr: u64 = (FS_OP_LOAD_SHM << 56) | ((a_str.len() as u64) << 48);
+                let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 0), 0);
+                let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 8), 0);
+                let elf_sz: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                if elf_sz >= 64 && elf_sz < 0xFFFFFFFFFFFFFF00 {
+                    let child: u64 = sys.call(SYS_SPAWN_SHM, CAP_SPAWN, CAP_SHM0, (elf_sz << 32) | GRANT_CONSOLE_WRITE);
+                    if child < 8 {
+                        let code: u64 = sys.call(SYS_WAIT, child, CAP_SPAWN, 0);
+                        let mut em: str64 = str64::new();
+                        em.push_str("[rts-sh] fsexec exit=");
+                        em.push_u64(code);
+                        em.push_str("\n");
+                        sh_print(sys, wm_pid, em.as_str());
+                    } else {
+                        sh_print(sys, wm_pid, "[rts-sh] fsexec spawn FAIL\n");
+                    }
+                } else {
+                    sh_print(sys, wm_pid, "[rts-sh] fsexec file not found\n");
+                }
+            }
+        } else if str_eq(cmd_name, "fsrm") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: fsrm <file>\n");
+            } else {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                arg.clear();
+                let mut i: usize = 0;
+                while i < args_s.len() && arg.len() < 16 {
+                    arg.push_byte(args_s.byte_at(i));
+                    i += 1;
+                }
+                let a_str: str = arg.as_str();
+                let hdr: u64 = (FS_OP_RM << 56) | ((a_str.len() as u64) << 48);
+                let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 0), 0);
+                let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 8), 0);
+                let _rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+            }
+        } else if str_eq(cmd_name, "netinfo") {
+            sh_print_netinfo(sys, wm_pid, shm);
+        } else if str_eq(cmd_name, "dhcp") {
+            netd_pid = ensure_netd(sys, netd_pid);
+            if netd_pid >= 8 {
+                if netd_pid == CAP_EACCES { sh_print(sys, wm_pid, "Error: CAP_EACCES (cannot spawn netd)\n"); }
+                else { sh_print(sys, wm_pid, "Error: netd not running\n"); }
+            } else {
+                if !netd_dl_attached {
+                    let _sc: u64 = sys.call(SYS_IPC_SEND_CAP, CAP_NET_REQ, NET_OP_ATTACH_DL_SHM, (CAP_SHM0 << 32) | 3);
+                    let ok_att: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                    if ok_att == 1 {
+                        netd_dl_attached = true;
+                    }
+                }
+                let _s: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, NET_OP_DHCP, 0);
+                let out_len: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                if out_len > 0 {
+                    sh_print_shm_out(sys, wm_pid, shm, out_len);
+                } else {
+                    sh_print(sys, wm_pid, "DHCP Error: netd unavailable\n");
+                }
+            }
+        } else if str_eq(cmd_name, "netping") {
+            let mut target_ip: u32 = 0;
+            let mut ip_ok: bool = true;
+            if args_s.len() > 0 {
+                target_ip = sh_parse_ip4(args_s, 0);
+                if target_ip == 0 {
+                    ip_ok = false;
+                }
+            }
+            if !ip_ok {
+                sh_print(sys, wm_pid, "Usage: netping [a.b.c.d]\n");
+            } else {
+                netd_pid = ensure_netd(sys, netd_pid);
+                if netd_pid >= 8 {
+                    sh_print(sys, wm_pid, "Error: netd not running\n");
+                } else {
+                    if !netd_dl_attached {
+                        let _sc: u64 = sys.call(SYS_IPC_SEND_CAP, CAP_NET_REQ, NET_OP_ATTACH_DL_SHM, (CAP_SHM0 << 32) | 3);
+                        let ok_att: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                        if ok_att == 1 {
+                            netd_dl_attached = true;
+                        }
+                    }
+                    let req: u64 = NET_OP_PING_RICH | ((target_ip as u64) << 16);
+                    let _s: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, req, 0);
+                    let out_len: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                    if out_len > 0 {
+                        sh_print_shm_out(sys, wm_pid, shm, out_len);
+                    } else {
+                        sh_print(sys, wm_pid, "Status   : OFFLINE (netd error)\n");
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "dns") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: dns <hostname>\n");
+            } else {
+                netd_pid = ensure_netd(sys, netd_pid);
+                if netd_pid >= 8 {
+                    sh_print(sys, wm_pid, "Error: netd not running\n");
+                } else {
+                    if !netd_dl_attached {
+                        let _sc: u64 = sys.call(SYS_IPC_SEND_CAP, CAP_NET_REQ, NET_OP_ATTACH_DL_SHM, (CAP_SHM0 << 32) | 3);
+                        let ok_att: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                        if ok_att == 1 {
+                            netd_dl_attached = true;
+                        }
+                    }
+                    let mut hlen: u32 = 0;
+                    let mut i: usize = 0;
+                    while i < args_s.len() && hlen < 120 {
+                        let b: u8 = args_s.byte_at(i);
+                        if (b as u32) == 32 {
+                            break;
+                        }
+                        shm.write_u8_volatile(NET_ARG_OFF + hlen, b);
+                        hlen += 1;
+                        i += 1;
+                    }
+                    let req: u64 = NET_OP_DNS | ((hlen as u64) << 16);
+                    let _s: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, req, 0);
+                    let out_len: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                    if out_len > 0 {
+                        sh_print_shm_out(sys, wm_pid, shm, out_len);
+                    } else {
+                        sh_print(sys, wm_pid, "DNS Error: netd unavailable\n");
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "httpget") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: httpget <host> [path]\n");
+            } else {
+                netd_pid = ensure_netd(sys, netd_pid);
+                if netd_pid >= 8 {
+                    sh_print(sys, wm_pid, "Error: netd not running\n");
+                } else {
+                    if !netd_dl_attached {
+                        let _sc: u64 = sys.call(SYS_IPC_SEND_CAP, CAP_NET_REQ, NET_OP_ATTACH_DL_SHM, (CAP_SHM0 << 32) | 3);
+                        let ok_att: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                        if ok_att == 1 {
+                            netd_dl_attached = true;
+                        }
+                    }
+                    let mut hlen: u32 = 0;
+                    let mut plen: u32 = 0;
+                    let mut i: usize = 0;
+                    while i < args_s.len() && hlen < 120 {
+                        let b: u8 = args_s.byte_at(i);
+                        if (b as u32) == 32 {
+                            i += 1;
+                            break;
+                        }
+                        shm.write_u8_volatile(NET_ARG_OFF + hlen, b);
+                        hlen += 1;
+                        i += 1;
+                    }
+                    while i < args_s.len() && (args_s.byte_at(i) as u32) == 32 {
+                        i += 1;
+                    }
+                    while i < args_s.len() && plen < 120 {
+                        shm.write_u8_volatile(NET_ARG_OFF + 256 + plen, args_s.byte_at(i));
+                        plen += 1;
+                        i += 1;
+                    }
+                    let req: u64 = NET_OP_HTTPGET | ((hlen as u64) << 16) | ((plen as u64) << 32);
+                    let _s: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, req, 0);
+                    let out_len: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                    if out_len > 0 {
+                        sh_print_shm_out(sys, wm_pid, shm, out_len);
+                    } else {
+                        sh_print(sys, wm_pid, "HTTP Error: netd unavailable\n");
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "wget") {
+            let b0_w: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+            if (b0_w & 0xFF) == 0 {
+                sh_print(sys, wm_pid, "Error: wget requires a persistent disk\n");
+            } else {
+                // Parse: wget <host> <path> <local_file>
+                let mut host_s: str64 = str64::new();
+                let mut path_s: str64 = str64::new();
+                let mut dest_s: str128 = str128::new();
+                let mut wi: usize = 0;
+                while wi < args_s.len() && (args_s.byte_at(wi) as u32) != 32 && host_s.len() < 60 {
+                    host_s.push_byte(args_s.byte_at(wi));
+                    wi += 1;
+                }
+                while wi < args_s.len() && (args_s.byte_at(wi) as u32) == 32 { wi += 1; }
+                while wi < args_s.len() && (args_s.byte_at(wi) as u32) != 32 && path_s.len() < 60 {
+                    path_s.push_byte(args_s.byte_at(wi));
+                    wi += 1;
+                }
+                while wi < args_s.len() && (args_s.byte_at(wi) as u32) == 32 { wi += 1; }
+                while wi < args_s.len() && (args_s.byte_at(wi) as u32) != 32 && dest_s.len() < 120 {
+                    dest_s.push_byte(args_s.byte_at(wi));
+                    wi += 1;
+                }
+                if host_s.len() == 0 || path_s.len() == 0 || dest_s.len() == 0 {
+                    sh_print(sys, wm_pid, "Usage: wget <host> <path> <local_file>\n");
+                } else {
+                    fsd_pid = ensure_fsd(sys, fsd_pid);
+                    if fsd_pid >= 8 {
+                        sh_print(sys, wm_pid, "Error: fsd not running\n");
+                    } else {
+                        let _st: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+                        let _sc: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                        let d_str: str = dest_s.as_str();
+                        let pid_res: i64 = sh_resolve_parent_id(shm, cwd_id, d_str);
+                        let mut leaf: str64 = str64::new();
+                        let mut ls_pos: usize = 0;
+                        let mut wk: usize = 0;
+                        while wk < d_str.len() {
+                            if (d_str.byte_at(wk) as u32) == 47 { ls_pos = wk + 1; }
+                            wk += 1;
+                        }
+                        while ls_pos < d_str.len() && leaf.len() < 16 {
+                            leaf.push_byte(d_str.byte_at(ls_pos));
+                            ls_pos += 1;
+                        }
+                        let l_str: str = leaf.as_str();
+                        if pid_res < 0 || l_str.len() == 0 {
+                            sh_print(sys, wm_pid, "Error: wget target directory not found\n");
+                        } else {
+                            netd_pid = ensure_netd(sys, netd_pid);
+                            if netd_pid >= 8 {
+                                sh_print(sys, wm_pid, "Error: netd not running\n");
+                            } else {
+                                if !netd_dl_attached {
+                                    let _sc2: u64 = sys.call(SYS_IPC_SEND_CAP, CAP_NET_REQ, NET_OP_ATTACH_DL_SHM, (CAP_SHM0 << 32) | 3);
+                                    let ok_att2: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                                    if ok_att2 == 1 {
+                                        netd_dl_attached = true;
+                                    }
+                                }
+                                let h_str: str = host_s.as_str();
+                                let p_str: str = path_s.as_str();
+                                let mut hi: usize = 0;
+                                while hi < h_str.len() {
+                                    shm.write_u8_volatile(NET_ARG_OFF + (hi as u32), h_str.byte_at(hi));
+                                    hi += 1;
+                                }
+                                let mut pi: usize = 0;
+                                while pi < p_str.len() {
+                                    shm.write_u8_volatile(NET_ARG_OFF + 256 + (pi as u32), p_str.byte_at(pi));
+                                    pi += 1;
+                                }
+                                let req: u64 = NET_OP_WGET | ((h_str.len() as u64) << 16) | ((p_str.len() as u64) << 32);
+                                let _s: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, req, 0);
+                                let rep: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                                let sum_len: u64 = rep >> 32;
+                                let body_len: u64 = rep & 0xFFFFFFFF;
+                                if sum_len > 0 {
+                                    sh_print_shm_out(sys, wm_pid, shm, sum_len);
+                                }
+                                if body_len > 0 {
+                                    let hdr_w: u64 = (FS_OP_WRITE_SHM << 56)
+                                        | ((l_str.len() as u64) << 48)
+                                        | (body_len << 32)
+                                        | (((pid_res as u64) & 0xFF) << 16);
+                                    let _f0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr_w, 0);
+                                    let _f1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 0), 0);
+                                    let _f2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(l_str, 8), 0);
+                                    let frep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                                    if frep >= 0xFFFFFFFFFFFFFF00 {
+                                        sh_print_fs_err(sys, wm_pid, frep);
+                                    } else {
+                                        let mut wm_msg: str128 = str128::new();
+                                        wm_msg.push_str("Saved ");
+                                        wm_msg.push_str(d_str);
+                                        wm_msg.push_str(" (");
+                                        wm_msg.push_u64(body_len);
+                                        wm_msg.push_str(" bytes, synced)\n");
+                                        sh_print(sys, wm_pid, wm_msg.as_str());
+                                    }
+                                } else if sum_len == 0 {
+                                    sh_print(sys, wm_pid, "Error: wget download failed\n");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if str_eq(cmd_name, "netudp") {
+            netd_pid = ensure_netd(sys, netd_pid);
+            let _s: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, NET_OP_UDP_HOST, 0);
+            let _rep: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+        } else if str_eq(cmd_name, "nethttp") {
+            netd_pid = ensure_netd(sys, netd_pid);
+            let _s: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, NET_OP_TCP_HTTP, 0);
+            let _rep: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+        } else if str_eq(cmd_name, "netget") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: netget <filename>\n");
+            } else {
+                netd_pid = ensure_netd(sys, netd_pid);
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+                if !netd_dl_attached {
+                    let _sc: u64 = sys.call(SYS_IPC_SEND_CAP, CAP_NET_REQ, NET_OP_ATTACH_DL_SHM, (CAP_SHM0 << 32) | 3);
+                    let ok_att: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                    if ok_att == 1 {
+                        netd_dl_attached = true;
+                    }
+                }
+                arg.clear();
+                let mut i: usize = 0;
+                while i < args_s.len() && arg.len() < 16 {
+                    arg.push_byte(args_s.byte_at(i));
+                    i += 1;
+                }
+                let a_str: str = arg.as_str();
+                let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, NET_OP_UDP_GET, 0);
+                let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, a_str.len() as u64, 0);
+                let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, pack_str_u64(a_str, 0), 0);
+                let _s3: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, pack_str_u64(a_str, 8), 0);
+                let dl_sz: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                if dl_sz >= 64 {
+                    let hdr: u64 = (FS_OP_WRITE_SHM << 56) | ((a_str.len() as u64) << 48) | (dl_sz << 32);
+                    let _f0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+                    let _f1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 0), 0);
+                    let _f2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, pack_str_u64(a_str, 8), 0);
+                    let _frep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                } else {
+                    sh_print(sys, wm_pid, "[rts-sh] netget FAIL\n");
+                }
+            }
+        } else if str_eq(cmd_name, "wmstart") {
+            let b0_wm: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+            if (b0_wm & 0xFF) != 0 {
+                fsd_pid = ensure_fsd(sys, fsd_pid);
+            }
+            let was_off: bool = wm_pid >= 8;
+            wm_pid = ensure_wm(sys, wm_pid);
+            if wm_pid >= 8 {
+                sh_print(sys, 0xFFFFFFFFFFFFFFFF, "Error: failed to start rts-wm\n");
+            } else if was_off {
+                first_wm_prompt = true;
+            } else {
+                sh_print(sys, wm_pid, "rts-wm is already running\n");
+            }
+        } else if str_eq(cmd_name, "wmprint") {
+            if args_s.len() == 0 {
+                sh_print(sys, wm_pid, "Usage: wmprint <text>\n");
+            } else {
+                wm_pid = ensure_wm(sys, wm_pid);
+                arg.clear();
+                let mut i: usize = 0;
+                while i < args_s.len() && arg.len() < 32 {
+                    arg.push_byte(args_s.byte_at(i));
+                    i += 1;
+                }
+                let a_str: str = arg.as_str();
+                let hdr: u64 = (WM_OP_PRINT << 56) | ((a_str.len() as u64) << 48);
+                let _w0: u64 = wm_ipc_send(sys, hdr);
+                let _w1: u64 = wm_ipc_send(sys, pack_str_u64(a_str, 0));
+                let _w2: u64 = wm_ipc_send(sys, pack_str_u64(a_str, 8));
+                let _w3: u64 = wm_ipc_send(sys, pack_str_u64(a_str, 16));
+                let _w4: u64 = wm_ipc_send(sys, pack_str_u64(a_str, 24));
+                let _wrep: u64 = sys.call(SYS_IPC_RECV, CAP_WM_REP, 0, 0);
+            }
+        } else if str_eq(cmd_name, "wmmouse") {
+            wm_pid = ensure_wm(sys, wm_pid);
+            let _m0: u64 = wm_ipc_send(sys, WM_OP_POLL_MOUSE << 56);
+            let _mrep: u64 = sys.call(SYS_IPC_RECV, CAP_WM_REP, 0, 0);
+        } else if str_eq(cmd_name, "faulttest") {
+            let child: u64 = sys.call_str(
+                SYS_SPAWN,
+                "fault_test.elf",
+                (CAP_SPAWN << 32) | GRANT_CONSOLE_WRITE
+            );
+            if child < 8 {
+                let code: u64 = sys.call(SYS_WAIT, child, CAP_SPAWN, 0);
+                let mut fm: str64 = str64::new();
+                fm.push_str("[rts-sh] fault_test isolated (exit=");
+                fm.push_u64(code);
+                fm.push_str(", shell alive!)\n");
+                sh_print(sys, wm_pid, fm.as_str());
+            } else {
+                sh_print(sys, wm_pid, "Error: fault_test spawn failed\n");
+            }
+        } else if str_eq(cmd_name, "ipc") {
+            let child: u64 = sys.call_str(
+                SYS_SPAWN,
+                "ipc_worker.elf",
+                (CAP_SPAWN << 32) | (GRANT_CONSOLE_WRITE | GRANT_IPC0_SEND)
+            );
+            if child < 8 {
+                let payload: u64 = sys.call(SYS_IPC_RECV, CAP_IPC0, 0, 0);
+                let mut m: str64 = str64::new();
+                m.push_str("[rts-sh] ipc recv=");
+                m.push_hex(payload as u32);
+                m.push_str("\n");
+                sh_print(sys, wm_pid, m.as_str());
+                let code: u64 = sys.call(SYS_WAIT, child, CAP_SPAWN, 0);
+                let mut m2: str64 = str64::new();
+                m2.push_str("[rts-sh] child exit=");
+                m2.push_u64(code);
+                m2.push_str("\n");
+                sh_print(sys, wm_pid, m2.as_str());
+            } else {
+                sh_print(sys, wm_pid, "Error: ipc_worker spawn failed\n");
+            }
+        } else if str_eq(cmd_name, "exit") {
+            if wm_pid < 8 {
+                let _s: u64 = wm_ipc_send(sys, WM_OP_SHUTDOWN << 56);
+                let _r: u64 = sys.call(SYS_IPC_RECV, CAP_WM_REP, 0, 0);
+                let _w: u64 = sys.call(SYS_WAIT, wm_pid, CAP_SPAWN, 0);
+                wm_pid = 0xFFFFFFFFFFFFFFFF;
+            }
+            if netd_pid < 8 {
+                let _s: u64 = sys.call(SYS_IPC_SEND, CAP_NET_REQ, NET_OP_SHUTDOWN, 0);
+                let _r: u64 = sys.call(SYS_IPC_RECV, CAP_NET_REP, 0, 0);
+                let _w: u64 = sys.call(SYS_WAIT, netd_pid, CAP_SPAWN, 0);
+                netd_pid = 0xFFFFFFFFFFFFFFFF;
+            }
+            if fsd_pid < 8 {
+                let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_SHUTDOWN << 56, 0);
+                let _r: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                let _w: u64 = sys.call(SYS_WAIT, fsd_pid, CAP_SPAWN, 0);
+                fsd_pid = 0xFFFFFFFFFFFFFFFF;
+            }
+            let _bye: u64 = sys.write("[rts-sh] bye!\n");
+            sys.exit(0);
+            return 0;
+        } else {
+            let mut umsg: str128 = str128::new();
+            umsg.push_str("[rts-sh] unknown cmd: ");
+            umsg.push_str(cmd_name);
+            umsg.push_str(" (type 'help')\n");
+            sh_print(sys, wm_pid, umsg.as_str());
+        }
+    }
+
+    sys.exit(0);
+    return 0;
+}

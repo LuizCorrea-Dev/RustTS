@@ -1,0 +1,28 @@
+module rts_user.netapp;
+
+// =============================================================================
+// rts-core v1.3.0 — Aplicativo Ring-3 Implantado via Rede (NÃO está no initrd!)
+//
+// Binário ELF64 baixado dinamicamente por UDP a partir do host Windows, gravado
+// no sistema de arquivos persistente RTSFS em `disk.img` e executado via
+// `fsexec netapp.elf` (sobrevive a reinicialização a frio).
+//
+// Capacidades (CSpace Handles):
+//   0 : CAP_CONSOLE (WRITE — imprime confirmação de execução e ticks)
+// =============================================================================
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Ponto de entrada do `netapp.elf`: lê os ticks do kernel via `sys`, imprime
+// mensagem de confirmação de deploy via rede e encerra com código de saída 88.
+@sealed_sig
+pub fn main(sys: cap UserSyscall) -> u64 {
+    let ticks: u64 = sys.get_ticks();
+    let mut msg: str128 = str128::new();
+    msg.push_str("[user/netapp.elf] Deployed over UDP -> RTSFS v2 -> Ring 3! ticks=");
+    msg.push_u64(ticks);
+    msg.push_str("\n");
+    let _w: u64 = sys.write(msg.as_str());
+    sys.exit(88);
+    return 88;
+}

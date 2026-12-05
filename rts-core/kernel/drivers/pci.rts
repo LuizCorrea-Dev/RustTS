@@ -1,0 +1,412 @@
+module rts_core.drivers.pci;
+
+// =============================================================================
+// rts-core v1.0.0 — Enumerador do Espaço de Configuração PCI (Portas 0xCF8 / 0xCFC)
+//
+// Papel no microkernel:
+//   - Permite descobrir dispositivos PCI por Vendor/Device ID ou Classe/Subclasse/ProgIF,
+//     ler/escrever registradores de configuração e acessar janelas I/O de BARs com
+//     verificação estrita de limites usando capacidades infalsificáveis `cap PortIO`.
+// =============================================================================
+
+// @component: declara uma estrutura ECS/SoA alocada como coluna (`MutColumn<T>`)
+// na `StaticArena` sem alocação dinâmica no heap.
+// Representa os metadados descobertos de um dispositivo PCI (BDF, IDs, BAR0/BAR5 e IRQ).
+@component
+pub struct PciDevice {
+    pub found: bool,
+    pub bus: u32,
+    pub dev: u32,
+    pub func: u32,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub bar0: u32,
+    pub irq_line: u32,
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Monta o endereço de configuração PCI mecanismo #1 (bit 31 habilitado) a partir de
+// `bus`, `dev`, `func` e offset `reg` alinhado a 4 bytes.
+@sealed_sig
+fn pci_cfg_addr(bus: u32, dev: u32, func: u32, reg: u32) -> u32 {
+    return 0x80000000
+        | ((bus & 0xFF) << 16)
+        | ((dev & 0x1F) << 11)
+        | ((func & 0x07) << 8)
+        | (reg & 0xFC);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Lê um registrador de 32 bits no espaço de configuração PCI para (`bus`, `dev`, `func`, `reg`)
+// usando a capacidade `pci_cfg` (portas 0xCF8/0xCFC) e retorna o valor lido.
+@sealed_sig
+pub fn pci_read_u32(
+    pci_cfg: cap PortIO<0xCF8>,
+    bus: u32,
+    dev: u32,
+    func: u32,
+    reg: u32
+) -> u32 {
+    pci_cfg.out_u32(0 as u16, pci_cfg_addr(bus, dev, func, reg));
+    return pci_cfg.in_u32(4 as u16);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Escreve o valor de 32 bits `val` no registrador `reg` do espaço de configuração PCI
+// do dispositivo (`bus`, `dev`, `func`).
+@sealed_sig
+pub fn pci_write_u32(
+    pci_cfg: cap PortIO<0xCF8>,
+    bus: u32,
+    dev: u32,
+    func: u32,
+    reg: u32,
+    val: u32
+) {
+    pci_cfg.out_u32(0 as u16, pci_cfg_addr(bus, dev, func, reg));
+    pci_cfg.out_u32(4 as u16, val);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Varre os barramentos PCI 0..3 procurando um dispositivo com `target_vendor` e `target_device`.
+// Se encontrado, habilita I/O Space + Bus Master, preenche `out_dev[0]` com BAR0/IRQ e retorna `true`.
+@sealed_sig
+pub fn pci_find_device(
+    pci_cfg: cap PortIO<0xCF8>,
+    target_vendor: u32,
+    target_device: u32,
+    out_dev: cap MutColumn<PciDevice>
+) -> bool {
+    out_dev[0] = PciDevice {
+        found: false,
+        bus: 0,
+        dev: 0,
+        func: 0,
+        vendor_id: 0,
+        device_id: 0,
+        bar0: 0,
+        irq_line: 0,
+    };
+
+    let mut bus: u32 = 0;
+    while bus < 4 {
+        let mut dev: u32 = 0;
+        while dev < 32 {
+            let mut func: u32 = 0;
+            let mut max_func: u32 = 1;
+            while func < max_func {
+                let id_reg: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x00);
+                let vendor: u32 = id_reg & 0xFFFF;
+                if vendor != 0xFFFF && vendor != 0 {
+                    if func == 0 {
+                        let hdr_reg: u32 = pci_read_u32(pci_cfg, bus, dev, 0, 0x0C);
+                        let hdr_type: u32 = (hdr_reg >> 16) & 0xFF;
+                        if (hdr_type & 0x80) != 0 {
+                            max_func = 8;
+                        }
+                    }
+                    let device: u32 = (id_reg >> 16) & 0xFFFF;
+                    if vendor == target_vendor && device == target_device {
+                        let cmd: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x04);
+                        // Enable PCI I/O Space (bit 0) and Bus Master (bit 2).
+                        pci_write_u32(pci_cfg, bus, dev, func, 0x04, cmd | 0x05);
+                        let bar0: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x10);
+                        let intr: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x3C);
+                        out_dev[0] = PciDevice {
+                            found: true,
+                            bus: bus,
+                            dev: dev,
+                            func: func,
+                            vendor_id: vendor,
+                            device_id: device,
+                            bar0: bar0,
+                            irq_line: intr & 0xFF,
+                        };
+                        return true;
+                    }
+                }
+                func += 1;
+            }
+            dev += 1;
+        }
+        bus += 1;
+    }
+    return false;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Varre os barramentos PCI 0..3 procurando um dispositivo pela tripla (`target_class`,
+// `target_subclass`, `target_progif`). Se encontrado, habilita Memory Space + Bus Master,
+// armazena BAR5 em `out_dev[0].bar0` e retorna `true`.
+@sealed_sig
+pub fn pci_find_class(
+    pci_cfg: cap PortIO<0xCF8>,
+    target_class: u32,
+    target_subclass: u32,
+    target_progif: u32,
+    out_dev: cap MutColumn<PciDevice>
+) -> bool {
+    out_dev[0] = PciDevice {
+        found: false,
+        bus: 0,
+        dev: 0,
+        func: 0,
+        vendor_id: 0,
+        device_id: 0,
+        bar0: 0,
+        irq_line: 0,
+    };
+
+    let mut bus: u32 = 0;
+    while bus < 4 {
+        let mut dev: u32 = 0;
+        while dev < 32 {
+            let mut func: u32 = 0;
+            let mut max_func: u32 = 1;
+            while func < max_func {
+                let id_reg: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x00);
+                let vendor: u32 = id_reg & 0xFFFF;
+                if vendor != 0xFFFF && vendor != 0 {
+                    if func == 0 {
+                        let hdr_reg: u32 = pci_read_u32(pci_cfg, bus, dev, 0, 0x0C);
+                        let hdr_type: u32 = (hdr_reg >> 16) & 0xFF;
+                        if (hdr_type & 0x80) != 0 {
+                            max_func = 8;
+                        }
+                    }
+                    let cls_reg: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x08);
+                    let cls: u32 = (cls_reg >> 24) & 0xFF;
+                    let sub: u32 = (cls_reg >> 16) & 0xFF;
+                    let pif: u32 = (cls_reg >> 8) & 0xFF;
+                    if cls == target_class && sub == target_subclass && pif == target_progif {
+                        let device: u32 = (id_reg >> 16) & 0xFFFF;
+                        let cmd: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x04);
+                        // Habilita PCI Memory Space (bit 1) + Bus Master (bit 2)
+                        pci_write_u32(pci_cfg, bus, dev, func, 0x04, cmd | 0x06);
+                        let bar5: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x24);
+                        let intr: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x3C);
+                        out_dev[0] = PciDevice {
+                            found: true,
+                            bus: bus,
+                            dev: dev,
+                            func: func,
+                            vendor_id: vendor,
+                            device_id: device,
+                            bar0: bar5,
+                            irq_line: intr & 0xFF,
+                        };
+                        return true;
+                    }
+                }
+                func += 1;
+            }
+            dev += 1;
+        }
+        bus += 1;
+    }
+    return false;
+}
+
+// =============================================================================
+// Bounded PCI BAR I/O Window Helpers (prevents out-of-range PortIO access)
+// =============================================================================
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Lê 1 byte no offset `off` dentro da janela I/O `[bar_base, bar_base + bar_len)` via `io_bus`.
+// Retorna 0 se `bar_base == 0` ou se o acesso exceder `bar_len`.
+@sealed_sig
+pub fn pci_bar_in_u8(io_bus: cap PortIO<0x0000>, bar_base: u16, bar_len: u16, off: u16) -> u8 {
+    if bar_base == 0 || off >= bar_len {
+        return 0 as u8;
+    }
+    return io_bus.in_u8((bar_base + off) as u16);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Lê 2 bytes (u16) no offset `off` da janela I/O limitada por `bar_len`. Retorna 0 se fora dos limites.
+@sealed_sig
+pub fn pci_bar_in_u16(io_bus: cap PortIO<0x0000>, bar_base: u16, bar_len: u16, off: u16) -> u16 {
+    if bar_base == 0 || (off + 2) > bar_len {
+        return 0 as u16;
+    }
+    return io_bus.in_u16((bar_base + off) as u16);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Lê 4 bytes (u32) no offset `off` da janela I/O limitada por `bar_len`. Retorna 0 se fora dos limites.
+@sealed_sig
+pub fn pci_bar_in_u32(io_bus: cap PortIO<0x0000>, bar_base: u16, bar_len: u16, off: u16) -> u32 {
+    if bar_base == 0 || (off + 4) > bar_len {
+        return 0 as u32;
+    }
+    return io_bus.in_u32((bar_base + off) as u16);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Escreve 1 byte (`val`) no offset `off` da janela I/O `[bar_base, bar_base + bar_len)`;
+// ignora silenciosamente se `bar_base == 0` ou fora dos limites.
+@sealed_sig
+pub fn pci_bar_out_u8(io_bus: cap PortIO<0x0000>, bar_base: u16, bar_len: u16, off: u16, val: u8) {
+    if bar_base == 0 || off >= bar_len {
+        return;
+    }
+    io_bus.out_u8((bar_base + off) as u16, val);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Escreve 2 bytes (`val`) no offset `off` da janela I/O limitada por `bar_len`.
+@sealed_sig
+pub fn pci_bar_out_u16(io_bus: cap PortIO<0x0000>, bar_base: u16, bar_len: u16, off: u16, val: u16) {
+    if bar_base == 0 || (off + 2) > bar_len {
+        return;
+    }
+    io_bus.out_u16((bar_base + off) as u16, val);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Envia um caractere (`ch`) pela porta serial COM1 (`com1`) para diagnóstico do barramento PCI.
+@sealed_sig
+fn pci_uart_putc(com1: cap PortIO<0x3F8>, ch: u8) {
+    let mut g: u32 = 0;
+    while (com1.in_u8(5) & 0x20) == 0 && g < 100000 {
+        g += 1;
+    }
+    if g < 100000 {
+        com1.out_u8(0, ch);
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Imprime uma string (`s`) na porta serial COM1 (`com1`) para logs de enumeração PCI.
+@sealed_sig
+fn pci_uart_str(com1: cap PortIO<0x3F8>, s: str) {
+    let n: usize = s.len();
+    let mut i: usize = 0;
+    while i < n {
+        pci_uart_putc(com1, s.byte_at(i));
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Imprime na COM1 um resumo dos dispositivos PCI descobertos no barramento 0 (`bus:dev=vendor:device`),
+// facilitando diagnóstico quando VirtIO-Net ou outros dispositivos não estão presentes no hypervisor.
+@sealed_sig
+pub fn pci_log_bus0_summary(pci_cfg: cap PortIO<0xCF8>, com1: cap PortIO<0x3F8>) {
+    pci_uart_str(com1, "[pci] bus0 devices:");
+    let mut dev: u32 = 0;
+    while dev < 32 {
+        let id_reg: u32 = pci_read_u32(pci_cfg, 0, dev, 0, 0x00);
+        let vendor: u32 = id_reg & 0xFFFF;
+        if vendor != 0xFFFF && vendor != 0 {
+            let device: u32 = (id_reg >> 16) & 0xFFFF;
+            let mut item: str64 = str64::new();
+            item.push_str(" 0:");
+            item.push_u32(dev);
+            item.push_str("=");
+            item.push_hex(vendor);
+            item.push_str(":");
+            item.push_hex(device);
+            pci_uart_str(com1, item.as_str());
+        }
+        dev += 1;
+    }
+    pci_uart_str(com1, "\n");
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Faz dump diagnóstico na COM1 de um dispositivo PCI específico (`bus`, `dev`, `func`):
+// Vendor:Device, Cmd/Sts, BAR0..BAR5 e presença da capability PCI 0x09 (VirtIO Modern 1.0).
+// Retorna `true` se o dispositivo expõe capability 0x09.
+@sealed_sig
+pub fn pci_log_device_bars_and_caps(
+    pci_cfg: cap PortIO<0xCF8>,
+    com1: cap PortIO<0x3F8>,
+    bus: u32,
+    dev: u32,
+    func: u32
+) -> bool {
+    let id_reg: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x00);
+    let cmd_sts: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x04);
+    let bar0: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x10);
+    let bar1: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x14);
+    let bar2: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x18);
+    let bar3: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x1C);
+    let bar4: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x20);
+    let bar5: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x24);
+
+    let mut has_cap9: bool = false;
+    if ((cmd_sts >> 16) & 0x10) != 0 {
+        let mut cap_ptr: u32 = pci_read_u32(pci_cfg, bus, dev, func, 0x34) & 0xFC;
+        let mut guard: u32 = 0;
+        while cap_ptr != 0 && guard < 32 {
+            let cap_hdr: u32 = pci_read_u32(pci_cfg, bus, dev, func, cap_ptr);
+            let cap_id: u32 = cap_hdr & 0xFF;
+            if cap_id == 0x09 {
+                has_cap9 = true;
+            }
+            cap_ptr = ((cap_hdr >> 8) & 0xFC);
+            guard += 1;
+        }
+    }
+
+    let mut m1: str128 = str128::new();
+    m1.push_str("[virtio-net] PCI ");
+    m1.push_u32(bus);
+    m1.push_str(":");
+    m1.push_u32(dev);
+    m1.push_str(".");
+    m1.push_u32(func);
+    m1.push_str(" id=");
+    m1.push_hex(id_reg & 0xFFFF);
+    m1.push_str(":");
+    m1.push_hex((id_reg >> 16) & 0xFFFF);
+    m1.push_str(" cmd_sts=");
+    m1.push_hex(cmd_sts);
+    m1.push_str(" cap09=");
+    m1.push_u32(if has_cap9 { 1 } else { 0 });
+    m1.push_str("\n");
+    pci_uart_str(com1, m1.as_str());
+
+    let mut m2: str128 = str128::new();
+    m2.push_str("[virtio-net] BAR0=");
+    m2.push_hex(bar0);
+    m2.push_str(" BAR1=");
+    m2.push_hex(bar1);
+    m2.push_str(" BAR2=");
+    m2.push_hex(bar2);
+    m2.push_str(" BAR3=");
+    m2.push_hex(bar3);
+    m2.push_str(" BAR4=");
+    m2.push_hex(bar4);
+    m2.push_str(" BAR5=");
+    m2.push_hex(bar5);
+    m2.push_str("\n");
+    pci_uart_str(com1, m2.as_str());
+    return has_cap9;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS
+// (exige declaração explícita de todas as capacidades `cap` e congela o contrato de chamada).
+// Escreve 4 bytes (`val`) no offset `off` da janela I/O `[bar_base, bar_base + bar_len)` via `io_bus`.
+@sealed_sig
+pub fn pci_bar_out_u32(io_bus: cap PortIO<0x0000>, bar_base: u16, bar_len: u16, off: u16, val: u32) {
+    if bar_base == 0 || (off + 4) > bar_len {
+        return;
+    }
+    io_bus.out_u32((bar_base + off) as u16, val);
+}

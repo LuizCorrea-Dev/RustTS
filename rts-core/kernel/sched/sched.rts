@@ -1,0 +1,184 @@
+module rts_core.sched.sched;
+
+import pmm;
+import mm.vmm;
+
+// =============================================================================
+// rts-core v0.5.0 — Escalonador Cooperativo/Timer Round-Robin em Ring 0
+//
+// Papel no microkernel:
+//   - Gerencia tarefas de kernel (`TaskControlBlock`) com pilhas de 4 KiB
+//     mapeadas pela VMM e protegidas por guard page não mapeada abaixo da base.
+//   - Executa troca de contexto entre tarefas Ring 0 via `cpu.switch_task`,
+//     usado no self-test do escalonador de boot (Stage 7).
+// =============================================================================
+
+const TASK_UNUSED: u32 = 0;
+const TASK_READY: u32 = 1;
+const TASK_RUNNING: u32 = 2;
+const TASK_DONE: u32 = 3;
+const MAX_TASKS: u32 = 8;
+
+// Bloco de controle de uma tarefa de kernel em Ring 0 (estado, pilha e contadores).
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct TaskControlBlock {
+    pub id: u32,
+    pub state: u32,
+    pub stack_top: u64,
+    pub stack_phys: u64,
+    pub run_count: u64,
+    pub switches_in: u64,
+}
+
+// Estado global do escalonador Ring 0 (tarefa ativa, contagem e flag `need_resched`).
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`) na `StaticArena`.
+@component
+pub struct SchedState {
+    pub current_task: u32,
+    pub task_count: u32,
+    pub total_switches: u64,
+    pub need_resched: bool,
+}
+
+// Inicializa o estado do escalonador Ring 0 e marca a tarefa 0 (boot) como `TASK_RUNNING`
+// e as demais como `TASK_UNUSED`.
+// Parâmetros: `sched` (estado global), `tasks` (tabela de TCBs).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn sched_init(
+    sched: cap MutColumn<SchedState>,
+    tasks: cap MutColumn<TaskControlBlock>
+) {
+    sched[0] = SchedState {
+        current_task: 0,
+        task_count: 1,
+        total_switches: 0,
+        need_resched: false,
+    };
+
+    let mut i: u32 = 0;
+    while i < MAX_TASKS {
+        tasks[i as usize] = TaskControlBlock {
+            id: i,
+            state: if i == 0 { TASK_RUNNING } else { TASK_UNUSED },
+            stack_top: 0,
+            stack_phys: 0,
+            run_count: 0,
+            switches_in: 0,
+        };
+        i += 1;
+    }
+}
+
+// Aloca um frame físico de 4 KiB no PMM, zera seu conteúdo e o mapeia em `stack_base_virt`
+// com permissão RW (mantendo `stack_base_virt - 4096` desmapeada como guard page).
+// Parâmetros: `mmu`, `pml4_phys`, `hhdm`, `stack_base_virt` e colunas do PMM (`words`, `stats`).
+// Retorno: endereço físico do frame alocado ou `0` em caso de falha.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn sched_alloc_stack(
+    mmu: cap PageTableRoot,
+    pml4_phys: u64,
+    hhdm: u64,
+    stack_base_virt: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) -> u64 {
+    let frame: u64 = pmm_alloc_frame(words, stats);
+    if frame == 0 {
+        return 0;
+    }
+    mmu.zero_phys_page(hhdm, frame);
+    // Guard page at (stack_base_virt - 4096) intentionally remains unmapped.
+    let ok: bool = vmm_map_page(
+        mmu,
+        pml4_phys,
+        hhdm,
+        stack_base_virt,
+        frame,
+        PAGE_PERM_RW,
+        words,
+        stats
+    );
+    if !ok {
+        let _ignored: bool = pmm_free_frame(frame, words, stats);
+        return 0;
+    }
+    return frame;
+}
+
+// Registra uma nova tarefa Ring 0 em `slot` (1..MAX_TASKS-1) no estado `TASK_READY`.
+// Parâmetros: `slot` (índice), `stack_top` (RSP inicial), `stack_phys` (frame físico), `sched` e `tasks`.
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn sched_register_task(
+    slot: u32,
+    stack_top: u64,
+    stack_phys: u64,
+    sched: cap MutColumn<SchedState>,
+    tasks: cap MutColumn<TaskControlBlock>
+) {
+    if slot == 0 || slot >= MAX_TASKS {
+        return;
+    }
+    tasks[slot as usize] = TaskControlBlock {
+        id: slot,
+        state: TASK_READY,
+        stack_top: stack_top,
+        stack_phys: stack_phys,
+        run_count: 0,
+        switches_in: 0,
+    };
+    if slot + 1 > sched[0].task_count {
+        sched[0].task_count = slot + 1;
+    }
+}
+
+// Cede a CPU cooperativamente para a próxima tarefa `TASK_READY` em round-robin via `cpu.switch_task`.
+// Parâmetros: `cpu` (controle da CPU), `sched` (estado global), `tasks` (tabela de TCBs).
+// Retorno: nenhum.
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige capacidades `cap` explícitas e congela o contrato de chamada).
+@sealed_sig
+pub fn sched_yield(
+    cpu: cap CpuControl,
+    sched: cap MutColumn<SchedState>,
+    tasks: cap MutColumn<TaskControlBlock>
+) {
+    cpu.barrier();
+    let cur: u32 = sched[0].current_task;
+    let count: u32 = sched[0].task_count;
+    if count <= 1 {
+        sched[0].need_resched = false;
+        return;
+    }
+
+    let mut step: u32 = 1;
+    let mut next: u32 = cur;
+    while step <= count {
+        let cand: u32 = (cur + step) % count;
+        if cand != cur && tasks[cand as usize].state == TASK_READY {
+            next = cand;
+            break;
+        }
+        step += 1;
+    }
+
+    if next != cur {
+        if tasks[cur as usize].state == TASK_RUNNING {
+            tasks[cur as usize].state = TASK_READY;
+        }
+        tasks[next as usize].state = TASK_RUNNING;
+        tasks[next as usize].switches_in = tasks[next as usize].switches_in + 1;
+        sched[0].current_task = next;
+        sched[0].total_switches = sched[0].total_switches + 1;
+        sched[0].need_resched = false;
+        cpu.barrier();
+        cpu.switch_task(cur, next);
+        cpu.barrier();
+    } else {
+        sched[0].need_resched = false;
+    }
+}

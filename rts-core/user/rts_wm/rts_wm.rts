@@ -1,0 +1,1428 @@
+module rts_user.rts_wm;
+
+// =============================================================================
+// rts-core v1.6.0 — Compositor Desktop Multi-Janela Interativo em Ring 3 (`rts-wm`)
+//
+// Servidor gráfico de espaço de usuário com suporte a:
+//   - Z-order e clique para foco entre 3 janelas nativas (Terminal, Monitor, Files)
+//   - Arraste pela barra de título com clamping na viewport + [_] Minimizar / [X] Fechar
+//   - Barra de tarefas inferior clicável ([Terminal] [Monitor] [Files] + status NET/FS/UP)
+//   - Gerenciador de Arquivos nativo ("Files") integrado ao `fsd` via IPC + SHM0
+//   - Compositor orientado a dirty-flag (0 XMM, telemetria a 10 Hz, >90% idle HLT)
+//
+// Capacidades (CSpace Handles):
+//   0 : CAP_CONSOLE (WRITE — log de inicialização e diagnóstico)
+//   1 : CAP_FRAMEBUFFER (WRITE — mapeamento linear do framebuffer em 0x02000000 + mouse)
+//   2 : CAP_IPC_ENDPOINT (ch=5, RECV — comandos de terminal vindos do `rts-sh`)
+//   3 : CAP_IPC_ENDPOINT (ch=6, SEND — respostas síncronas ao `rts-sh`)
+//   4 : CAP_SHM (id=0, 64 KiB em 0x00500000 — leitura de tabela/arquivos do RTSFS v3)
+//   5 : CAP_IPC_ENDPOINT (ch=1, SEND — requisições do File Manager ao `fsd`)
+//   6 : CAP_IPC_ENDPOINT (ch=2, RECV — respostas do `fsd` ao File Manager)
+//   7 : CAP_PROC_SPAWN (SPAWN — execução de binários ELF64 via botão [Run])
+//
+// Protocolo IPC (CAP_REQ -> CAP_REP):
+//   WM_OP_PRINT (1)      : imprime até 32 bytes (4 palavras extras) no terminal gráfico
+//   WM_OP_POLL_MOUSE (2) : lê coordenadas/botões do mouse e retorna packed u64
+//   WM_OP_SHUTDOWN (3)   : encerra o compositor ordenadamente
+//   WM_OP_PUTC (4)       : stream em lote de até 6 bytes por palavra (sem resposta)
+//   WM_OP_CLEAR (5)      : limpa o buffer de células do terminal e redesenha
+// =============================================================================
+
+const CAP_FB: u64 = 1;
+const CAP_REQ: u64 = 2;
+const CAP_REP: u64 = 3;
+const CAP_SHM0: u64 = 4;
+const CAP_FS_REQ: u64 = 5;
+const CAP_FS_REP: u64 = 6;
+const CAP_SPAWN: u64 = 7;
+
+const GRANT_CONSOLE_WRITE: u64 = 1;
+
+const SYS_WAIT: u64 = 6;
+const SYS_IPC_SEND: u64 = 7;
+const SYS_IPC_RECV: u64 = 8;
+const SYS_SHM_MAP: u64 = 20;
+const SYS_SPAWN_SHM: u64 = 23;
+const SYS_FB_MAP: u64 = 27;
+const SYS_MOUSE_GET: u64 = 34;
+const SYS_IPC_TRY_RECV: u64 = 36;
+const SYS_YIELD: u64 = 37;
+const SYS_NET_STATUS: u64 = 38;
+const SYS_BLK_INFO: u64 = 41;
+
+const WM_OP_PRINT: u64 = 1;
+const WM_OP_POLL_MOUSE: u64 = 2;
+const WM_OP_SHUTDOWN: u64 = 3;
+const WM_OP_PUTC: u64 = 4;
+const WM_OP_CLEAR: u64 = 5;
+
+const FS_OP_LOAD_SHM: u64 = 7;
+const FS_OP_STAT: u64 = 9;
+
+const FB_VA: u64 = 0x02000000;
+const SHM_VA: u64 = 0x00500000;
+const SHM_TABLE_OFF: u32 = 0xE800;
+const SHM_FM_LIST_OFF: u32 = 0xF400; // 16 entries x 32B = 512B (cache privado do File Manager)
+const SHM_FM_PREV_OFF: u32 = 0xF600; // 320B preview de texto
+const MAX_FS_ENTRIES: u32 = 64;
+
+const TERM_COLS: u32 = 64;
+const TERM_ROWS: u32 = 36;
+const TOPBAR_H: u32 = 36;
+const TASKBAR_H: u32 = 28;
+const TITLE_H: u32 = 24;
+
+// Índices na coluna compacta `wm_u32` (32 x u32 = 128B, 1 lane):
+//   Win w (0..2): base = w*6 -> +0:x, +1:y, +2:w, +3:h, +4:visible(0/1), +5:minimized(0/1)
+//   Z-order:      18:z0(bottom), 19:z1(mid), 20:z2(top/focused)
+//   FM state:     21:cwd_id, 22:count, 23:selected(0xFFFFFFFF=none), 24:prev_len,
+//                 25:is_elf(0/1), 26:sel_nlen, 27:last_run_exit(0xFFFFFFFF=none)
+const IDX_Z0: usize = 18;
+const IDX_Z1: usize = 19;
+const IDX_Z2: usize = 20;
+const IDX_FM_CWD: usize = 21;
+const IDX_FM_CNT: usize = 22;
+const IDX_FM_SEL: usize = 23;
+const IDX_FM_PLEN: usize = 24;
+const IDX_FM_ELF: usize = 25;
+const IDX_FM_SNLEN: usize = 26;
+const IDX_FM_REXIT: usize = 27;
+
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`)
+// na `StaticArena` de espaço de usuário (4 KiB). Representa uma célula ASCII
+// do buffer de texto do terminal gráfico (64x36 = 2304 células).
+@component
+pub struct TermCell {
+    pub ch: u8,
+}
+
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`)
+// na `StaticArena` de espaço de usuário (4 KiB). Armazena 1 pixel ARGB salvo
+// sob o cursor do mouse (bloco 10x10) para restauração sem redesenho total.
+@component
+pub struct CursorPx {
+    pub argb: u32,
+}
+
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`)
+// na `StaticArena` de espaço de usuário (4 KiB). Guarda posição do cursor do
+// terminal (row/col) e último estado salvo do ponteiro do mouse.
+@component
+pub struct TermCursor {
+    pub row: u32,
+    pub col: u32,
+    pub mx: u32,
+    pub my: u32,
+    pub mbtn: u32,
+    pub has_saved: bool,
+}
+
+// @component: declara estrutura ECS/SoA alocável em colunas (`MutColumn<T>`)
+// na `StaticArena` de espaço de usuário (4 KiB). Slot compacto de 32 bits
+// usado para geometria das janelas, Z-order e estado do File Manager.
+@component
+pub struct WmU32 {
+    pub v: u32,
+}
+
+const FONT8X8: [u8; 760] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 32 ' '
+    0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00, // 33 '!'
+    0x6C, 0x6C, 0x6C, 0x00, 0x00, 0x00, 0x00, 0x00, // 34 '"'
+    0x36, 0x7F, 0x36, 0x36, 0x7F, 0x36, 0x00, 0x00, // 35 '#'
+    0x18, 0x3E, 0x60, 0x3C, 0x06, 0x7C, 0x18, 0x00, // 36 '$'
+    0x00, 0x66, 0x6C, 0x18, 0x36, 0x66, 0x00, 0x00, // 37 '%'
+    0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00, // 38 '&'
+    0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, // 39 '''
+    0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00, // 40 '('
+    0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00, // 41 ')'
+    0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00, // 42 '*'
+    0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00, // 43 '+'
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30, // 44 ','
+    0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00, // 45 '-'
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, // 46 '.'
+    0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00, 0x00, // 47 '/'
+    0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00, // 48 '0'
+    0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00, // 49 '1'
+    0x3C, 0x66, 0x06, 0x1C, 0x30, 0x66, 0x7E, 0x00, // 50 '2'
+    0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00, // 51 '3'
+    0x0E, 0x1E, 0x36, 0x66, 0x7F, 0x06, 0x0F, 0x00, // 52 '4'
+    0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00, // 53 '5'
+    0x1C, 0x30, 0x60, 0x7C, 0x66, 0x66, 0x3C, 0x00, // 54 '6'
+    0x7E, 0x66, 0x06, 0x0C, 0x18, 0x18, 0x18, 0x00, // 55 '7'
+    0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00, // 56 '8'
+    0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00, // 57 '9'
+    0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00, // 58 ':'
+    0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x30, // 59 ';'
+    0x0C, 0x18, 0x30, 0x60, 0x30, 0x18, 0x0C, 0x00, // 60 '<'
+    0x00, 0x00, 0x7E, 0x00, 0x7E, 0x00, 0x00, 0x00, // 61 '='
+    0x30, 0x18, 0x0C, 0x06, 0x0C, 0x18, 0x30, 0x00, // 62 '>'
+    0x3C, 0x66, 0x06, 0x0C, 0x18, 0x00, 0x18, 0x00, // 63 '?'
+    0x3C, 0x66, 0x6E, 0x6A, 0x6E, 0x60, 0x3C, 0x00, // 64 '@'
+    0x18, 0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x00, // 65 'A'
+    0x7C, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x7C, 0x00, // 66 'B'
+    0x3C, 0x66, 0x60, 0x60, 0x60, 0x66, 0x3C, 0x00, // 67 'C'
+    0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78, 0x00, // 68 'D'
+    0x7E, 0x62, 0x60, 0x78, 0x60, 0x62, 0x7E, 0x00, // 69 'E'
+    0x7E, 0x62, 0x60, 0x78, 0x60, 0x60, 0x60, 0x00, // 70 'F'
+    0x3C, 0x66, 0x60, 0x6E, 0x66, 0x66, 0x3E, 0x00, // 71 'G'
+    0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00, // 72 'H'
+    0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00, // 73 'I'
+    0x1E, 0x0C, 0x0C, 0x0C, 0x6C, 0x6C, 0x38, 0x00, // 74 'J'
+    0x66, 0x6C, 0x78, 0x70, 0x78, 0x6C, 0x66, 0x00, // 75 'K'
+    0x60, 0x60, 0x60, 0x60, 0x60, 0x62, 0x7E, 0x00, // 76 'L'
+    0x63, 0x77, 0x7F, 0x6B, 0x63, 0x63, 0x63, 0x00, // 77 'M'
+    0x66, 0x76, 0x7E, 0x7E, 0x6E, 0x66, 0x66, 0x00, // 78 'N'
+    0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00, // 79 'O'
+    0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60, 0x60, 0x00, // 80 'P'
+    0x3C, 0x66, 0x66, 0x66, 0x6A, 0x6C, 0x36, 0x00, // 81 'Q'
+    0x7C, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0x66, 0x00, // 82 'R'
+    0x3C, 0x66, 0x60, 0x3C, 0x06, 0x66, 0x3C, 0x00, // 83 'S'
+    0x7E, 0x5A, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00, // 84 'T'
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00, // 85 'U'
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x18, 0x00, // 86 'V'
+    0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00, // 87 'W'
+    0x66, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x66, 0x00, // 88 'X'
+    0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x3C, 0x00, // 89 'Y'
+    0x7E, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x7E, 0x00, // 90 'Z'
+    0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00, // 91 '['
+    0x40, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x00, 0x00, // 92 '\'
+    0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00, // 93 ']'
+    0x10, 0x38, 0x6C, 0x44, 0x00, 0x00, 0x00, 0x00, // 94 '^'
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, // 95 '_'
+    0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, // 96 '`'
+    0x00, 0x00, 0x3C, 0x06, 0x3E, 0x66, 0x3E, 0x00, // 97 'a'
+    0x60, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x7C, 0x00, // 98 'b'
+    0x00, 0x00, 0x3C, 0x66, 0x60, 0x66, 0x3C, 0x00, // 99 'c'
+    0x06, 0x06, 0x3E, 0x66, 0x66, 0x66, 0x3E, 0x00, // 100 'd'
+    0x00, 0x00, 0x3C, 0x66, 0x7E, 0x60, 0x3C, 0x00, // 101 'e'
+    0x1C, 0x30, 0x7C, 0x30, 0x30, 0x30, 0x30, 0x00, // 102 'f'
+    0x00, 0x00, 0x3E, 0x66, 0x66, 0x3E, 0x06, 0x3C, // 103 'g'
+    0x60, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x66, 0x00, // 104 'h'
+    0x18, 0x00, 0x38, 0x18, 0x18, 0x18, 0x3C, 0x00, // 105 'i'
+    0x0C, 0x00, 0x1C, 0x0C, 0x0C, 0x6C, 0x6C, 0x38, // 106 'j'
+    0x60, 0x60, 0x66, 0x6C, 0x78, 0x6C, 0x66, 0x00, // 107 'k'
+    0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00, // 108 'l'
+    0x00, 0x00, 0x66, 0x7F, 0x7F, 0x6B, 0x63, 0x00, // 109 'm'
+    0x00, 0x00, 0x7C, 0x66, 0x66, 0x66, 0x66, 0x00, // 110 'n'
+    0x00, 0x00, 0x3C, 0x66, 0x66, 0x66, 0x3C, 0x00, // 111 'o'
+    0x00, 0x00, 0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60, // 112 'p'
+    0x00, 0x00, 0x3E, 0x66, 0x66, 0x3E, 0x06, 0x06, // 113 'q'
+    0x00, 0x00, 0x7C, 0x66, 0x60, 0x60, 0x60, 0x00, // 114 'r'
+    0x00, 0x00, 0x3E, 0x60, 0x3C, 0x06, 0x7C, 0x00, // 115 's'
+    0x30, 0x30, 0x7C, 0x30, 0x30, 0x32, 0x1C, 0x00, // 116 't'
+    0x00, 0x00, 0x66, 0x66, 0x66, 0x66, 0x3E, 0x00, // 117 'u'
+    0x00, 0x00, 0x66, 0x66, 0x66, 0x3C, 0x18, 0x00, // 118 'v'
+    0x00, 0x00, 0x63, 0x6B, 0x7F, 0x7F, 0x36, 0x00, // 119 'w'
+    0x00, 0x00, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x00, // 120 'x'
+    0x00, 0x00, 0x66, 0x66, 0x66, 0x3E, 0x06, 0x3C, // 121 'y'
+    0x00, 0x00, 0x7E, 0x0C, 0x18, 0x30, 0x7E, 0x00, // 122 'z'
+    0x0E, 0x18, 0x18, 0x70, 0x18, 0x18, 0x0E, 0x00, // 123 '{'
+    0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x00, // 124 '|'
+    0x70, 0x18, 0x18, 0x0E, 0x18, 0x18, 0x70, 0x00, // 125 '}'
+    0x76, 0xDC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // 126 '~'
+];
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Preenche um retângulo sólido (`x0`, `y0`, `w`, `h`) com a cor ARGB `color`
+// no framebuffer `fb`, respeitando `pitch` e os limites `max_w`/`max_h`.
+@sealed_sig
+fn fb_fill_rect(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    color: u32
+) {
+    let mut y: u32 = y0;
+    let y_end: u32 = y0 + h;
+    let x_end: u32 = x0 + w;
+    while y < y_end && y < max_h {
+        let row_off: u32 = y * pitch;
+        let mut x: u32 = x0;
+        while x < x_end && x < max_w {
+            fb.write_u32_volatile(row_off + x * 4, color);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Renderiza um glifo bitmap 8x8 da tabela `FONT8X8` para o caractere `ch` na
+// posição (`px`, `py`) do framebuffer `fb` usando cores de frente `fg` e fundo `bg`.
+@sealed_sig
+fn draw_char_8x8(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    px: u32,
+    py: u32,
+    ch: u8,
+    fg: u32,
+    bg: u32
+) {
+    let cv: u32 = ch as u32;
+    let idx: u32 = if cv >= 32 && cv <= 126 { (cv - 32) * 8 } else { 0 };
+    let mut r: u32 = 0;
+    while r < 8 {
+        let yy: u32 = py + r;
+        if yy < max_h {
+            let bits: u32 = FONT8X8[(idx + r) as usize] as u32;
+            let row_off: u32 = yy * pitch;
+            let mut c: u32 = 0;
+            while c < 8 {
+                let xx: u32 = px + c;
+                if xx < max_w {
+                    let mask: u32 = 0x80 >> c;
+                    let col: u32 = if (bits & mask) != 0 { fg } else { bg };
+                    fb.write_u32_volatile(row_off + xx * 4, col);
+                }
+                c += 1;
+            }
+        }
+        r += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Desenha uma string ASCII `s` horizontalmente em (`px`, `py`) no framebuffer
+// `fb` usando glifos 8x8 com cores `fg` e `bg`.
+@sealed_sig
+fn draw_str_8x8(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    px: u32,
+    py: u32,
+    s: str,
+    fg: u32,
+    bg: u32
+) {
+    let n: usize = s.len();
+    let mut i: usize = 0;
+    while i < n {
+        draw_char_8x8(fb, pitch, max_w, max_h, px + (i as u32) * 8, py, s.byte_at(i), fg, bg);
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Restaura no framebuffer `fb` o bloco 10x10 de pixels previamente salvo em
+// `saved` na última posição do cursor registrada em `tc[0]`.
+@sealed_sig
+fn cursor_restore(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    saved: cap MutColumn<CursorPx>,
+    tc: cap MutColumn<TermCursor>
+) {
+    if !tc[0].has_saved {
+        return;
+    }
+    let cx: u32 = tc[0].mx;
+    let cy: u32 = tc[0].my;
+    let mut dy: u32 = 0;
+    while dy < 10 {
+        let yy: u32 = cy + dy;
+        if yy < max_h {
+            let row_off: u32 = yy * pitch;
+            let mut dx: u32 = 0;
+            while dx < 10 {
+                let xx: u32 = cx + dx;
+                if xx < max_w {
+                    fb.write_u32_volatile(row_off + xx * 4, saved[(dy * 10 + dx) as usize].argb);
+                }
+                dx += 1;
+            }
+        }
+        dy += 1;
+    }
+    tc[0].has_saved = false;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Salva em `saved` o fundo 10x10 sob (`mx`, `my`), atualiza `tc[0]` e desenha
+// o ponteiro do mouse no framebuffer `fb`.
+@sealed_sig
+fn cursor_save_and_draw(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    mx: u32,
+    my: u32,
+    saved: cap MutColumn<CursorPx>,
+    tc: cap MutColumn<TermCursor>
+) {
+    let cx: u32 = if mx + 10 < max_w { mx } else { max_w - 10 };
+    let cy: u32 = if my + 10 < max_h { my } else { max_h - 10 };
+    let mut dy: u32 = 0;
+    while dy < 10 {
+        let yy: u32 = cy + dy;
+        if yy < max_h {
+            let row_off: u32 = yy * pitch;
+            let mut dx: u32 = 0;
+            while dx < 10 {
+                let xx: u32 = cx + dx;
+                if xx < max_w {
+                    saved[(dy * 10 + dx) as usize].argb = fb.read_u32_volatile(row_off + xx * 4);
+                }
+                dx += 1;
+            }
+        }
+        dy += 1;
+    }
+    tc[0].mx = cx;
+    tc[0].my = cy;
+    tc[0].has_saved = true;
+    fb_fill_rect(fb, pitch, max_w, max_h, cx, cy, 10, 10, 0xFFFFFFFF);
+    fb_fill_rect(fb, pitch, max_w, max_h, cx + 2, cy + 2, 6, 6, 0xFF1F6FEB);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Promove a janela `wid` para o topo da pilha Z-order (`IDX_Z2`) na coluna `wm`,
+// deslocando as demais janelas para baixo sem perder a ordem relativa.
+@sealed_sig
+fn zorder_bring_to_top(wm: cap MutColumn<WmU32>, wid: u32) {
+    if wm[IDX_Z2].v == wid {
+        return;
+    }
+    if wm[IDX_Z1].v == wid {
+        let prev: u32 = wm[IDX_Z2].v;
+        wm[IDX_Z2].v = wid;
+        wm[IDX_Z1].v = prev;
+    } else if wm[IDX_Z0].v == wid {
+        let p1: u32 = wm[IDX_Z1].v;
+        let p2: u32 = wm[IDX_Z2].v;
+        wm[IDX_Z0].v = p1;
+        wm[IDX_Z1].v = p2;
+        wm[IDX_Z2].v = wid;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Desenha a moldura de uma janela em (`wx`, `wy`, `ww`, `wh`): borda (`border_col`),
+// barra de título (`title_col` + `title`), botões [_] e [X], e fundo interno escuro.
+@sealed_sig
+fn draw_window_frame(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    wx: u32,
+    wy: u32,
+    ww: u32,
+    wh: u32,
+    border_col: u32,
+    title_col: u32,
+    title: str
+) {
+    let bx: u32 = if wx >= 2 { wx - 2 } else { 0 };
+    let by: u32 = if wy >= 2 { wy - 2 } else { 0 };
+    fb_fill_rect(fb, pitch, max_w, max_h, bx, by, ww + 4, wh + 4, border_col);
+    fb_fill_rect(fb, pitch, max_w, max_h, wx, wy, ww, TITLE_H, title_col);
+    draw_str_8x8(fb, pitch, max_w, max_h, wx + 10, wy + 8, title, 0xFFFFFFFF, title_col);
+    fb_fill_rect(fb, pitch, max_w, max_h, wx + ww - 44, wy + 3, 18, 18, 0xFF30363D);
+    draw_char_8x8(fb, pitch, max_w, max_h, wx + ww - 39, wy + 8, 95 as u8, 0xFFE6EDF3, 0xFF30363D);
+    fb_fill_rect(fb, pitch, max_w, max_h, wx + ww - 22, wy + 3, 18, 18, 0xFFDA3633);
+    draw_char_8x8(fb, pitch, max_w, max_h, wx + ww - 17, wy + 8, 88 as u8, 0xFFFFFFFF, 0xFFDA3633);
+    fb_fill_rect(fb, pitch, max_w, max_h, wx, wy + TITLE_H, ww, wh - TITLE_H, 0xFF0B0F14);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Redesenha toda a área interna da janela de Terminal em (`wx`, `wy`, `ww`, `wh`)
+// a partir da grade de caracteres `cells` (64x36).
+@sealed_sig
+fn draw_term_interior(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    wx: u32,
+    wy: u32,
+    ww: u32,
+    wh: u32,
+    cells: cap MutColumn<TermCell>
+) {
+    fb_fill_rect(fb, pitch, max_w, max_h, wx, wy + TITLE_H, ww, wh - TITLE_H, 0xFF0B0F14);
+    let mut r: u32 = 0;
+    while r < TERM_ROWS {
+        let py: u32 = wy + TITLE_H + 10 + r * 14;
+        if py + 8 < wy + wh {
+            let mut c: u32 = 0;
+            while c < TERM_COLS {
+                let px: u32 = wx + 12 + c * 8;
+                if px + 8 < wx + ww {
+                    let b: u8 = cells[(r * TERM_COLS + c) as usize].ch;
+                    if (b as u32) > 32 && (b as u32) <= 126 {
+                        draw_char_8x8(fb, pitch, max_w, max_h, px, py, b, 0xFFE6EDF3, 0xFF0B0F14);
+                    }
+                }
+                c += 1;
+            }
+        }
+        r += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Renderiza o painel "System Monitor" em (`wx`, `wy`) exibindo status de SMP,
+// rede (`net_st`), disco (`blk_info`), uptime em `ticks` e telemetria do mouse.
+@sealed_sig
+fn draw_sysmon_interior(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    wx: u32,
+    wy: u32,
+    net_st: u64,
+    blk_info: u64,
+    ticks: u64,
+    mx: u32,
+    my: u32,
+    mbtn: u32
+) {
+    draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 38, "CPUs : 2 Cores (BSP + AP1 SMP)", 0xFF3FB950, 0xFF0B0F14);
+    draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 56, "Arch : x86_64 LAPIC + IOAPIC", 0xFFE6EDF3, 0xFF0B0F14);
+    let net_kind: u64 = net_st >> 48;
+    if net_kind == 2 {
+        draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 74, "Net  : Online (e1000 10.0.2.15) ", 0xFF58A6FF, 0xFF0B0F14);
+    } else if net_st != 0 {
+        draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 74, "Net  : Online (VirtIO 10.0.2.15)", 0xFF58A6FF, 0xFF0B0F14);
+    } else {
+        draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 74, "Net  : Offline (no NIC)         ", 0xFF8B949E, 0xFF0B0F14);
+    }
+    let blk_kind: u64 = blk_info & 0xFF;
+    if blk_kind == 2 {
+        let mut fl: str64 = str64::new();
+        fl.push_str("FS   : RTSFS v3 (AHCI P");
+        fl.push_u64((blk_info >> 8) & 0xFF);
+        fl.push_str(")        ");
+        draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 92, fl.as_str(), 0xFFF0B429, 0xFF0B0F14);
+    } else if blk_kind == 1 {
+        draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 92, "FS   : RTSFS v3 (VirtIO-Blk)    ", 0xFFF0B429, 0xFF0B0F14);
+    } else {
+        draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 92, "FS   : RAMFS-only (no disk)     ", 0xFF8B949E, 0xFF0B0F14);
+    }
+    let mut l1: str64 = str64::new();
+    l1.push_str("Ticks: ");
+    l1.push_u64(ticks);
+    l1.push_str(" (");
+    l1.push_u64(ticks / 100);
+    l1.push_str("s)      ");
+    draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 120, l1.as_str(), 0xFFE6EDF3, 0xFF0B0F14);
+
+    let mut l2: str64 = str64::new();
+    l2.push_str("Mouse: ");
+    l2.push_u32(mx);
+    l2.push_str(",");
+    l2.push_u32(my);
+    l2.push_str(" btn=");
+    l2.push_u32(mbtn);
+    l2.push_str("    ");
+    draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 138, l2.as_str(), 0xFF58A6FF, 0xFF0B0F14);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Consulta o `fsd` (`FS_OP_STAT`) via `sys`, filtra as entradas do diretório
+// atual (`IDX_FM_CWD`) na tabela RTSFS v3 em `shm` e copia até 16 itens para o
+// cache privado do File Manager (`SHM_FM_LIST_OFF`), atualizando `wm`.
+@sealed_sig
+fn fm_refresh(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    shm_ok: bool,
+    blk_info: u64,
+    wm: cap MutColumn<WmU32>
+) {
+    wm[IDX_FM_CNT].v = 0;
+    wm[IDX_FM_SEL].v = 0xFFFFFFFF;
+    if !shm_ok || (blk_info & 0xFF) == 0 {
+        return;
+    }
+    let _s: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, FS_OP_STAT << 56, 0);
+    let _rep: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+
+    let target_dir: u64 = wm[IDX_FM_CWD].v as u64;
+    let mut out_i: u32 = 0;
+    let mut e: u32 = 0;
+    while e < MAX_FS_ENTRIES && out_i < 16 {
+        let eoff: u32 = SHM_TABLE_OFF + e * 32;
+        let meta: u64 = shm.read_u64_volatile(eoff + 0);
+        let et: u64 = meta & 0xFF;
+        if (et == 1 || et == 2) && ((meta >> 24) & 0xFF) == target_dir {
+            let doff: u32 = SHM_FM_LIST_OFF + out_i * 32;
+            shm.write_u64_volatile(doff + 0, meta);
+            shm.write_u64_volatile(doff + 8, shm.read_u64_volatile(eoff + 8));
+            shm.write_u64_volatile(doff + 16, shm.read_u64_volatile(eoff + 16));
+            shm.write_u64_volatile(doff + 24, shm.read_u64_volatile(eoff + 24));
+            out_i += 1;
+        }
+        e += 1;
+    }
+    wm[IDX_FM_CNT].v = out_i;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Localiza na tabela RTSFS v3 em `shm` o ID do diretório pai de `dir_id`
+// (retorna 0 para a raiz ou se não encontrado).
+@sealed_sig
+fn fm_parent_of(shm: cap MmioRegion<0x00500000>, dir_id: u32) -> u32 {
+    if dir_id == 0 {
+        return 0;
+    }
+    let mut e: u32 = 0;
+    while e < MAX_FS_ENTRIES {
+        let eoff: u32 = SHM_TABLE_OFF + e * 32;
+        let meta: u64 = shm.read_u64_volatile(eoff + 0);
+        if (meta & 0xFF) == 2 && (((meta >> 16) & 0xFF) as u32) == dir_id {
+            return ((meta >> 24) & 0xFF) as u32;
+        }
+        e += 1;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Solicita ao `fsd` o carregamento do arquivo de índice `idx` em `shm`
+// (`FS_OP_LOAD_SHM`), detecta se é um binário ELF64 (`\x7FELF`) ou copia até
+// 320 bytes de texto para o buffer de preview (`SHM_FM_PREV_OFF`), atualizando `wm`.
+@sealed_sig
+fn fm_load_preview(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    wm: cap MutColumn<WmU32>,
+    idx: u32
+) {
+    let doff: u32 = SHM_FM_LIST_OFF + idx * 32;
+    let meta: u64 = shm.read_u64_volatile(doff + 0);
+    let nlen: u64 = (meta >> 8) & 0xFF;
+    let nlo: u64 = shm.read_u64_volatile(doff + 16);
+    let nhi: u64 = shm.read_u64_volatile(doff + 24);
+
+    let hdr: u64 = (FS_OP_LOAD_SHM << 56) | (nlen << 48) | (((wm[IDX_FM_CWD].v as u64) & 0xFF) << 16);
+    let _s0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr, 0);
+    let _s1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, nlo, 0);
+    let _s2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, nhi, 0);
+    let fsz: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+
+    wm[IDX_FM_SNLEN].v = nlen as u32;
+    wm[IDX_FM_ELF].v = 0;
+    wm[IDX_FM_PLEN].v = 0;
+    wm[IDX_FM_REXIT].v = 0xFFFFFFFF;
+
+    if fsz >= 4 {
+        let b0: u32 = shm.read_u8_volatile(0) as u32;
+        let b1: u32 = shm.read_u8_volatile(1) as u32;
+        let b2: u32 = shm.read_u8_volatile(2) as u32;
+        let b3: u32 = shm.read_u8_volatile(3) as u32;
+        if b0 == 0x7F && b1 == 69 && b2 == 76 && b3 == 70 {
+            wm[IDX_FM_ELF].v = 1;
+            return;
+        }
+    }
+    let lim: u32 = if fsz > 320 { 320 } else { fsz as u32 };
+    let mut i: u32 = 0;
+    while i < lim {
+        shm.write_u8_volatile(SHM_FM_PREV_OFF + i, shm.read_u8_volatile(i));
+        i += 1;
+    }
+    wm[IDX_FM_PLEN].v = lim;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Desenha o interior da janela "Files": barra de ações ([..], [Refresh], [Run]),
+// listagem de até 8 itens do diretório atual e painel inferior de preview/ELF.
+@sealed_sig
+fn draw_files_interior(
+    fb: cap MmioRegion<0x02000000>,
+    shm: cap MmioRegion<0x00500000>,
+    shm_ok: bool,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    wx: u32,
+    wy: u32,
+    ww: u32,
+    wh: u32,
+    wm: cap MutColumn<WmU32>
+) {
+    fb_fill_rect(fb, pitch, max_w, max_h, wx + 8, wy + 28, 38, 18, 0xFF21262D);
+    draw_str_8x8(fb, pitch, max_w, max_h, wx + 12, wy + 33, "[..]", 0xFFE6EDF3, 0xFF21262D);
+
+    fb_fill_rect(fb, pitch, max_w, max_h, wx + 52, wy + 28, 76, 18, 0xFF21262D);
+    draw_str_8x8(fb, pitch, max_w, max_h, wx + 56, wy + 33, "[Refresh]", 0xFF58A6FF, 0xFF21262D);
+
+    if wm[IDX_FM_ELF].v != 0 {
+        fb_fill_rect(fb, pitch, max_w, max_h, wx + 134, wy + 28, 48, 18, 0xFF238636);
+        draw_str_8x8(fb, pitch, max_w, max_h, wx + 138, wy + 33, "[Run]", 0xFFFFFFFF, 0xFF238636);
+    }
+
+    let mut hdr: str64 = str64::new();
+    hdr.push_str("Dir#");
+    hdr.push_u32(wm[IDX_FM_CWD].v);
+    hdr.push_str(" (");
+    hdr.push_u32(wm[IDX_FM_CNT].v);
+    hdr.push_str(" items)");
+    draw_str_8x8(fb, pitch, max_w, max_h, wx + 190, wy + 33, hdr.as_str(), 0xFF8B949E, 0xFF0B0F14);
+
+    if shm_ok {
+        let cnt: u32 = wm[IDX_FM_CNT].v;
+        let sel: u32 = wm[IDX_FM_SEL].v;
+        let mut i: u32 = 0;
+        while i < cnt && i < 8 {
+            let ry: u32 = wy + 52 + i * 16;
+            let row_bg: u32 = if sel == i { 0xFF1F6FEB } else { 0xFF0B0F14 };
+            fb_fill_rect(fb, pitch, max_w, max_h, wx + 8, ry, ww - 16, 14, row_bg);
+            let doff: u32 = SHM_FM_LIST_OFF + i * 32;
+            let meta: u64 = shm.read_u64_volatile(doff + 0);
+            let etype: u64 = meta & 0xFF;
+            let nlen: u64 = (meta >> 8) & 0xFF;
+            let fsz: u64 = (meta >> 32) & 0xFFFFFFFF;
+            let nlo: u64 = shm.read_u64_volatile(doff + 16);
+            let nhi: u64 = shm.read_u64_volatile(doff + 24);
+            let mut line: str64 = str64::new();
+            if etype == 2 {
+                line.push_str("[DIR] ");
+            } else {
+                line.push_str("      ");
+            }
+            let mut ni: u64 = 0;
+            while ni < nlen && ni < 16 {
+                let b: u64 = if ni < 8 { (nlo >> (ni * 8)) & 0xFF } else { (nhi >> ((ni - 8) * 8)) & 0xFF };
+                if b == 0 { break; }
+                line.push_byte(b as u8);
+                ni += 1;
+            }
+            if etype == 1 {
+                line.push_str(" (");
+                line.push_u64(fsz);
+                line.push_str("B)");
+            }
+            let fg: u32 = if etype == 2 { 0xFFF0B429 } else { 0xFFE6EDF3 };
+            draw_str_8x8(fb, pitch, max_w, max_h, wx + 12, ry + 3, line.as_str(), fg, row_bg);
+            i += 1;
+        }
+        if cnt == 0 {
+            draw_str_8x8(fb, pitch, max_w, max_h, wx + 14, wy + 58, "(empty directory)", 0xFF8B949E, 0xFF0B0F14);
+        }
+    }
+
+    let py0: u32 = wy + 186;
+    fb_fill_rect(fb, pitch, max_w, max_h, wx + 8, py0, ww - 16, 2, 0xFF30363D);
+    if wm[IDX_FM_ELF].v != 0 {
+        draw_str_8x8(fb, pitch, max_w, max_h, wx + 12, py0 + 8, "ELF64 Ring-3 binary - click [Run]", 0xFF3FB950, 0xFF0B0F14);
+        if wm[IDX_FM_REXIT].v != 0xFFFFFFFF {
+            let mut ex: str64 = str64::new();
+            ex.push_str("Last exit code: ");
+            ex.push_u32(wm[IDX_FM_REXIT].v);
+            draw_str_8x8(fb, pitch, max_w, max_h, wx + 12, py0 + 24, ex.as_str(), 0xFF58A6FF, 0xFF0B0F14);
+        }
+    } else if shm_ok && wm[IDX_FM_PLEN].v > 0 {
+        let plen: u32 = wm[IDX_FM_PLEN].v;
+        let mut r: u32 = 0;
+        let mut c: u32 = 0;
+        let mut pi: u32 = 0;
+        while pi < plen && r < 7 {
+            let b: u8 = shm.read_u8_volatile(SHM_FM_PREV_OFF + pi);
+            let bv: u32 = b as u32;
+            if bv == 10 {
+                r += 1;
+                c = 0;
+            } else if bv >= 32 && bv <= 126 {
+                let cx: u32 = wx + 12 + c * 8;
+                let cy: u32 = py0 + 8 + r * 14;
+                if cx + 8 < wx + ww - 8 && cy + 8 < wy + wh - 4 {
+                    draw_char_8x8(fb, pitch, max_w, max_h, cx, cy, b, 0xFFE6EDF3, 0xFF0B0F14);
+                }
+                c += 1;
+                if c >= 46 {
+                    r += 1;
+                    c = 0;
+                }
+            }
+            pi += 1;
+        }
+    } else {
+        draw_str_8x8(fb, pitch, max_w, max_h, wx + 12, py0 + 8, "Click a dir to open or file to preview", 0xFF8B949E, 0xFF0B0F14);
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Renderiza a barra de tarefas inferior com botões clicáveis das 3 janelas
+// ([Terminal], [Monitor], [Files]) destacados por foco/visibilidade e indicadores
+// de rede (`net_st`), disco (`blk_info`) e uptime (`ticks`).
+@sealed_sig
+fn draw_taskbar(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    draw_w: u32,
+    draw_h: u32,
+    wm: cap MutColumn<WmU32>,
+    net_st: u64,
+    blk_info: u64,
+    ticks: u64
+) {
+    let ty: u32 = draw_h - TASKBAR_H;
+    let top_wid: u32 = wm[IDX_Z2].v;
+    fb_fill_rect(fb, pitch, draw_w, draw_h, 0, ty, draw_w, 1, 0xFF30363D);
+    fb_fill_rect(fb, pitch, draw_w, draw_h, 0, ty + 1, draw_w, TASKBAR_H - 1, 0xFF161B22);
+
+    let v0: bool = wm[0 * 6 + 4].v != 0;
+    let c0: u32 = if v0 && top_wid == 0 { 0xFF1F6FEB } else if v0 { 0xFF21262D } else { 0xFF0D1117 };
+    fb_fill_rect(fb, pitch, draw_w, draw_h, 8, ty + 4, 100, 20, c0);
+    draw_str_8x8(fb, pitch, draw_w, draw_h, 18, ty + 10, "[Terminal]", 0xFFFFFFFF, c0);
+
+    let v1: bool = wm[1 * 6 + 4].v != 0;
+    let c1: u32 = if v1 && top_wid == 1 { 0xFF8957E5 } else if v1 { 0xFF21262D } else { 0xFF0D1117 };
+    fb_fill_rect(fb, pitch, draw_w, draw_h, 116, ty + 4, 92, 20, c1);
+    draw_str_8x8(fb, pitch, draw_w, draw_h, 126, ty + 10, "[Monitor]", 0xFFFFFFFF, c1);
+
+    let v2: bool = wm[2 * 6 + 4].v != 0;
+    let c2: u32 = if v2 && top_wid == 2 { 0xFF238636 } else if v2 { 0xFF21262D } else { 0xFF0D1117 };
+    fb_fill_rect(fb, pitch, draw_w, draw_h, 216, ty + 4, 76, 20, c2);
+    draw_str_8x8(fb, pitch, draw_w, draw_h, 226, ty + 10, "[Files]", 0xFFFFFFFF, c2);
+
+    let rx: u32 = if draw_w > 300 { draw_w - 292 } else { 300 };
+    if net_st != 0 {
+        draw_str_8x8(fb, pitch, draw_w, draw_h, rx, ty + 10, "NET:OK ", 0xFF3FB950, 0xFF161B22);
+    } else {
+        draw_str_8x8(fb, pitch, draw_w, draw_h, rx, ty + 10, "NET:OFF", 0xFF8B949E, 0xFF161B22);
+    }
+
+    let bk: u64 = blk_info & 0xFF;
+    if bk == 2 {
+        let mut fs_s: str64 = str64::new();
+        fs_s.push_str("| AHCI P");
+        fs_s.push_u64((blk_info >> 8) & 0xFF);
+        fs_s.push_str(" ");
+        draw_str_8x8(fb, pitch, draw_w, draw_h, rx + 64, ty + 10, fs_s.as_str(), 0xFFF0B429, 0xFF161B22);
+    } else if bk == 1 {
+        draw_str_8x8(fb, pitch, draw_w, draw_h, rx + 64, ty + 10, "| VIRTIO  ", 0xFFF0B429, 0xFF161B22);
+    } else {
+        draw_str_8x8(fb, pitch, draw_w, draw_h, rx + 64, ty + 10, "| RAMFS   ", 0xFF8B949E, 0xFF161B22);
+    }
+
+    let mut up: str64 = str64::new();
+    up.push_str("| UP:");
+    up.push_u64(ticks / 100);
+    up.push_str("s    ");
+    draw_str_8x8(fb, pitch, draw_w, draw_h, rx + 152, ty + 10, up.as_str(), 0xFFE6EDF3, 0xFF161B22);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Executa a composição completa da área de trabalho: barra superior, papel de
+// parede, todas as janelas visíveis na ordem Z-order (de baixo para cima) e
+// barra de tarefas inferior.
+@sealed_sig
+fn wm_compose_all(
+    fb: cap MmioRegion<0x02000000>,
+    shm: cap MmioRegion<0x00500000>,
+    shm_ok: bool,
+    pitch: u32,
+    draw_w: u32,
+    draw_h: u32,
+    wm: cap MutColumn<WmU32>,
+    cells: cap MutColumn<TermCell>,
+    net_st: u64,
+    blk_info: u64,
+    ticks: u64,
+    mx: u32,
+    my: u32,
+    mbtn: u32,
+    initial_boot: bool
+) {
+    fb_fill_rect(fb, pitch, draw_w, draw_h, 0, 0, draw_w, 32, 0xFF161B22);
+    fb_fill_rect(fb, pitch, draw_w, draw_h, 0, 32, draw_w, 4, 0xFF2EA043);
+    fb_fill_rect(fb, pitch, draw_w, draw_h, 0, TOPBAR_H, draw_w, draw_h - TOPBAR_H - TASKBAR_H, 0xFF0D1117);
+    draw_str_8x8(fb, pitch, draw_w, draw_h, 16, 12, "rts-os v1.6.0-rts [Interactive Desktop + RTSFS v3 + SMP]", 0xFFE6EDF3, 0xFF161B22);
+
+    let top_wid: u32 = wm[IDX_Z2].v;
+    let mut zi: usize = 0;
+    while zi < 3 {
+        let wid: u32 = wm[IDX_Z0 + zi].v;
+        let wb: usize = (wid * 6) as usize;
+        if wm[wb + 4].v != 0 {
+            let wx: u32 = wm[wb + 0].v;
+            let wy: u32 = wm[wb + 1].v;
+            let ww: u32 = wm[wb + 2].v;
+            let wh: u32 = wm[wb + 3].v;
+            let focused: bool = wid == top_wid;
+            if wid == 0 {
+                let bcol: u32 = if focused || initial_boot { 0xFF2EA043 } else { 0xFF30363D };
+                let tcol: u32 = if focused { 0xFF1F6FEB } else { 0xFF21262D };
+                draw_window_frame(fb, pitch, draw_w, draw_h, wx, wy, ww, wh, bcol, tcol, "Terminal (rts-sh.elf via IPC)");
+                draw_term_interior(fb, pitch, draw_w, draw_h, wx, wy, ww, wh, cells);
+            } else if wid == 1 {
+                let bcol: u32 = if focused || initial_boot { 0xFFF0B429 } else { 0xFF30363D };
+                let tcol: u32 = if focused { 0xFF8957E5 } else { 0xFF21262D };
+                draw_window_frame(fb, pitch, draw_w, draw_h, wx, wy, ww, wh, bcol, tcol, "System Monitor (SMP + Live)");
+                draw_sysmon_interior(fb, pitch, draw_w, draw_h, wx, wy, net_st, blk_info, ticks, mx, my, mbtn);
+            } else if wid == 2 {
+                let bcol: u32 = if focused { 0xFF58A6FF } else { 0xFF30363D };
+                let tcol: u32 = if focused { 0xFF238636 } else { 0xFF21262D };
+                draw_window_frame(fb, pitch, draw_w, draw_h, wx, wy, ww, wh, bcol, tcol, "Files (RTSFS v3 via fsd)");
+                draw_files_interior(fb, shm, shm_ok, pitch, draw_w, draw_h, wx, wy, ww, wh, wm);
+            }
+        }
+        zi += 1;
+    }
+
+    draw_taskbar(fb, pitch, draw_w, draw_h, wm, net_st, blk_info, ticks);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Rola o buffer de texto do terminal (`cells`) uma linha para cima e preenche
+// a última linha com espaços (ASCII 32).
+@sealed_sig
+fn term_scroll_up_buf(cells: cap MutColumn<TermCell>) {
+    let mut r: u32 = 0;
+    while r + 1 < TERM_ROWS {
+        let mut c: u32 = 0;
+        while c < TERM_COLS {
+            cells[(r * TERM_COLS + c) as usize].ch = cells[((r + 1) * TERM_COLS + c) as usize].ch;
+            c += 1;
+        }
+        r += 1;
+    }
+    let mut lc: u32 = 0;
+    while lc < TERM_COLS {
+        cells[((TERM_ROWS - 1) * TERM_COLS + lc) as usize].ch = 32 as u8;
+        lc += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Processa um byte `b` no terminal (CR, LF, Backspace ou ASCII imprimível),
+// atualizando `cells` e o cursor `tc[0]`; quando `direct_draw` é verdadeiro,
+// pinta o caractere diretamente no framebuffer `fb` sem recompor a tela inteira.
+@sealed_sig
+fn term_putc_win(
+    fb: cap MmioRegion<0x02000000>,
+    pitch: u32,
+    max_w: u32,
+    max_h: u32,
+    wx: u32,
+    wy: u32,
+    ww: u32,
+    wh: u32,
+    direct_draw: bool,
+    cells: cap MutColumn<TermCell>,
+    tc: cap MutColumn<TermCursor>,
+    b: u8
+) {
+    let bv: u32 = b as u32;
+    if bv == 13 {
+        tc[0].col = 0;
+        return;
+    }
+    if bv == 10 {
+        tc[0].col = 0;
+        tc[0].row = tc[0].row + 1;
+        if tc[0].row >= TERM_ROWS {
+            tc[0].row = TERM_ROWS - 1;
+            term_scroll_up_buf(cells);
+            if direct_draw {
+                draw_term_interior(fb, pitch, max_w, max_h, wx, wy, ww, wh, cells);
+            }
+        }
+        return;
+    }
+    if bv == 8 || bv == 127 {
+        if tc[0].col > 0 {
+            tc[0].col = tc[0].col - 1;
+            let r: u32 = tc[0].row;
+            let c: u32 = tc[0].col;
+            cells[(r * TERM_COLS + c) as usize].ch = 32 as u8;
+            if direct_draw {
+                let px: u32 = wx + 12 + c * 8;
+                let py: u32 = wy + TITLE_H + 10 + r * 14;
+                if px + 8 < wx + ww && py + 8 < wy + wh {
+                    draw_char_8x8(fb, pitch, max_w, max_h, px, py, 32 as u8, 0xFFE6EDF3, 0xFF0B0F14);
+                }
+            }
+        }
+        return;
+    }
+    if bv >= 32 && bv <= 126 {
+        let r: u32 = tc[0].row;
+        let c: u32 = tc[0].col;
+        cells[(r * TERM_COLS + c) as usize].ch = b;
+        if direct_draw {
+            let px: u32 = wx + 12 + c * 8;
+            let py: u32 = wy + TITLE_H + 10 + r * 14;
+            if px + 8 < wx + ww && py + 8 < wy + wh {
+                draw_char_8x8(fb, pitch, max_w, max_h, px, py, b, 0xFFE6EDF3, 0xFF0B0F14);
+            }
+        }
+        tc[0].col = c + 1;
+        if tc[0].col >= TERM_COLS {
+            tc[0].col = 0;
+            tc[0].row = r + 1;
+            if tc[0].row >= TERM_ROWS {
+                tc[0].row = TERM_ROWS - 1;
+                term_scroll_up_buf(cells);
+                if direct_draw {
+                    draw_term_interior(fb, pitch, max_w, max_h, wx, wy, ww, wh, cells);
+                }
+            }
+        }
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Escreve a string `s` apenas no buffer lógico do terminal (`cells` e `tc[0]`),
+// tratando quebras de linha e rolagem antes da primeira composição na tela.
+@sealed_sig
+fn term_put_str_buf(cells: cap MutColumn<TermCell>, tc: cap MutColumn<TermCursor>, s: str) {
+    let n: usize = s.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b: u8 = s.byte_at(i);
+        let bv: u32 = b as u32;
+        if bv == 10 {
+            tc[0].col = 0;
+            tc[0].row = tc[0].row + 1;
+            if tc[0].row >= TERM_ROWS {
+                tc[0].row = TERM_ROWS - 1;
+                term_scroll_up_buf(cells);
+            }
+        } else if bv >= 32 && bv <= 126 {
+            cells[(tc[0].row * TERM_COLS + tc[0].col) as usize].ch = b;
+            tc[0].col = tc[0].col + 1;
+            if tc[0].col >= TERM_COLS {
+                tc[0].col = 0;
+                tc[0].row = tc[0].row + 1;
+                if tc[0].row >= TERM_ROWS {
+                    tc[0].row = TERM_ROWS - 1;
+                    term_scroll_up_buf(cells);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Ponto de entrada do compositor `rts-wm`: mapeia `fb` e `shm`, aloca colunas
+// ECS em `arena`, compõe o desktop inicial e executa o loop de eventos
+// (cliques, arraste, barra de tarefas, File Manager, telemetria 10 Hz e opcodes
+// IPC do terminal via `sys`). Retorna 0 no shutdown ou 92 se o FB falhar.
+@sealed_sig
+pub fn main(
+    sys: cap UserSyscall,
+    arena: cap StaticArena,
+    fb: cap MmioRegion<0x02000000>,
+    shm: cap MmioRegion<0x00500000>
+) -> u64 {
+    let info: u64 = sys.call(SYS_FB_MAP, CAP_FB, FB_VA, 0);
+    if info == 0 || info == 0xFFFFFFFFFFFFFFF3 {
+        let _e: u64 = sys.write("[rts-wm] FB map FAIL\n");
+        sys.exit(92);
+        return 92;
+    }
+    let shm_ok: bool = sys.call(SYS_SHM_MAP, CAP_SHM0, SHM_VA, 0) >= 65536;
+
+    let width: u32 = (info >> 40) as u32;
+    let height: u32 = ((info >> 20) & 0xFFFFF) as u32;
+    let pitch: u32 = (info & 0xFFFFF) as u32;
+    let draw_w: u32 = if width > 2560 { 2560 } else { width };
+    let draw_h: u32 = if height > 1440 { 1440 } else { height };
+
+    // Total arena: 2304 + 448 + 384 + 128 = 3264B < 4096B!
+    let cells: cap MutColumn<TermCell> = arena.alloc_column(2304);
+    let saved_bg: cap MutColumn<CursorPx> = arena.alloc_column(100);
+    let tc: cap MutColumn<TermCursor> = arena.alloc_column(1);
+    let wm: cap MutColumn<WmU32> = arena.alloc_column(32);
+
+    let mut ci: u32 = 0;
+    while ci < 2304 {
+        cells[ci as usize].ch = 32 as u8;
+        ci += 1;
+    }
+    let mut wi: usize = 0;
+    while wi < 32 {
+        wm[wi].v = 0;
+        wi += 1;
+    }
+    tc[0] = TermCursor { row: 0, col: 0, mx: draw_w / 2, my: draw_h / 2, mbtn: 0, has_saved: false };
+
+    let w1_w: u32 = if draw_w >= 1200 { 740 } else { 560 };
+    let w1_h: u32 = if draw_h >= 760 { 644 } else { draw_h - 108 };
+    let w2_x: u32 = if draw_w >= 1200 { 788 } else { 604 };
+    let w2_w: u32 = if draw_w >= 1200 { 468 } else { draw_w - w2_x - 16 };
+    let w3_x: u32 = if draw_w >= 1200 { 788 } else { 580 };
+    let w3_w: u32 = if draw_w >= 1200 { 468 } else { draw_w - w3_x - 16 };
+
+    // Win 0 (Terminal)
+    wm[0].v = 24; wm[1].v = 52; wm[2].v = w1_w; wm[3].v = w1_h; wm[4].v = 1; wm[5].v = 0;
+    // Win 1 (Monitor)
+    wm[6].v = w2_x; wm[7].v = 52; wm[8].v = w2_w; wm[9].v = 308; wm[10].v = 1; wm[11].v = 0;
+    // Win 2 (Files)
+    wm[12].v = w3_x; wm[13].v = 374; wm[14].v = w3_w; wm[15].v = 322; wm[16].v = 0; wm[17].v = 0;
+    wm[IDX_Z0].v = 2; wm[IDX_Z1].v = 1; wm[IDX_Z2].v = 0;
+    wm[IDX_FM_SEL].v = 0xFFFFFFFF;
+    wm[IDX_FM_REXIT].v = 0xFFFFFFFF;
+
+    term_put_str_buf(cells, tc, "rts-os v1.6.0-rts Interactive Terminal (IPC)\n");
+    term_put_str_buf(cells, tc, "Disk: diskinfo, ls, cd, mkdir, cp, exec, edit\n");
+    term_put_str_buf(cells, tc, "Net : netping, netinfo, dns, httpget | help\n");
+    term_put_str_buf(cells, tc, "rts-sh> ");
+
+    let net_st: u64 = sys.call(SYS_NET_STATUS, 0, 0, 0);
+    let blk_info: u64 = sys.call(SYS_BLK_INFO, 0, 0, 0);
+    let init_mval: u64 = sys.call(SYS_MOUSE_GET, CAP_FB, 0, 0);
+    let init_mx: u32 = (init_mval & 0xFFFFFF) as u32;
+    let init_my: u32 = ((init_mval >> 24) & 0xFFFFFF) as u32;
+    let init_btn: u32 = ((init_mval >> 48) & 0xFF) as u32;
+    let mut last_ticks: u64 = sys.get_ticks();
+
+    wm_compose_all(
+        fb, shm, shm_ok, pitch, draw_w, draw_h, wm, cells,
+        net_st, blk_info, last_ticks, init_mx, init_my, init_btn, true
+    );
+
+    let lower_px: u32 = fb.read_u32_volatile(697 * pitch + 50 * 4);
+    let win2_px: u32 = fb.read_u32_volatile(50 * pitch + (w2_x + 12) * 4);
+    let pid: u64 = sys.get_pid();
+    let mut msg: str128 = str128::new();
+    msg.push_str("[rts-wm pid=");
+    msg.push_u64(pid);
+    msg.push_str("] Multi-Window WM online (");
+    msg.push_u32(draw_w);
+    msg.push_str("x");
+    msg.push_u32(draw_h);
+    msg.push_str(", lower_px=");
+    msg.push_hex(lower_px);
+    msg.push_str(", win2_px=");
+    msg.push_hex(win2_px);
+    msg.push_str(")\n");
+    let _w: u64 = sys.write(msg.as_str());
+
+    cursor_save_and_draw(fb, pitch, draw_w, draw_h, init_mx, init_my, saved_bg, tc);
+
+    let mut last_mx: u32 = init_mx;
+    let mut last_my: u32 = init_my;
+    let mut last_btn: u32 = init_btn;
+    let mut dragging_win: i32 = -1;
+    let mut drag_ox: i32 = 0;
+    let mut drag_oy: i32 = 0;
+    let mut term_row: u32 = 0;
+    let mut pending_hdr: u64 = 0;
+
+    while true {
+        let mut hdr: u64 = pending_hdr;
+        if hdr != 0 {
+            pending_hdr = 0;
+        } else {
+            hdr = sys.call(SYS_IPC_TRY_RECV, CAP_REQ, 0, 0);
+        }
+
+        if hdr == 0 {
+            let cur_ticks: u64 = sys.get_ticks();
+            let mval: u64 = sys.call(SYS_MOUSE_GET, CAP_FB, 0, 0);
+            let mx: u32 = (mval & 0xFFFFFF) as u32;
+            let my: u32 = ((mval >> 24) & 0xFFFFFF) as u32;
+            let mbtn: u32 = ((mval >> 48) & 0xFF) as u32;
+
+            let left_now: bool = (mbtn & 1) != 0;
+            let left_prev: bool = (last_btn & 1) != 0;
+            let mut dirty_full: bool = false;
+
+            if left_now && !left_prev {
+                let ty: u32 = draw_h - TASKBAR_H;
+                if my >= ty {
+                    if mx >= 8 && mx < 108 {
+                        wm[4].v = 1; wm[5].v = 0;
+                        zorder_bring_to_top(wm, 0);
+                        dirty_full = true;
+                    } else if mx >= 116 && mx < 208 {
+                        wm[10].v = 1; wm[11].v = 0;
+                        zorder_bring_to_top(wm, 1);
+                        dirty_full = true;
+                    } else if mx >= 216 && mx < 292 {
+                        wm[16].v = 1; wm[17].v = 0;
+                        zorder_bring_to_top(wm, 2);
+                        fm_refresh(sys, shm, shm_ok, blk_info, wm);
+                        dirty_full = true;
+                    }
+                } else {
+                    let mut zi: i32 = 2;
+                    while zi >= 0 {
+                        let wid: u32 = wm[IDX_Z0 + (zi as usize)].v;
+                        let wb: usize = (wid * 6) as usize;
+                        let wx: u32 = wm[wb + 0].v;
+                        let wy: u32 = wm[wb + 1].v;
+                        let ww: u32 = wm[wb + 2].v;
+                        let wh: u32 = wm[wb + 3].v;
+                        if wm[wb + 4].v != 0 && mx >= wx && mx < (wx + ww) && my >= wy && my < (wy + wh) {
+                            zorder_bring_to_top(wm, wid);
+                            dirty_full = true;
+                            if my < (wy + TITLE_H) && mx >= (wx + ww - 22) && mx < (wx + ww - 2) {
+                                wm[wb + 4].v = 0; wm[wb + 5].v = 0;
+                            } else if my < (wy + TITLE_H) && mx >= (wx + ww - 44) && mx < (wx + ww - 24) {
+                                wm[wb + 4].v = 0; wm[wb + 5].v = 1;
+                            } else if my < (wy + TITLE_H) {
+                                dragging_win = wid as i32;
+                                drag_ox = (mx as i32) - (wx as i32);
+                                drag_oy = (my as i32) - (wy as i32);
+                            } else if wid == 2 && shm_ok {
+                                let rx: u32 = mx - wx;
+                                let ry: u32 = my - wy;
+                                if ry >= 28 && ry < 46 {
+                                    if rx >= 8 && rx < 46 {
+                                        if wm[IDX_FM_CWD].v != 0 {
+                                            wm[IDX_FM_CWD].v = fm_parent_of(shm, wm[IDX_FM_CWD].v);
+                                            fm_refresh(sys, shm, shm_ok, blk_info, wm);
+                                        }
+                                    } else if rx >= 52 && rx < 128 {
+                                        fm_refresh(sys, shm, shm_ok, blk_info, wm);
+                                    } else if rx >= 134 && rx < 182 && wm[IDX_FM_ELF].v != 0 && wm[IDX_FM_SEL].v < 16 {
+                                        let doff: u32 = SHM_FM_LIST_OFF + wm[IDX_FM_SEL].v * 32;
+                                        let nlo: u64 = shm.read_u64_volatile(doff + 16);
+                                        let nhi: u64 = shm.read_u64_volatile(doff + 24);
+                                        let hdr_l: u64 = (FS_OP_LOAD_SHM << 56)
+                                            | ((wm[IDX_FM_SNLEN].v as u64) << 48)
+                                            | (((wm[IDX_FM_CWD].v as u64) & 0xFF) << 16);
+                                        let _l0: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, hdr_l, 0);
+                                        let _l1: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, nlo, 0);
+                                        let _l2: u64 = sys.call(SYS_IPC_SEND, CAP_FS_REQ, nhi, 0);
+                                        let esz: u64 = sys.call(SYS_IPC_RECV, CAP_FS_REP, 0, 0);
+                                        if esz >= 64 {
+                                            let child: u64 = sys.call(SYS_SPAWN_SHM, CAP_SPAWN, CAP_SHM0, (esz << 32) | GRANT_CONSOLE_WRITE);
+                                            if child < 8 {
+                                                let ec: u64 = sys.call(SYS_WAIT, child, CAP_SPAWN, 0);
+                                                wm[IDX_FM_REXIT].v = ec as u32;
+                                            }
+                                        }
+                                    }
+                                } else if ry >= 52 && ry < 180 {
+                                    let idx: u32 = (ry - 52) / 16;
+                                    if idx < wm[IDX_FM_CNT].v {
+                                        let doff: u32 = SHM_FM_LIST_OFF + idx * 32;
+                                        let meta: u64 = shm.read_u64_volatile(doff + 0);
+                                        if (meta & 0xFF) == 2 {
+                                            wm[IDX_FM_CWD].v = ((meta >> 16) & 0xFF) as u32;
+                                            wm[IDX_FM_PLEN].v = 0;
+                                            wm[IDX_FM_ELF].v = 0;
+                                            fm_refresh(sys, shm, shm_ok, blk_info, wm);
+                                        } else {
+                                            wm[IDX_FM_SEL].v = idx;
+                                            fm_load_preview(sys, shm, wm, idx);
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        zi -= 1;
+                    }
+                }
+            } else if !left_now {
+                dragging_win = -1;
+            } else if left_now && dragging_win >= 0 && (mx != last_mx || my != last_my) {
+                let wb: usize = ((dragging_win as u32) * 6) as usize;
+                let dw_w: u32 = wm[wb + 2].v;
+                let dw_h: u32 = wm[wb + 3].v;
+                let mut nx_i: i32 = (mx as i32) - drag_ox;
+                let mut ny_i: i32 = (my as i32) - drag_oy;
+                let max_x: i32 = (draw_w as i32) - (dw_w as i32) - 4;
+                let max_y: i32 = (draw_h as i32) - (TASKBAR_H as i32) - (dw_h as i32) - 4;
+                if nx_i < 4 { nx_i = 4; }
+                if nx_i > max_x { nx_i = max_x; }
+                if ny_i < ((TOPBAR_H + 2) as i32) { ny_i = (TOPBAR_H + 2) as i32; }
+                if ny_i > max_y { ny_i = max_y; }
+                wm[wb + 0].v = nx_i as u32;
+                wm[wb + 1].v = ny_i as u32;
+                dirty_full = true;
+            }
+
+            if dirty_full {
+                cursor_restore(fb, pitch, draw_w, draw_h, saved_bg, tc);
+                wm_compose_all(
+                    fb, shm, shm_ok, pitch, draw_w, draw_h, wm, cells,
+                    net_st, blk_info, cur_ticks, mx, my, mbtn, false
+                );
+                cursor_save_and_draw(fb, pitch, draw_w, draw_h, mx, my, saved_bg, tc);
+                last_mx = mx;
+                last_my = my;
+                last_btn = mbtn;
+                last_ticks = cur_ticks;
+            } else if mx != last_mx || my != last_my || mbtn != last_btn {
+                cursor_restore(fb, pitch, draw_w, draw_h, saved_bg, tc);
+                if wm[10].v != 0 && wm[IDX_Z2].v == 1 {
+                    draw_sysmon_interior(fb, pitch, draw_w, draw_h, wm[6].v, wm[7].v, net_st, blk_info, cur_ticks, mx, my, mbtn);
+                }
+                cursor_save_and_draw(fb, pitch, draw_w, draw_h, mx, my, saved_bg, tc);
+                last_mx = mx;
+                last_my = my;
+                last_btn = mbtn;
+            } else if cur_ticks >= (last_ticks + 10) {
+                cursor_restore(fb, pitch, draw_w, draw_h, saved_bg, tc);
+                if wm[10].v != 0 && (wm[IDX_Z2].v == 1 || wm[16].v == 0) {
+                    draw_sysmon_interior(fb, pitch, draw_w, draw_h, wm[6].v, wm[7].v, net_st, blk_info, cur_ticks, last_mx, last_my, last_btn);
+                }
+                draw_taskbar(fb, pitch, draw_w, draw_h, wm, net_st, blk_info, cur_ticks);
+                cursor_save_and_draw(fb, pitch, draw_w, draw_h, last_mx, last_my, saved_bg, tc);
+                last_ticks = cur_ticks;
+            }
+
+            let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+            continue;
+        }
+
+        let op: u64 = hdr >> 56;
+        if op == WM_OP_PRINT {
+            let nbytes: u32 = ((hdr >> 48) & 0xFF) as u32;
+            let q0: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let q1: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let q2: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let q3: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+
+            cursor_restore(fb, pitch, draw_w, draw_h, saved_bg, tc);
+            let direct: bool = wm[4].v != 0 && wm[IDX_Z2].v == 0;
+            let mut printed: str64 = str64::new();
+            printed.push_str("[rts-wm term#");
+            printed.push_u32(term_row);
+            printed.push_str("] ");
+            let mut i: u32 = 0;
+            while i < nbytes && i < 32 {
+                let word: u64 = if i < 8 { q0 } else if i < 16 { q1 } else if i < 24 { q2 } else { q3 };
+                let shift: u64 = ((i & 7) as u64) * 8;
+                let b: u8 = ((word >> shift) & 0xFF) as u8;
+                term_putc_win(fb, pitch, draw_w, draw_h, wm[0].v, wm[1].v, wm[2].v, wm[3].v, direct, cells, tc, b);
+                printed.push_byte(b);
+                i += 1;
+            }
+            term_putc_win(fb, pitch, draw_w, draw_h, wm[0].v, wm[1].v, wm[2].v, wm[3].v, direct, cells, tc, 10 as u8);
+            if wm[4].v != 0 && !direct {
+                wm_compose_all(
+                    fb, shm, shm_ok, pitch, draw_w, draw_h, wm, cells,
+                    net_st, blk_info, last_ticks, last_mx, last_my, last_btn, false
+                );
+            }
+            cursor_save_and_draw(fb, pitch, draw_w, draw_h, last_mx, last_my, saved_bg, tc);
+            printed.push_str("\n");
+            let _pw: u64 = sys.write(printed.as_str());
+            term_row = (term_row + 1) & 31;
+            let _rep: u64 = sys.call(SYS_IPC_SEND, CAP_REP, nbytes as u64, 0);
+        } else if op == WM_OP_PUTC {
+            cursor_restore(fb, pitch, draw_w, draw_h, saved_bg, tc);
+            let direct: bool = wm[4].v != 0 && wm[IDX_Z2].v == 0;
+            let mut cur_hdr: u64 = hdr;
+            let mut batch: u32 = 0;
+            while batch < 16 {
+                let cnt: u32 = ((cur_hdr >> 48) & 0xFF) as u32;
+                let mut k: u32 = 0;
+                while k < cnt && k < 6 {
+                    let b: u8 = ((cur_hdr >> ((k as u64) * 8)) & 0xFF) as u8;
+                    term_putc_win(fb, pitch, draw_w, draw_h, wm[0].v, wm[1].v, wm[2].v, wm[3].v, direct, cells, tc, b);
+                    k += 1;
+                }
+                batch += 1;
+                let nxt: u64 = sys.call(SYS_IPC_TRY_RECV, CAP_REQ, 0, 0);
+                if nxt == 0 {
+                    break;
+                }
+                if (nxt >> 56) != WM_OP_PUTC {
+                    pending_hdr = nxt;
+                    break;
+                }
+                cur_hdr = nxt;
+            }
+            if wm[4].v != 0 && !direct {
+                wm_compose_all(
+                    fb, shm, shm_ok, pitch, draw_w, draw_h, wm, cells,
+                    net_st, blk_info, last_ticks, last_mx, last_my, last_btn, false
+                );
+            }
+            cursor_save_and_draw(fb, pitch, draw_w, draw_h, last_mx, last_my, saved_bg, tc);
+        } else if op == WM_OP_CLEAR {
+            cursor_restore(fb, pitch, draw_w, draw_h, saved_bg, tc);
+            let mut ci_clr: u32 = 0;
+            while ci_clr < 2304 {
+                cells[ci_clr as usize].ch = 32 as u8;
+                ci_clr += 1;
+            }
+            tc[0].row = 0;
+            tc[0].col = 0;
+            if wm[4].v != 0 && wm[IDX_Z2].v == 0 {
+                draw_term_interior(fb, pitch, draw_w, draw_h, wm[0].v, wm[1].v, wm[2].v, wm[3].v, cells);
+            } else if wm[4].v != 0 {
+                wm_compose_all(
+                    fb, shm, shm_ok, pitch, draw_w, draw_h, wm, cells,
+                    net_st, blk_info, last_ticks, last_mx, last_my, last_btn, false
+                );
+            }
+            cursor_save_and_draw(fb, pitch, draw_w, draw_h, last_mx, last_my, saved_bg, tc);
+            let _rep: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 1, 0);
+        } else if op == WM_OP_POLL_MOUSE {
+            let mval: u64 = sys.call(SYS_MOUSE_GET, CAP_FB, 0, 0);
+            let mx: u32 = (mval & 0xFFFFFF) as u32;
+            let my: u32 = ((mval >> 24) & 0xFFFFFF) as u32;
+            let mbtn: u32 = ((mval >> 48) & 0xFF) as u32;
+            let cur_ticks: u64 = sys.get_ticks();
+            cursor_restore(fb, pitch, draw_w, draw_h, saved_bg, tc);
+            if wm[10].v != 0 {
+                draw_sysmon_interior(fb, pitch, draw_w, draw_h, wm[6].v, wm[7].v, net_st, blk_info, cur_ticks, mx, my, mbtn);
+            }
+            cursor_save_and_draw(fb, pitch, draw_w, draw_h, mx, my, saved_bg, tc);
+            last_mx = mx;
+            last_my = my;
+            last_btn = mbtn;
+            last_ticks = cur_ticks;
+            let cx: u32 = if mx + 10 < draw_w { mx } else { draw_w - 10 };
+            let cy: u32 = if my + 10 < draw_h { my } else { draw_h - 10 };
+            let cur_px: u32 = fb.read_u32_volatile(cy * pitch + cx * 4);
+            let mut mm: str128 = str128::new();
+            mm.push_str("[rts-wm] mouse=(");
+            mm.push_u32(mx);
+            mm.push_str(",");
+            mm.push_u32(my);
+            mm.push_str(",btn=");
+            mm.push_u32(mbtn);
+            mm.push_str(") cursor_px=");
+            mm.push_hex(cur_px);
+            mm.push_str("\n");
+            let _mw: u64 = sys.write(mm.as_str());
+            let _rep: u64 = sys.call(SYS_IPC_SEND, CAP_REP, mval, 0);
+        } else if op == WM_OP_SHUTDOWN {
+            let _sd: u64 = sys.write("[rts-wm] shutdown OK\n");
+            let _rep: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            sys.exit(0);
+            return 0;
+        }
+    }
+
+    sys.exit(0);
+    return 0;
+}

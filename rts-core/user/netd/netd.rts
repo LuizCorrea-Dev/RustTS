@@ -1,0 +1,2329 @@
+module rts_user.netd;
+
+// =============================================================================
+// rts-core v1.6.0 — Servidor de Rede TCP/IP em Ring 3 (`netd`)
+//
+// Implementa a pilha de rede completa em espaço de usuário sobre frames L2
+// brutos: Ethernet, ARP, IPv4, ICMP (ping), UDP (troca com host + download
+// chunked com ACK e CRC32), DNS (consulta Type A), DHCP (DISCOVER/OFFER/
+// REQUEST/ACK) e TCP/HTTP (`httpget`, `wget`, probe porta 80).
+// Suporta transferência dinâmica de capacidade SHM (`SYS_IPC_RECV_CAP`) para
+// receber a SHM0 de 64 KiB em 0x00520000 e gravar downloads/saídas zero-copy.
+//
+// Capacidades (CSpace Handles):
+//   0 : CAP_CONSOLE (WRITE — log de diagnóstico)
+//   1 : CAP_NET_DEVICE (READ | WRITE — TX/RX de quadros Ethernet brutos e MAC)
+//   2 : CAP_IPC_ENDPOINT (ch=3, RECV — requisições e transferência de caps)
+//   3 : CAP_IPC_ENDPOINT (ch=4, SEND — respostas síncronas ao cliente)
+//   4 : CAP_SHM (id=1, 4 KiB mapeados em 0x00500000: +0 TX, +2048 RX)
+//   dyn: CAP_SHM0 (64 KiB recebido via NET_OP_ATTACH_DL_SHM em 0x00520000)
+//
+// Layout da SHM0 anexada (`dl_shm` @ 0x00520000):
+//   +0..+32767      : payload de download UDP / corpo HTTP `wget`
+//   +57344 (+0xE000): buffer de saída textual formatada (`NET_OUT_OFF`, 3900B)
+//   +61440 (+0xF000): argumentos de entrada (host @+0, path @+256)
+//   +61952 (+0xF200): rascunho de requisição HTTP (`NET_REQ_SCRATCH`)
+//   +62464 (+0xF400): staging RX HTTP (`NET_RX_STAGE`, 2048B)
+//   +63488 (+0xF800): configuração IPv4/DHCP ativa (`NET_CFG_OFF`, 64B)
+// =============================================================================
+
+const CAP_NET: u64 = 1;
+const CAP_REQ: u64 = 2;
+const CAP_REP: u64 = 3;
+const CAP_SHM: u64 = 4;
+
+const SYS_IPC_SEND: u64 = 7;
+const SYS_IPC_RECV: u64 = 8;
+const SYS_SHM_MAP: u64 = 20;
+const SYS_NET_GET_MAC: u64 = 24;
+const SYS_NET_TX_SHM: u64 = 25;
+const SYS_NET_RX_SHM: u64 = 26;
+const SYS_IPC_RECV_CAP: u64 = 33;
+const SYS_YIELD: u64 = 37;
+const SYS_NET_INFO: u64 = 39;
+
+const NET_OP_PING: u64 = 1;
+const NET_OP_UDP_HOST: u64 = 2;
+const NET_OP_SHUTDOWN: u64 = 3;
+const NET_OP_UDP_GET: u64 = 4;
+const NET_OP_ATTACH_DL_SHM: u64 = 5;
+const NET_OP_TCP_HTTP: u64 = 6;
+const NET_OP_PING_RICH: u64 = 7;
+const NET_OP_DNS: u64 = 8;
+const NET_OP_HTTPGET: u64 = 9;
+const NET_OP_DHCP: u64 = 10;
+const NET_OP_WGET: u64 = 11;
+
+const SHM_VA: u64 = 0x00500000;
+const DL_SHM_VA: u64 = 0x00520000;
+const TX_OFF: u32 = 0;
+const RX_OFF: u32 = 2048;
+const NET_OUT_OFF: u32 = 57344;
+const NET_OUT_MAX: u32 = 3900;
+const NET_CFG_OFF: u32 = 63488; // 64B live IPv4/DHCP config
+const NET_ARG_OFF: u32 = 61440;
+const NET_REQ_SCRATCH: u32 = 61952;
+const NET_RX_STAGE: u32 = 62464;
+const NET_RX_STAGE_MAX: u32 = 2048;
+
+const IP_LOCAL: u32 = 0x0A00020F; // 10.0.2.15
+const IP_GW: u32 = 0x0A000202;    // 10.0.2.2
+const IP_DNS: u32 = 0x01010101;   // 1.1.1.1
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Escreve um inteiro de 16 bits (`val`) em ordem big-endian (network byte order)
+// na memória compartilhada `shm` no deslocamento `off`.
+@sealed_sig
+fn put_be16(shm: cap MmioRegion<0x00500000>, off: u32, val: u16) {
+    shm.write_u8_volatile(off + 0, ((val >> 8) & 0xFF) as u8);
+    shm.write_u8_volatile(off + 1, (val & 0xFF) as u8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Lê e retorna um inteiro de 16 bits em ordem big-endian a partir de `shm + off`.
+@sealed_sig
+fn get_be16(shm: cap MmioRegion<0x00500000>, off: u32) -> u16 {
+    let hi: u16 = shm.read_u8_volatile(off + 0) as u16;
+    let lo: u16 = shm.read_u8_volatile(off + 1) as u16;
+    return (hi << 8) | lo;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Lê um inteiro de 16 bits em ordem little-endian a partir de `shm + off` e
+// retorna promovido para `u32` (usado nos cabeçalhos binários `RDAT`).
+@sealed_sig
+fn get_le16(shm: cap MmioRegion<0x00500000>, off: u32) -> u32 {
+    let lo: u32 = shm.read_u8_volatile(off + 0) as u32;
+    let hi: u32 = shm.read_u8_volatile(off + 1) as u32;
+    return lo | (hi << 8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Lê e retorna um inteiro de 32 bits em ordem little-endian a partir de `shm + off`.
+@sealed_sig
+fn get_le32(shm: cap MmioRegion<0x00500000>, off: u32) -> u32 {
+    let b0: u32 = shm.read_u8_volatile(off + 0) as u32;
+    let b1: u32 = shm.read_u8_volatile(off + 1) as u32;
+    let b2: u32 = shm.read_u8_volatile(off + 2) as u32;
+    let b3: u32 = shm.read_u8_volatile(off + 3) as u32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Escreve um endereço IPv4 dado pelos 4 octetos (`a.b.c.d`) em `shm + off`.
+@sealed_sig
+fn put_ip4(shm: cap MmioRegion<0x00500000>, off: u32, a: u8, b: u8, c: u8, d: u8) {
+    shm.write_u8_volatile(off + 0, a);
+    shm.write_u8_volatile(off + 1, b);
+    shm.write_u8_volatile(off + 2, c);
+    shm.write_u8_volatile(off + 3, d);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Escreve os 6 bytes de um endereço MAC empacotado em `mac` (little-endian)
+// na memória compartilhada `shm` a partir de `off`.
+@sealed_sig
+fn put_mac(shm: cap MmioRegion<0x00500000>, off: u32, mac: u64) {
+    let mut i: u32 = 0;
+    while i < 6 {
+        shm.write_u8_volatile(off + i, ((mac >> ((i as u64) * 8)) & 0xFF) as u8);
+        i += 1;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Calcula e retorna o checksum de complemento de um de 16 bits (RFC 1071)
+// sobre `len` bytes em `shm + off` (usado para cabeçalhos IPv4 e ICMP).
+@sealed_sig
+fn checksum16(shm: cap MmioRegion<0x00500000>, off: u32, len: u32) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i: u32 = 0;
+    while i + 1 < len {
+        sum = sum + (get_be16(shm, off + i) as u32);
+        i += 2;
+    }
+    if (len & 1) != 0 {
+        sum = sum + ((shm.read_u8_volatile(off + len - 1) as u32) << 8);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return ((sum ^ 0xFFFF) & 0xFFFF) as u16;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Envia um ARP Request em broadcast perguntando o MAC do gateway 10.0.2.2 a
+// partir de `my_mac` usando `sys` e `shm`. Retorna o MAC do gateway empacotado
+// em `u64` ou 0 em caso de timeout/falha.
+@sealed_sig
+fn netd_arp_resolve(sys: cap UserSyscall, shm: cap MmioRegion<0x00500000>, my_mac: u64) -> u64 {
+    let mut i: u32 = 0;
+    while i < 6 {
+        shm.write_u8_volatile(TX_OFF + i, 0xFF as u8);
+        i += 1;
+    }
+    put_mac(shm, TX_OFF + 6, my_mac);
+    put_be16(shm, TX_OFF + 12, 0x0806 as u16);
+
+    let arp: u32 = TX_OFF + 14;
+    put_be16(shm, arp + 0, 1 as u16);
+    put_be16(shm, arp + 2, 0x0800 as u16);
+    shm.write_u8_volatile(arp + 4, 6 as u8);
+    shm.write_u8_volatile(arp + 5, 4 as u8);
+    put_be16(shm, arp + 6, 1 as u16);
+    put_mac(shm, arp + 8, my_mac);
+    put_ip4(shm, arp + 14, 10 as u8, 0 as u8, 2 as u8, 15 as u8);
+    let mut t: u32 = 0;
+    while t < 6 {
+        shm.write_u8_volatile(arp + 18 + t, 0 as u8);
+        t += 1;
+    }
+    put_ip4(shm, arp + 24, 10 as u8, 0 as u8, 2 as u8, 2 as u8);
+
+    if sys.call(SYS_NET_TX_SHM, CAP_NET, CAP_SHM, 42) == 0 {
+        return 0;
+    }
+
+    let mut spins: u32 = 0;
+    while spins < 200000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 42 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let oper: u32 = get_be16(shm, RX_OFF + 20) as u32;
+            if etype == 0x0806 && oper == 2 {
+                let s0: u32 = shm.read_u8_volatile(RX_OFF + 28) as u32;
+                let s1: u32 = shm.read_u8_volatile(RX_OFF + 29) as u32;
+                let s2: u32 = shm.read_u8_volatile(RX_OFF + 30) as u32;
+                let s3: u32 = shm.read_u8_volatile(RX_OFF + 31) as u32;
+                if s0 == 10 && s1 == 0 && s2 == 2 && s3 == 2 {
+                    let mut gw: u64 = 0;
+                    let mut m: u32 = 0;
+                    while m < 6 {
+                        let b: u64 = shm.read_u8_volatile(RX_OFF + 22 + m) as u64;
+                        gw = gw | (b << ((m as u64) * 8));
+                        m += 1;
+                    }
+                    return gw;
+                }
+            }
+        }
+        spins += 1;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Envia um ICMP Echo Request (sequência `seq`) para o gateway 10.0.2.2 usando
+// `my_mac`/`gw_mac` e aguarda o Echo Reply correspondente. Retorna `true` se
+// receber resposta válida.
+@sealed_sig
+fn netd_icmp_ping(sys: cap UserSyscall, shm: cap MmioRegion<0x00500000>, my_mac: u64, gw_mac: u64, seq: u16) -> bool {
+    put_mac(shm, TX_OFF + 0, gw_mac);
+    put_mac(shm, TX_OFF + 6, my_mac);
+    put_be16(shm, TX_OFF + 12, 0x0800 as u16);
+
+    let ip: u32 = TX_OFF + 14;
+    shm.write_u8_volatile(ip + 0, 0x45 as u8);
+    shm.write_u8_volatile(ip + 1, 0 as u8);
+    put_be16(shm, ip + 2, 36 as u16);
+    put_be16(shm, ip + 4, 0x4321 as u16);
+    put_be16(shm, ip + 6, 0 as u16);
+    shm.write_u8_volatile(ip + 8, 64 as u8);
+    shm.write_u8_volatile(ip + 9, 1 as u8);
+    put_be16(shm, ip + 10, 0 as u16);
+    put_ip4(shm, ip + 12, 10 as u8, 0 as u8, 2 as u8, 15 as u8);
+    put_ip4(shm, ip + 16, 10 as u8, 0 as u8, 2 as u8, 2 as u8);
+    put_be16(shm, ip + 10, checksum16(shm, ip, 20));
+
+    let icmp: u32 = ip + 20;
+    shm.write_u8_volatile(icmp + 0, 8 as u8);
+    shm.write_u8_volatile(icmp + 1, 0 as u8);
+    put_be16(shm, icmp + 2, 0 as u16);
+    put_be16(shm, icmp + 4, 0x5233 as u16);
+    put_be16(shm, icmp + 6, seq);
+    let payload: str = "RTS-R3PG";
+    let mut pi: u32 = 0;
+    while pi < 8 {
+        shm.write_u8_volatile(icmp + 8 + pi, payload.byte_at(pi as usize));
+        pi += 1;
+    }
+    put_be16(shm, icmp + 2, checksum16(shm, icmp, 16));
+
+    if sys.call(SYS_NET_TX_SHM, CAP_NET, CAP_SHM, 50) == 0 {
+        return false;
+    }
+
+    let mut spins: u32 = 0;
+    while spins < 200000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 50 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let itype: u32 = shm.read_u8_volatile(RX_OFF + 34) as u32;
+            let iid: u32 = get_be16(shm, RX_OFF + 38) as u32;
+            let iseq: u16 = get_be16(shm, RX_OFF + 40);
+            if etype == 0x0800 && proto == 1 && itype == 0 && iid == 0x5233 && iseq == seq {
+                return true;
+            }
+        }
+        spins += 1;
+    }
+    return false;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Monta e transmite um datagrama UDP (porta 4000 -> 45678 no host 10.0.2.2)
+// contendo a string `msg` e identificador IP `ip_id`. Retorna `true` se TX OK.
+@sealed_sig
+fn netd_send_udp_str(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    my_mac: u64,
+    gw_mac: u64,
+    msg: str,
+    ip_id: u16
+) -> bool {
+    let plen: u32 = msg.len() as u32;
+    let udp_len: u16 = (8 + plen) as u16;
+    let ip_len: u16 = (20 + (udp_len as u32)) as u16;
+    let frame_len: u64 = (14 + (ip_len as u32)) as u64;
+
+    put_mac(shm, TX_OFF + 0, gw_mac);
+    put_mac(shm, TX_OFF + 6, my_mac);
+    put_be16(shm, TX_OFF + 12, 0x0800 as u16);
+
+    let ip: u32 = TX_OFF + 14;
+    shm.write_u8_volatile(ip + 0, 0x45 as u8);
+    shm.write_u8_volatile(ip + 1, 0 as u8);
+    put_be16(shm, ip + 2, ip_len);
+    put_be16(shm, ip + 4, ip_id);
+    put_be16(shm, ip + 6, 0 as u16);
+    shm.write_u8_volatile(ip + 8, 64 as u8);
+    shm.write_u8_volatile(ip + 9, 17 as u8); // UDP
+    put_be16(shm, ip + 10, 0 as u16);
+    put_ip4(shm, ip + 12, 10 as u8, 0 as u8, 2 as u8, 15 as u8);
+    put_ip4(shm, ip + 16, 10 as u8, 0 as u8, 2 as u8, 2 as u8);
+    put_be16(shm, ip + 10, checksum16(shm, ip, 20));
+
+    let udp: u32 = ip + 20;
+    put_be16(shm, udp + 0, 4000 as u16);
+    put_be16(shm, udp + 2, 45678 as u16);
+    put_be16(shm, udp + 4, udp_len);
+    put_be16(shm, udp + 6, 0 as u16);
+    let mut i: u32 = 0;
+    while i < plen {
+        shm.write_u8_volatile(udp + 8 + i, msg.byte_at(i as usize));
+        i += 1;
+    }
+
+    return sys.call(SYS_NET_TX_SHM, CAP_NET, CAP_SHM, frame_len) != 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Envia "RTS-OS-UDP-HELLO" ao host via UDP e aguarda a resposta na porta 4000,
+// imprimindo o payload recebido no console. Retorna `true` em caso de sucesso.
+@sealed_sig
+fn netd_udp_host_exchange(sys: cap UserSyscall, shm: cap MmioRegion<0x00500000>, my_mac: u64, gw_mac: u64) -> bool {
+    if !netd_send_udp_str(sys, shm, my_mac, gw_mac, "RTS-OS-UDP-HELLO", 0x7788 as u16) {
+        return false;
+    }
+
+    let mut spins: u32 = 0;
+    while spins < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 42 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let dst_port: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            if etype == 0x0800 && proto == 17 && dst_port == 4000 {
+                let r_ulen: u32 = get_be16(shm, RX_OFF + 38) as u32;
+                let r_plen: u32 = if r_ulen > 8 { r_ulen - 8 } else { 0 };
+                let lim: u32 = if r_plen > 48 { 48 } else { r_plen };
+                let mut out: str64 = str64::new();
+                out.push_str("[netd] host UDP reply: ");
+                let mut k: u32 = 0;
+                while k < lim {
+                    out.push_byte(shm.read_u8_volatile(RX_OFF + 42 + k));
+                    k += 1;
+                }
+                out.push_str("\n");
+                let _w: u64 = sys.write(out.as_str());
+                return true;
+            }
+        }
+        spins += 1;
+    }
+    return false;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Calcula e retorna o CRC32 IEEE 802.3 (polinômio 0xEDB88320) sobre os
+// primeiros `len` bytes do buffer de download `dl_shm`.
+@sealed_sig
+fn crc32_dl_shm(dl_shm: cap MmioRegion<0x00520000>, len: u32) -> u32 {
+    let mut crc: u32 = 0xFFFFFFFF;
+    let mut i: u32 = 0;
+    while i < len {
+        let b: u32 = dl_shm.read_u8_volatile(i) as u32;
+        crc = crc ^ b;
+        let mut bit: u32 = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Baixa um arquivo do host via protocolo UDP chunked (`GET:<nome>:<idx>` ->
+// `RDAT` + `ACK`), gravando diretamente em `dl_shm` e validando o CRC32 final.
+// Retorna o tamanho total em bytes ou 0 em caso de erro/corrupção.
+@sealed_sig
+fn netd_udp_get_file(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    gw_mac: u64,
+    name_lo: u64,
+    name_hi: u64,
+    nlen: u32
+) -> u64 {
+    let mut fname: str64 = str64::new();
+    let mut ni: u32 = 0;
+    while ni < nlen && ni < 16 {
+        let word: u64 = if ni < 8 { name_lo } else { name_hi };
+        let sh: u64 = ((ni & 7) as u64) * 8;
+        fname.push_byte(((word >> sh) & 0xFF) as u8);
+        ni += 1;
+    }
+
+    let mut chunk_idx: u32 = 0;
+    let mut total_size: u32 = 0;
+    let mut expected_crc: u32 = 0;
+    let mut received: u32 = 0;
+    let mut acks_sent: u32 = 0;
+    let mut done: bool = false;
+
+    while !done && chunk_idx < 120 {
+        let mut req: str64 = str64::new();
+        req.push_str("GET:");
+        req.push_str(fname.as_str());
+        req.push_str(":");
+        req.push_u32(chunk_idx);
+
+        let mut got_chunk: bool = false;
+        let mut attempt: u32 = 0;
+        while !got_chunk && attempt < 4 {
+            let _tx: bool = netd_send_udp_str(sys, shm, my_mac, gw_mac, req.as_str(), (0x8000 + chunk_idx) as u16);
+            let mut spins: u32 = 0;
+            while spins < 400000 {
+                let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+                if rlen >= 58 {
+                    let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+                    let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+                    let dst_port: u32 = get_be16(shm, RX_OFF + 36) as u32;
+                    if etype == 0x0800 && proto == 17 && dst_port == 4000 {
+                        let p: u32 = RX_OFF + 42;
+                        let m0: u32 = shm.read_u8_volatile(p + 0) as u32;
+                        let m1: u32 = shm.read_u8_volatile(p + 1) as u32;
+                        let m2: u32 = shm.read_u8_volatile(p + 2) as u32;
+                        let m3: u32 = shm.read_u8_volatile(p + 3) as u32;
+                        // Magic "RDAT" + chunk_idx(2) + chunk_len(2) + total_size(4) + file_crc32(4) + payload
+                        if m0 == 82 && m1 == 68 && m2 == 65 && m3 == 84 {
+                            let r_idx: u32 = get_le16(shm, p + 4);
+                            let r_clen: u32 = get_le16(shm, p + 6);
+                            let r_tot: u32 = get_le32(shm, p + 8);
+                            let r_crc: u32 = get_le32(shm, p + 12);
+                            if r_idx == chunk_idx && r_tot > 0 && r_tot <= 61440 && r_clen <= 512 {
+                                total_size = r_tot;
+                                expected_crc = r_crc;
+                                let dst_off: u32 = chunk_idx * 512;
+                                let mut bi: u32 = 0;
+                                while bi < r_clen {
+                                    let b: u8 = shm.read_u8_volatile(p + 16 + bi);
+                                    dl_shm.write_u8_volatile(dst_off + bi, b);
+                                    bi += 1;
+                                }
+                                received = received + r_clen;
+                                // Send explicit per-chunk ACK back to host
+                                let mut ack: str64 = str64::new();
+                                ack.push_str("ACK:");
+                                ack.push_str(fname.as_str());
+                                ack.push_str(":");
+                                ack.push_u32(chunk_idx);
+                                let _atx: bool = netd_send_udp_str(sys, shm, my_mac, gw_mac, ack.as_str(), (0x9000 + chunk_idx) as u16);
+                                acks_sent += 1;
+                                got_chunk = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                spins += 1;
+            }
+            attempt += 1;
+        }
+
+        if !got_chunk {
+            return 0;
+        }
+        chunk_idx += 1;
+        if received >= total_size {
+            done = true;
+        }
+    }
+
+    // End-to-end IEEE 802.3 CRC32 verification before allowing RTSFS v2 write!
+    let actual_crc: u32 = crc32_dl_shm(dl_shm, total_size);
+    if actual_crc != expected_crc {
+        let _cf: u64 = sys.write("[netd] UDP CRC32 MISMATCH! Refusing corrupt write.\n");
+        return 0;
+    }
+
+    let mut lm: str128 = str128::new();
+    lm.push_str("[netd] UDP downloaded ");
+    lm.push_str(fname.as_str());
+    lm.push_str(" (");
+    lm.push_u32(total_size);
+    lm.push_str("B, ");
+    lm.push_u32(acks_sent);
+    lm.push_str(" ACKs, crc32=");
+    lm.push_hex(actual_crc);
+    lm.push_str(" OK)\n");
+    let _w: u64 = sys.write(lm.as_str());
+    return total_size as u64;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Escreve um inteiro de 32 bits (`val`) em ordem big-endian em `shm + off`.
+@sealed_sig
+fn put_be32(shm: cap MmioRegion<0x00500000>, off: u32, val: u32) {
+    shm.write_u8_volatile(off + 0, ((val >> 24) & 0xFF) as u8);
+    shm.write_u8_volatile(off + 1, ((val >> 16) & 0xFF) as u8);
+    shm.write_u8_volatile(off + 2, ((val >> 8) & 0xFF) as u8);
+    shm.write_u8_volatile(off + 3, (val & 0xFF) as u8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Lê e retorna um inteiro de 32 bits em ordem big-endian a partir de `shm + off`.
+@sealed_sig
+fn get_be32(shm: cap MmioRegion<0x00500000>, off: u32) -> u32 {
+    let b0: u32 = shm.read_u8_volatile(off + 0) as u32;
+    let b1: u32 = shm.read_u8_volatile(off + 1) as u32;
+    let b2: u32 = shm.read_u8_volatile(off + 2) as u32;
+    let b3: u32 = shm.read_u8_volatile(off + 3) as u32;
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Calcula e retorna o checksum TCP de 16 bits sobre o segmento em
+// `shm + tcp_off` (`tcp_len` bytes) usando o pseudo-cabeçalho fixo 10.0.2.15 -> 10.0.2.2.
+@sealed_sig
+fn tcp_checksum(shm: cap MmioRegion<0x00500000>, tcp_off: u32, tcp_len: u32) -> u16 {
+    // IPv4 pseudo-header: 10.0.2.15 -> 10.0.2.2, proto=6, len=tcp_len
+    let mut sum: u32 = 0x0A00 + 0x020F + 0x0A00 + 0x0202 + 6 + tcp_len;
+    let mut i: u32 = 0;
+    while i + 1 < tcp_len {
+        sum = sum + (get_be16(shm, tcp_off + i) as u32);
+        i += 2;
+    }
+    if (tcp_len & 1) != 0 {
+        sum = sum + ((shm.read_u8_volatile(tcp_off + tcp_len - 1) as u32) << 8);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return ((sum ^ 0xFFFF) & 0xFFFF) as u16;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Constrói e transmite um segmento TCP (porta 4100 -> 45679 em 10.0.2.2) com
+// `seq`, `ack`, `flags`, string `payload` e `ip_id`. Retorna `true` se TX OK.
+@sealed_sig
+fn netd_send_tcp(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    my_mac: u64,
+    gw_mac: u64,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: str,
+    ip_id: u16
+) -> bool {
+    let plen: u32 = payload.len() as u32;
+    let tcp_len: u32 = 20 + plen;
+    let ip_len: u16 = (20 + tcp_len) as u16;
+    let frame_len: u64 = (14 + (ip_len as u32)) as u64;
+
+    put_mac(shm, TX_OFF + 0, gw_mac);
+    put_mac(shm, TX_OFF + 6, my_mac);
+    put_be16(shm, TX_OFF + 12, 0x0800 as u16);
+
+    let ip: u32 = TX_OFF + 14;
+    shm.write_u8_volatile(ip + 0, 0x45 as u8);
+    shm.write_u8_volatile(ip + 1, 0 as u8);
+    put_be16(shm, ip + 2, ip_len);
+    put_be16(shm, ip + 4, ip_id);
+    put_be16(shm, ip + 6, 0 as u16);
+    shm.write_u8_volatile(ip + 8, 64 as u8);
+    shm.write_u8_volatile(ip + 9, 6 as u8); // TCP
+    put_be16(shm, ip + 10, 0 as u16);
+    put_ip4(shm, ip + 12, 10 as u8, 0 as u8, 2 as u8, 15 as u8);
+    put_ip4(shm, ip + 16, 10 as u8, 0 as u8, 2 as u8, 2 as u8);
+    put_be16(shm, ip + 10, checksum16(shm, ip, 20));
+
+    let tcp: u32 = ip + 20;
+    put_be16(shm, tcp + 0, 4100 as u16);
+    put_be16(shm, tcp + 2, 45679 as u16);
+    put_be32(shm, tcp + 4, seq);
+    put_be32(shm, tcp + 8, ack);
+    shm.write_u8_volatile(tcp + 12, 0x50 as u8); // 20-byte header
+    shm.write_u8_volatile(tcp + 13, flags);
+    put_be16(shm, tcp + 14, 4096 as u16);
+    put_be16(shm, tcp + 16, 0 as u16);
+    put_be16(shm, tcp + 18, 0 as u16);
+    let mut i: u32 = 0;
+    while i < plen {
+        shm.write_u8_volatile(tcp + 20 + i, payload.byte_at(i as usize));
+        i += 1;
+    }
+    put_be16(shm, tcp + 16, tcp_checksum(shm, tcp, tcp_len));
+    return sys.call(SYS_NET_TX_SHM, CAP_NET, CAP_SHM, frame_len) != 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Executa uma requisição HTTP/1.0 `GET /status` sobre TCP contra o servidor do
+// host (10.0.2.2:45679): handshake SYN/SYN-ACK/ACK, envio, leitura da resposta
+// e encerramento FIN. Retorna `true` se receber payload HTTP.
+@sealed_sig
+fn netd_tcp_http_get(sys: cap UserSyscall, shm: cap MmioRegion<0x00500000>, my_mac: u64, gw_mac: u64) -> bool {
+    // 1. TCP 3-way handshake: send SYN (seq=0x1000)
+    if !netd_send_tcp(sys, shm, my_mac, gw_mac, 0x1000, 0, 0x02 as u8, "", 0x6001 as u16) {
+        return false;
+    }
+    let mut srv_seq: u32 = 0;
+    let mut got_synack: bool = false;
+    let mut spins: u32 = 0;
+    while spins < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 54 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let dst_port: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            let flags: u32 = shm.read_u8_volatile(RX_OFF + 47) as u32;
+            if etype == 0x0800 && proto == 6 && dst_port == 4100 && (flags & 0x12) == 0x12 {
+                srv_seq = get_be32(shm, RX_OFF + 38);
+                got_synack = true;
+                break;
+            }
+        }
+        spins += 1;
+    }
+    if !got_synack {
+        return false;
+    }
+
+    // 2. Complete handshake with ACK + send HTTP/1.0 GET request (PSH|ACK)
+    let _a: bool = netd_send_tcp(sys, shm, my_mac, gw_mac, 0x1001, srv_seq + 1, 0x10 as u8, "", 0x6002 as u16);
+    let http_req: str = "GET /status HTTP/1.0\r\nHost: rts-os\r\n\r\n";
+    let _g: bool = netd_send_tcp(sys, shm, my_mac, gw_mac, 0x1001, srv_seq + 1, 0x18 as u8, http_req, 0x6003 as u16);
+
+    // 3. Receive HTTP response payload over TCP
+    let mut r_spins: u32 = 0;
+    while r_spins < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 55 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let dst_port: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            if etype == 0x0800 && proto == 6 && dst_port == 4100 {
+                let ip_tot: u32 = get_be16(shm, RX_OFF + 16) as u32;
+                let tcp_hdr: u32 = ((shm.read_u8_volatile(RX_OFF + 46) as u32) >> 4) * 4;
+                if ip_tot > (20 + tcp_hdr) {
+                    let plen: u32 = ip_tot - 20 - tcp_hdr;
+                    let pay_off: u32 = RX_OFF + 14 + 20 + tcp_hdr;
+                    let lim: u32 = if plen > 44 { 44 } else { plen };
+                    let mut out: str64 = str64::new();
+                    out.push_str("[netd] TCP/HTTP: ");
+                    let mut k: u32 = 0;
+                    while k < lim {
+                        let c: u8 = shm.read_u8_volatile(pay_off + k);
+                        let cv: u32 = c as u32;
+                        if cv >= 32 && cv <= 126 {
+                            out.push_byte(c);
+                        } else if cv == 10 {
+                            out.push_byte(32 as u8);
+                        }
+                        k += 1;
+                    }
+                    out.push_str("\n");
+                    let _w: u64 = sys.write(out.as_str());
+                    let _fin: bool = netd_send_tcp(sys, shm, my_mac, gw_mac, 0x1001 + (http_req.len() as u32), srv_seq + 1 + plen, 0x11 as u8, "", 0x6004 as u16);
+                    return true;
+                }
+            }
+        }
+        r_spins += 1;
+    }
+    return false;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Anexa um byte `b` na posição `pos` do buffer de saída textual `NET_OUT_OFF`
+// em `dl_shm` (respeitando `NET_OUT_MAX`) e retorna a nova posição.
+@sealed_sig
+fn out_push_byte(dl_shm: cap MmioRegion<0x00520000>, pos: u32, b: u8) -> u32 {
+    if pos >= NET_OUT_MAX {
+        return pos;
+    }
+    dl_shm.write_u8_volatile(NET_OUT_OFF + pos, b);
+    return pos + 1;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Copia a string `s` para o buffer de saída textual em `dl_shm` a partir de
+// `pos` e retorna a nova posição de escrita.
+@sealed_sig
+fn out_push_str(dl_shm: cap MmioRegion<0x00520000>, pos: u32, s: str) -> u32 {
+    let mut p: u32 = pos;
+    let n: usize = s.len();
+    let mut i: usize = 0;
+    while i < n && p < NET_OUT_MAX {
+        dl_shm.write_u8_volatile(NET_OUT_OFF + p, s.byte_at(i));
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Formata `val` em decimal e escreve no buffer de saída em `dl_shm` a partir
+// de `pos`, retornando a nova posição.
+@sealed_sig
+fn out_push_u32(dl_shm: cap MmioRegion<0x00520000>, pos: u32, val: u32) -> u32 {
+    let mut tmp: str64 = str64::new();
+    tmp.push_u32(val);
+    return out_push_str(dl_shm, pos, tmp.as_str());
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Converte os 4 bits inferiores de `v` no dígito ASCII hexadecimal ('0'..'9'
+// ou 'A'..'F') correspondente.
+@sealed_sig
+fn netd_hex_nib(v: u8) -> u8 {
+    let n: u8 = v & 0x0F;
+    if n < 10 {
+        return (48 as u8) + n;
+    }
+    return (55 as u8) + n;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Escreve `val` formatado como `0xXXXX` no buffer de saída em `dl_shm` a partir
+// de `pos` e retorna a nova posição.
+@sealed_sig
+fn out_push_hex16(dl_shm: cap MmioRegion<0x00520000>, pos: u32, val: u16) -> u32 {
+    let mut p: u32 = out_push_str(dl_shm, pos, "0x");
+    p = out_push_byte(dl_shm, p, netd_hex_nib(((val >> 12) & 0xF) as u8));
+    p = out_push_byte(dl_shm, p, netd_hex_nib(((val >> 8) & 0xF) as u8));
+    p = out_push_byte(dl_shm, p, netd_hex_nib(((val >> 4) & 0xF) as u8));
+    p = out_push_byte(dl_shm, p, netd_hex_nib((val & 0xF) as u8));
+    return p;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Formata o endereço MAC de 48 bits `mac` no padrão `XX:XX:XX:XX:XX:XX` em
+// `dl_shm` a partir de `pos` e retorna a nova posição.
+@sealed_sig
+fn out_push_mac(dl_shm: cap MmioRegion<0x00520000>, pos: u32, mac: u64) -> u32 {
+    let mut p: u32 = pos;
+    let mut i: u32 = 0;
+    while i < 6 {
+        let b: u8 = ((mac >> ((i as u64) * 8)) & 0xFF) as u8;
+        p = out_push_byte(dl_shm, p, netd_hex_nib(b >> 4));
+        p = out_push_byte(dl_shm, p, netd_hex_nib(b));
+        if i < 5 {
+            p = out_push_byte(dl_shm, p, 58 as u8);
+        }
+        i += 1;
+    }
+    return p;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Formata o endereço IPv4 `ip` (big-endian u32) em notação decimal pontuada
+// (`a.b.c.d`) no buffer de saída `dl_shm` a partir de `pos`, retornando a nova posição.
+@sealed_sig
+fn out_push_ip4(dl_shm: cap MmioRegion<0x00520000>, pos: u32, ip: u32) -> u32 {
+    let mut p: u32 = out_push_u32(dl_shm, pos, (ip >> 24) & 0xFF);
+    p = out_push_byte(dl_shm, p, 46 as u8);
+    p = out_push_u32(dl_shm, p, (ip >> 16) & 0xFF);
+    p = out_push_byte(dl_shm, p, 46 as u8);
+    p = out_push_u32(dl_shm, p, (ip >> 8) & 0xFF);
+    p = out_push_byte(dl_shm, p, 46 as u8);
+    p = out_push_u32(dl_shm, p, ip & 0xFF);
+    return p;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Faz o parsing de um endereço IPv4 textual (`a.b.c.d`) armazenado em
+// `dl_shm[off .. off + len]`. Retorna o IP em `u32` (big-endian) ou 0 se inválido.
+@sealed_sig
+fn parse_ip4_dl(dl_shm: cap MmioRegion<0x00520000>, off: u32, len: u32) -> u32 {
+    if len < 7 || len > 15 {
+        return 0;
+    }
+    let mut acc: u32 = 0;
+    let mut cur: u32 = 0;
+    let mut digits: u32 = 0;
+    let mut parts: u32 = 0;
+    let mut i: u32 = 0;
+    while i < len {
+        let ch: u32 = dl_shm.read_u8_volatile(off + i) as u32;
+        if ch >= 48 && ch <= 57 {
+            cur = cur * 10 + (ch - 48);
+            digits += 1;
+            if cur > 255 || digits > 3 {
+                return 0;
+            }
+        } else if ch == 46 {
+            if digits == 0 || parts >= 3 {
+                return 0;
+            }
+            acc = (acc << 8) | cur;
+            cur = 0;
+            digits = 0;
+            parts += 1;
+        } else {
+            return 0;
+        }
+        i += 1;
+    }
+    if parts != 3 || digits == 0 {
+        return 0;
+    }
+    return (acc << 8) | cur;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Escreve um endereço IPv4 empacotado em `ip` (`u32`) como 4 bytes big-endian
+// em `shm + off`.
+@sealed_sig
+fn put_ip4_u32(shm: cap MmioRegion<0x00500000>, off: u32, ip: u32) {
+    shm.write_u8_volatile(off + 0, ((ip >> 24) & 0xFF) as u8);
+    shm.write_u8_volatile(off + 1, ((ip >> 16) & 0xFF) as u8);
+    shm.write_u8_volatile(off + 2, ((ip >> 8) & 0xFF) as u8);
+    shm.write_u8_volatile(off + 3, (ip & 0xFF) as u8);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Envia um ICMP Echo Request de 32 bytes para o IPv4 arbitrário `dst_ip`
+// (sequência `seq`, timeout em `timeout_ticks`). Retorna `(1<<48)|(ttl<<32)|ms`
+// em caso de resposta ou 0 em timeout/erro.
+@sealed_sig
+fn netd_icmp_ping_ip(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    my_mac: u64,
+    gw_mac: u64,
+    dst_ip: u32,
+    seq: u16,
+    timeout_ticks: u64
+) -> u64 {
+    put_mac(shm, TX_OFF + 0, gw_mac);
+    put_mac(shm, TX_OFF + 6, my_mac);
+    put_be16(shm, TX_OFF + 12, 0x0800 as u16);
+
+    // IPv4 (20B) + ICMP hdr (8B) + 32B payload = 60B IP, 74B Eth frame
+    let ip: u32 = TX_OFF + 14;
+    shm.write_u8_volatile(ip + 0, 0x45 as u8);
+    shm.write_u8_volatile(ip + 1, 0 as u8);
+    put_be16(shm, ip + 2, 60 as u16);
+    put_be16(shm, ip + 4, (0x4300 + (seq as u32)) as u16);
+    put_be16(shm, ip + 6, 0 as u16);
+    shm.write_u8_volatile(ip + 8, 64 as u8);
+    shm.write_u8_volatile(ip + 9, 1 as u8);
+    put_be16(shm, ip + 10, 0 as u16);
+    put_ip4_u32(shm, ip + 12, IP_LOCAL);
+    put_ip4_u32(shm, ip + 16, dst_ip);
+    put_be16(shm, ip + 10, checksum16(shm, ip, 20));
+
+    let icmp: u32 = ip + 20;
+    shm.write_u8_volatile(icmp + 0, 8 as u8);
+    shm.write_u8_volatile(icmp + 1, 0 as u8);
+    put_be16(shm, icmp + 2, 0 as u16);
+    put_be16(shm, icmp + 4, 0x5233 as u16);
+    put_be16(shm, icmp + 6, seq);
+    let payload: str = "rts-os-icmp-32byte-ping-payload!";
+    let mut pi: u32 = 0;
+    while pi < 32 {
+        shm.write_u8_volatile(icmp + 8 + pi, payload.byte_at(pi as usize));
+        pi += 1;
+    }
+    put_be16(shm, icmp + 2, checksum16(shm, icmp, 40));
+
+    let t0: u64 = sys.get_ticks();
+    if sys.call(SYS_NET_TX_SHM, CAP_NET, CAP_SHM, 74) == 0 {
+        return 0;
+    }
+
+    let mut spins: u32 = 0;
+    while spins < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 42 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let src_ip: u32 = get_be32(shm, RX_OFF + 26);
+            let ttl: u64 = shm.read_u8_volatile(RX_OFF + 22) as u64;
+            let itype: u32 = shm.read_u8_volatile(RX_OFF + 34) as u32;
+            let iid: u32 = get_be16(shm, RX_OFF + 38) as u32;
+            let iseq: u16 = get_be16(shm, RX_OFF + 40);
+            if etype == 0x0800 && proto == 1 && src_ip == dst_ip && itype == 0 && iid == 0x5233 && iseq == seq {
+                let dt_ticks: u64 = sys.get_ticks() - t0;
+                let dt_ms: u64 = if dt_ticks == 0 { 1 } else { dt_ticks * 10 };
+                return (1 << 48) | (ttl << 32) | (dt_ms & 0xFFFFFFFF);
+            }
+        } else {
+            if (spins & 63) == 63 {
+                if (sys.get_ticks() - t0) >= timeout_ticks {
+                    return 0;
+                }
+                let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+            }
+        }
+        spins += 1;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Avança o cursor `pos` sobre um QNAME/nome DNS (com suporte a ponteiros de
+// compressão 0xC0) dentro do pacote em `shm + dns_base`, retornando o próximo offset.
+@sealed_sig
+fn dns_skip_name(shm: cap MmioRegion<0x00500000>, dns_base: u32, pos: u32, dns_len: u32) -> u32 {
+    let mut p: u32 = pos;
+    let mut guard: u32 = 0;
+    while p < dns_len && guard < 64 {
+        let b: u32 = shm.read_u8_volatile(dns_base + p) as u32;
+        if b == 0 {
+            return p + 1;
+        }
+        if (b & 0xC0) == 0xC0 {
+            return p + 2;
+        }
+        p = p + 1 + b;
+        guard += 1;
+    }
+    return dns_len;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Envia uma consulta DNS Type A via UDP para 1.1.1.1:53 para o hostname em
+// `dl_shm[host_off .. host_off + host_len]`. Retorna `(1<<48)|(ms<<32)|ip` em
+// sucesso, `(2<<48)|rcode` em erro DNS, `(3<<48)` sem registro A, ou 0 em timeout.
+@sealed_sig
+fn netd_dns_query_a(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    gw_mac: u64,
+    host_off: u32,
+    host_len: u32,
+    seq: u32,
+    timeout_ticks: u64
+) -> u64 {
+    if host_len == 0 || host_len > 120 {
+        return 0;
+    }
+    let src_port: u16 = (53000 + (seq & 0xFF)) as u16;
+    let tx_id: u16 = (0x5200 + (seq & 0xFF)) as u16;
+
+    let dns_off: u32 = TX_OFF + 14 + 20 + 8;
+    put_be16(shm, dns_off + 0, tx_id);
+    put_be16(shm, dns_off + 2, 0x0100 as u16); // Standard query, RD=1
+    put_be16(shm, dns_off + 4, 1 as u16);      // QDCOUNT=1
+    put_be16(shm, dns_off + 6, 0 as u16);
+    put_be16(shm, dns_off + 8, 0 as u16);
+    put_be16(shm, dns_off + 10, 0 as u16);
+
+    // Encode QNAME labels
+    let mut dp: u32 = 12;
+    let mut i: u32 = 0;
+    while i < host_len {
+        let len_pos: u32 = dp;
+        dp += 1;
+        let mut lbl_len: u32 = 0;
+        while i < host_len {
+            let ch: u8 = dl_shm.read_u8_volatile(host_off + i);
+            i += 1;
+            if (ch as u32) == 46 {
+                break;
+            }
+            shm.write_u8_volatile(dns_off + dp, ch);
+            dp += 1;
+            lbl_len += 1;
+        }
+        if lbl_len == 0 || lbl_len > 63 {
+            return 0;
+        }
+        shm.write_u8_volatile(dns_off + len_pos, lbl_len as u8);
+    }
+    shm.write_u8_volatile(dns_off + dp, 0 as u8);
+    dp += 1;
+    put_be16(shm, dns_off + dp, 1 as u16); // QTYPE = A
+    dp += 2;
+    put_be16(shm, dns_off + dp, 1 as u16); // QCLASS = IN
+    dp += 2;
+
+    let udp_len: u16 = (8 + dp) as u16;
+    let ip_len: u16 = (20 + (udp_len as u32)) as u16;
+    let frame_len: u64 = (14 + (ip_len as u32)) as u64;
+
+    put_mac(shm, TX_OFF + 0, gw_mac);
+    put_mac(shm, TX_OFF + 6, my_mac);
+    put_be16(shm, TX_OFF + 12, 0x0800 as u16);
+
+    let ip: u32 = TX_OFF + 14;
+    shm.write_u8_volatile(ip + 0, 0x45 as u8);
+    shm.write_u8_volatile(ip + 1, 0 as u8);
+    put_be16(shm, ip + 2, ip_len);
+    put_be16(shm, ip + 4, (0x5300 + (seq & 0xFF)) as u16);
+    put_be16(shm, ip + 6, 0 as u16);
+    shm.write_u8_volatile(ip + 8, 64 as u8);
+    shm.write_u8_volatile(ip + 9, 17 as u8); // UDP
+    put_be16(shm, ip + 10, 0 as u16);
+    put_ip4_u32(shm, ip + 12, IP_LOCAL);
+    put_ip4_u32(shm, ip + 16, IP_DNS);
+    put_be16(shm, ip + 10, checksum16(shm, ip, 20));
+
+    let udp: u32 = ip + 20;
+    put_be16(shm, udp + 0, src_port);
+    put_be16(shm, udp + 2, 53 as u16);
+    put_be16(shm, udp + 4, udp_len);
+    put_be16(shm, udp + 6, 0 as u16);
+
+    let t0: u64 = sys.get_ticks();
+    if sys.call(SYS_NET_TX_SHM, CAP_NET, CAP_SHM, frame_len) == 0 {
+        return 0;
+    }
+
+    let mut spins: u32 = 0;
+    while spins < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 54 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let r_sport: u32 = get_be16(shm, RX_OFF + 34) as u32;
+            let r_dport: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            if etype == 0x0800 && proto == 17 && r_sport == 53 && r_dport == (src_port as u32) {
+                let r_ulen: u32 = get_be16(shm, RX_OFF + 38) as u32;
+                if r_ulen >= 20 {
+                    let r_dns_base: u32 = RX_OFF + 42;
+                    let r_dns_len: u32 = r_ulen - 8;
+                    let r_id: u16 = get_be16(shm, r_dns_base + 0);
+                    let r_flags: u32 = get_be16(shm, r_dns_base + 2) as u32;
+                    let r_qd: u32 = get_be16(shm, r_dns_base + 4) as u32;
+                    let r_an: u32 = get_be16(shm, r_dns_base + 6) as u32;
+                    if r_id == tx_id && (r_flags & 0x8000) != 0 {
+                        let rcode: u32 = r_flags & 0x000F;
+                        if rcode != 0 {
+                            return (2 << 48) | (rcode as u64); // Explicit DNS error (e.g. NXDOMAIN=3)
+                        }
+                        if r_an == 0 {
+                            return (3 << 48); // No A record
+                        }
+                        let mut p: u32 = 12;
+                        let mut qi: u32 = 0;
+                        while qi < r_qd && p < r_dns_len {
+                            p = dns_skip_name(shm, r_dns_base, p, r_dns_len);
+                            p += 4;
+                            qi += 1;
+                        }
+                        let mut ai: u32 = 0;
+                        while ai < r_an && p + 10 <= r_dns_len {
+                            p = dns_skip_name(shm, r_dns_base, p, r_dns_len);
+                            if p + 10 > r_dns_len {
+                                break;
+                            }
+                            let rtype: u32 = get_be16(shm, r_dns_base + p) as u32;
+                            let rclass: u32 = get_be16(shm, r_dns_base + p + 2) as u32;
+                            let rdlen: u32 = get_be16(shm, r_dns_base + p + 8) as u32;
+                            p += 10;
+                            if rtype == 1 && rclass == 1 && rdlen == 4 && p + 4 <= r_dns_len {
+                                let resolved: u32 = get_be32(shm, r_dns_base + p);
+                                let dt_ticks: u64 = sys.get_ticks() - t0;
+                                let dt_ms: u64 = if dt_ticks == 0 { 1 } else { dt_ticks * 10 };
+                                return (1 << 48) | ((dt_ms & 0xFFFF) << 32) | (resolved as u64);
+                            }
+                            p += rdlen;
+                            ai += 1;
+                        }
+                        return (3 << 48);
+                    }
+                }
+            }
+        } else {
+            if (spins & 63) == 63 {
+                if (sys.get_ticks() - t0) >= timeout_ticks {
+                    return 0;
+                }
+                let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+            }
+        }
+        spins += 1;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Calcula e retorna o checksum TCP de 16 bits sobre `shm[tcp_off .. tcp_off + tcp_len]`
+// usando o pseudo-cabeçalho IPv4 genérico (`src_ip` -> `dst_ip`).
+@sealed_sig
+fn tcp_checksum_ip(shm: cap MmioRegion<0x00500000>, src_ip: u32, dst_ip: u32, tcp_off: u32, tcp_len: u32) -> u16 {
+    let mut sum: u32 = ((src_ip >> 16) & 0xFFFF)
+        + (src_ip & 0xFFFF)
+        + ((dst_ip >> 16) & 0xFFFF)
+        + (dst_ip & 0xFFFF)
+        + 6
+        + tcp_len;
+    let mut i: u32 = 0;
+    while i + 1 < tcp_len {
+        sum = sum + (get_be16(shm, tcp_off + i) as u32);
+        i += 2;
+    }
+    if (tcp_len & 1) != 0 {
+        sum = sum + ((shm.read_u8_volatile(tcp_off + tcp_len - 1) as u32) << 8);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return ((sum ^ 0xFFFF) & 0xFFFF) as u16;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Monta e envia um segmento TCP para o destino arbitrário `dst_ip:dst_port`
+// (porta local `src_port`, `seq`, `ack`, `flags`), copiando `pay_len` bytes de
+// `dl_shm + pay_off`. Retorna `true` se o quadro for transmitido.
+@sealed_sig
+fn netd_send_tcp_to(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    gw_mac: u64,
+    dst_ip: u32,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    pay_off: u32,
+    pay_len: u32,
+    ip_id: u16
+) -> bool {
+    let tcp_len: u32 = 20 + pay_len;
+    let ip_len: u16 = (20 + tcp_len) as u16;
+    let frame_len: u64 = (14 + (ip_len as u32)) as u64;
+
+    put_mac(shm, TX_OFF + 0, gw_mac);
+    put_mac(shm, TX_OFF + 6, my_mac);
+    put_be16(shm, TX_OFF + 12, 0x0800 as u16);
+
+    let ip: u32 = TX_OFF + 14;
+    shm.write_u8_volatile(ip + 0, 0x45 as u8);
+    shm.write_u8_volatile(ip + 1, 0 as u8);
+    put_be16(shm, ip + 2, ip_len);
+    put_be16(shm, ip + 4, ip_id);
+    put_be16(shm, ip + 6, 0 as u16);
+    shm.write_u8_volatile(ip + 8, 64 as u8);
+    shm.write_u8_volatile(ip + 9, 6 as u8);
+    put_be16(shm, ip + 10, 0 as u16);
+    put_ip4_u32(shm, ip + 12, IP_LOCAL);
+    put_ip4_u32(shm, ip + 16, dst_ip);
+    put_be16(shm, ip + 10, checksum16(shm, ip, 20));
+
+    let tcp: u32 = ip + 20;
+    put_be16(shm, tcp + 0, src_port);
+    put_be16(shm, tcp + 2, dst_port);
+    put_be32(shm, tcp + 4, seq);
+    put_be32(shm, tcp + 8, ack);
+    shm.write_u8_volatile(tcp + 12, 0x50 as u8);
+    shm.write_u8_volatile(tcp + 13, flags);
+    put_be16(shm, tcp + 14, 4096 as u16);
+    put_be16(shm, tcp + 16, 0 as u16);
+    put_be16(shm, tcp + 18, 0 as u16);
+    let mut i: u32 = 0;
+    while i < pay_len {
+        shm.write_u8_volatile(tcp + 20 + i, dl_shm.read_u8_volatile(pay_off + i));
+        i += 1;
+    }
+    put_be16(shm, tcp + 16, tcp_checksum_ip(shm, IP_LOCAL, dst_ip, tcp, tcp_len));
+    return sys.call(SYS_NET_TX_SHM, CAP_NET, CAP_SHM, frame_len) != 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Realiza uma sonda rápida TCP na porta 80 de `dst_ip` (envia SYN e aguarda
+// SYN-ACK dentro de `timeout_ticks`, encerrando com RST). Retorna `true` se
+// houver conectividade TCP externa.
+@sealed_sig
+fn netd_tcp_probe_80(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    gw_mac: u64,
+    dst_ip: u32,
+    src_port: u16,
+    timeout_ticks: u64
+) -> bool {
+    let t0: u64 = sys.get_ticks();
+    if !netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, 0x2000, 0, 0x02 as u8, 0, 0, 0x6201 as u16) {
+        return false;
+    }
+    let mut spins: u32 = 0;
+    while spins < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 54 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let src_ip: u32 = get_be32(shm, RX_OFF + 26);
+            let r_sport: u32 = get_be16(shm, RX_OFF + 34) as u32;
+            let r_dport: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            let flags: u32 = shm.read_u8_volatile(RX_OFF + 47) as u32;
+            if etype == 0x0800 && proto == 6 && src_ip == dst_ip && r_sport == 80 && r_dport == (src_port as u32) {
+                if (flags & 0x12) == 0x12 {
+                    let srv_seq: u32 = get_be32(shm, RX_OFF + 38);
+                    let _rst: bool = netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, 0x2001, srv_seq + 1, 0x14 as u8, 0, 0, 0x6202 as u16);
+                    return true;
+                }
+                if (flags & 0x04) != 0 {
+                    return false;
+                }
+            }
+        } else {
+            if (spins & 63) == 63 {
+                if (sys.get_ticks() - t0) >= timeout_ticks {
+                    return false;
+                }
+                let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+            }
+        }
+        spins += 1;
+    }
+    return false;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Executa o comando `netping [ip]`: consulta dados da NIC, testa conectividade
+// HTTP externa, dispara 4 pings ICMP para `target_ip` (ou gateway) e formata o
+// relatório completo em `dl_shm[NET_OUT_OFF]`. Retorna o tamanho do texto gerado.
+@sealed_sig
+fn netd_do_ping_rich(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    gw_mac: u64,
+    target_ip: u32,
+    seq_base: u32
+) -> u32 {
+    let mut p: u32 = 0;
+    let info0: u64 = sys.call(SYS_NET_INFO, 0, 0, 0);
+    if info0 == 0 {
+        p = out_push_str(dl_shm, p, "Status   : OFFLINE (no VirtIO-Net NIC)\n");
+        return p;
+    }
+    let nic_kind: u64 = info0 & 0xFF;
+    let io_or_dev: u16 = ((info0 >> 16) & 0xFFFF) as u16;
+    let rx_qsz: u32 = ((info0 >> 32) & 0xFFFF) as u32;
+    let cfg_ip: u32 = dl_shm.read_u32_volatile(NET_CFG_OFF + 0);
+    let cfg_gw: u32 = dl_shm.read_u32_volatile(NET_CFG_OFF + 8);
+    let cfg_dhcp: u32 = dl_shm.read_u32_volatile(NET_CFG_OFF + 16);
+    let cur_ip: u32 = if cfg_ip != 0 { cfg_ip } else { IP_LOCAL };
+    let cur_gw: u32 = if cfg_gw != 0 { cfg_gw } else { IP_GW };
+    let dst_ip: u32 = if target_ip == 0 { cur_gw } else { target_ip };
+
+    // Probe externo rapido (TCP 1.1.1.1:80, timeout 1.0s) quando gateway respondeu ARP
+    let mut http_probe_ok: bool = false;
+    if gw_mac != 0 {
+        http_probe_ok = netd_tcp_probe_80(sys, shm, dl_shm, my_mac, gw_mac, IP_DNS, (43000 + (seq_base & 0xFF)) as u16, 100);
+    }
+
+    if gw_mac == 0 {
+        p = out_push_str(dl_shm, p, "Status   : OFFLINE (ARP gateway timeout)\n");
+    } else if http_probe_ok {
+        p = out_push_str(dl_shm, p, "Status   : ONLINE (Internet OK)\n");
+    } else {
+        p = out_push_str(dl_shm, p, "Status   : ONLINE (LAN/NAT only)\n");
+    }
+
+    if nic_kind == 2 {
+        p = out_push_str(dl_shm, p, "Adapter  : Intel e1000 (dev=");
+        p = out_push_hex16(dl_shm, p, io_or_dev);
+        p = out_push_str(dl_shm, p, ", qsz=");
+        p = out_push_u32(dl_shm, p, rx_qsz);
+        p = out_push_str(dl_shm, p, ")\n");
+    } else {
+        p = out_push_str(dl_shm, p, "Adapter  : VirtIO-Net Legacy (BAR0=");
+        p = out_push_hex16(dl_shm, p, io_or_dev);
+        p = out_push_str(dl_shm, p, ", qsz=");
+        p = out_push_u32(dl_shm, p, rx_qsz);
+        p = out_push_str(dl_shm, p, ")\n");
+    }
+
+    p = out_push_str(dl_shm, p, "MAC      : ");
+    p = out_push_mac(dl_shm, p, my_mac);
+    p = out_push_str(dl_shm, p, "\nIPv4     : ");
+    p = out_push_ip4(dl_shm, p, cur_ip);
+    if cfg_dhcp != 0 {
+        p = out_push_str(dl_shm, p, "/24 (DHCP)\nGateway  : ");
+    } else {
+        p = out_push_str(dl_shm, p, "/24 (Static Fallback)\nGateway  : ");
+    }
+    p = out_push_ip4(dl_shm, p, cur_gw);
+    p = out_push_str(dl_shm, p, " (MAC ");
+    if gw_mac != 0 {
+        p = out_push_mac(dl_shm, p, gw_mac);
+        p = out_push_str(dl_shm, p, " via ARP)\n");
+    } else {
+        p = out_push_str(dl_shm, p, "unresolved)\n");
+    }
+    p = out_push_str(dl_shm, p, "DNS/Port : 1.1.1.1:53 (UDP) | HTTP Probe: ");
+    if http_probe_ok {
+        p = out_push_str(dl_shm, p, "OK (TCP :80)\n\n");
+    } else {
+        p = out_push_str(dl_shm, p, "FAIL (TCP :80)\n\n");
+    }
+
+    p = out_push_str(dl_shm, p, "Pinging ");
+    p = out_push_ip4(dl_shm, p, dst_ip);
+    p = out_push_str(dl_shm, p, " with 32 bytes of data:\n");
+
+    let mut recv_cnt: u32 = 0;
+    let mut s_idx: u32 = 1;
+    while s_idx <= 4 {
+        let res: u64 = if gw_mac != 0 {
+            netd_icmp_ping_ip(sys, shm, my_mac, gw_mac, dst_ip, s_idx as u16, 150)
+        } else {
+            0
+        };
+        if (res >> 48) != 0 {
+            let ttl: u32 = ((res >> 32) & 0xFF) as u32;
+            let ms: u32 = (res & 0xFFFFFFFF) as u32;
+            recv_cnt += 1;
+            p = out_push_str(dl_shm, p, "Reply from ");
+            p = out_push_ip4(dl_shm, p, dst_ip);
+            p = out_push_str(dl_shm, p, ": bytes=32 seq=");
+            p = out_push_u32(dl_shm, p, s_idx);
+            p = out_push_str(dl_shm, p, " time=");
+            p = out_push_u32(dl_shm, p, ms);
+            p = out_push_str(dl_shm, p, "ms TTL=");
+            p = out_push_u32(dl_shm, p, ttl);
+            p = out_push_str(dl_shm, p, "\n");
+        } else {
+            p = out_push_str(dl_shm, p, "Request timed out.\n");
+        }
+        s_idx += 1;
+    }
+
+    let lost: u32 = 4 - recv_cnt;
+    let loss_pct: u32 = (lost * 100) / 4;
+    p = out_push_str(dl_shm, p, "Packets: Sent = 4, Received = ");
+    p = out_push_u32(dl_shm, p, recv_cnt);
+    p = out_push_str(dl_shm, p, ", Lost = ");
+    p = out_push_u32(dl_shm, p, lost);
+    p = out_push_str(dl_shm, p, " (");
+    p = out_push_u32(dl_shm, p, loss_pct);
+    p = out_push_str(dl_shm, p, "% loss)\n");
+
+    if dst_ip == IP_GW && recv_cnt > 0 {
+        let _ok: u64 = sys.write("[netd] Ring-3 ARP+ICMP ping 10.0.2.2 OK\n");
+    } else if recv_cnt == 0 {
+        let _fl: u64 = sys.write("[netd] Ring-3 ARP+ICMP ping FAIL\n");
+    }
+    return p;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Executa o comando `dns <host>`: resolve o hostname em `dl_shm[NET_ARG_OFF]`
+// (`host_len` bytes) via `netd_dns_query_a` e escreve o resultado formatado em
+// `dl_shm[NET_OUT_OFF]`, retornando o número de bytes gerados.
+@sealed_sig
+fn netd_do_dns_cmd(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    gw_mac: u64,
+    host_len: u32,
+    seq: u32
+) -> u32 {
+    let mut p: u32 = 0;
+    p = out_push_str(dl_shm, p, "DNS Server : 1.1.1.1:53 (UDP)\nQuery      : ");
+    let mut hi: u32 = 0;
+    while hi < host_len && hi < 60 {
+        p = out_push_byte(dl_shm, p, dl_shm.read_u8_volatile(NET_ARG_OFF + hi));
+        hi += 1;
+    }
+    p = out_push_str(dl_shm, p, " (Type A)\n");
+
+    if gw_mac == 0 {
+        p = out_push_str(dl_shm, p, "Status     : OFFLINE (no gateway ARP)\n");
+        return p;
+    }
+    let res: u64 = netd_dns_query_a(sys, shm, dl_shm, my_mac, gw_mac, NET_ARG_OFF, host_len, seq, 250);
+    let rkind: u64 = res >> 48;
+    if rkind == 1 {
+        let ip: u32 = (res & 0xFFFFFFFF) as u32;
+        let ms: u32 = ((res >> 32) & 0xFFFF) as u32;
+        p = out_push_str(dl_shm, p, "Address    : ");
+        p = out_push_ip4(dl_shm, p, ip);
+        p = out_push_str(dl_shm, p, "\nTime       : ");
+        p = out_push_u32(dl_shm, p, ms);
+        p = out_push_str(dl_shm, p, "ms\n");
+    } else if rkind == 2 {
+        let rcode: u32 = (res & 0xFF) as u32;
+        if rcode == 3 {
+            p = out_push_str(dl_shm, p, "DNS Error  : host not found (NXDOMAIN)\n");
+        } else {
+            p = out_push_str(dl_shm, p, "DNS Error  : server error (rcode=");
+            p = out_push_u32(dl_shm, p, rcode);
+            p = out_push_str(dl_shm, p, ")\n");
+        }
+    } else if rkind == 3 {
+        p = out_push_str(dl_shm, p, "DNS Error  : no A record found\n");
+    } else {
+        p = out_push_str(dl_shm, p, "DNS Error  : host not found / timeout\n");
+    }
+    return p;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Executa `httpget <host> [path]`: resolve DNS se necessário, abre conexão TCP
+// na porta 80, envia `GET <path> HTTP/1.0`, recebe a resposta em `NET_RX_STAGE`
+// e grava status + prévia do corpo em `NET_OUT_OFF`. Retorna o tamanho da saída.
+@sealed_sig
+fn netd_do_httpget_cmd(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    gw_mac: u64,
+    host_len: u32,
+    path_len: u32,
+    seq: u32
+) -> u32 {
+    let mut p: u32 = 0;
+    if gw_mac == 0 {
+        p = out_push_str(dl_shm, p, "HTTP Error: OFFLINE (no gateway ARP)\n");
+        return p;
+    }
+
+    let mut dst_ip: u32 = parse_ip4_dl(dl_shm, NET_ARG_OFF, host_len);
+    if dst_ip == 0 {
+        let dns_res: u64 = netd_dns_query_a(sys, shm, dl_shm, my_mac, gw_mac, NET_ARG_OFF, host_len, seq, 250);
+        if (dns_res >> 48) != 1 {
+            p = out_push_str(dl_shm, p, "HTTP Error: DNS lookup failed (1.1.1.1:53)\n");
+            return p;
+        }
+        dst_ip = (dns_res & 0xFFFFFFFF) as u32;
+    }
+
+    let src_port: u16 = (44000 + (seq & 0x3FF)) as u16;
+    let init_seq: u32 = 0x3000 + (seq * 0x100);
+    let t0: u64 = sys.get_ticks();
+    if !netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, init_seq, 0, 0x02 as u8, 0, 0, 0x6401 as u16) {
+        p = out_push_str(dl_shm, p, "HTTP Error: TCP SYN TX failed\n");
+        return p;
+    }
+
+    let mut srv_seq: u32 = 0;
+    let mut got_synack: bool = false;
+    let mut spins: u32 = 0;
+    while spins < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 54 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let src_ip: u32 = get_be32(shm, RX_OFF + 26);
+            let r_sport: u32 = get_be16(shm, RX_OFF + 34) as u32;
+            let r_dport: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            let flags: u32 = shm.read_u8_volatile(RX_OFF + 47) as u32;
+            if etype == 0x0800 && proto == 6 && src_ip == dst_ip && r_sport == 80 && r_dport == (src_port as u32) {
+                if (flags & 0x12) == 0x12 {
+                    srv_seq = get_be32(shm, RX_OFF + 38);
+                    got_synack = true;
+                    break;
+                }
+                if (flags & 0x04) != 0 {
+                    break;
+                }
+            }
+        } else {
+            if (spins & 63) == 63 {
+                if (sys.get_ticks() - t0) >= 300 {
+                    break;
+                }
+                let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+            }
+        }
+        spins += 1;
+    }
+
+    if !got_synack {
+        p = out_push_str(dl_shm, p, "HTTP Error: TCP connect timeout (");
+        p = out_push_ip4(dl_shm, p, dst_ip);
+        p = out_push_str(dl_shm, p, ":80)\n");
+        return p;
+    }
+
+    p = out_push_str(dl_shm, p, "Connected ");
+    p = out_push_ip4(dl_shm, p, dst_ip);
+    p = out_push_str(dl_shm, p, ":80 (TCP)\n");
+
+    // Monta "GET <path> HTTP/1.0\r\nHost: <host>\r\nConnection: close\r\n\r\n" em NET_REQ_SCRATCH
+    let mut rpos: u32 = 0;
+    let g_pre: str = "GET ";
+    let mut gi: usize = 0;
+    while gi < g_pre.len() {
+        dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, g_pre.byte_at(gi));
+        rpos += 1;
+        gi += 1;
+    }
+    if path_len == 0 {
+        dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, 47 as u8);
+        rpos += 1;
+    } else {
+        let mut pi: u32 = 0;
+        while pi < path_len && pi < 120 {
+            dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, dl_shm.read_u8_volatile(NET_ARG_OFF + 256 + pi));
+            rpos += 1;
+            pi += 1;
+        }
+    }
+    let g_mid: str = " HTTP/1.0\r\nHost: ";
+    let mut mi: usize = 0;
+    while mi < g_mid.len() {
+        dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, g_mid.byte_at(mi));
+        rpos += 1;
+        mi += 1;
+    }
+    let mut hi: u32 = 0;
+    while hi < host_len && hi < 120 {
+        dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, dl_shm.read_u8_volatile(NET_ARG_OFF + hi));
+        rpos += 1;
+        hi += 1;
+    }
+    let g_end: str = "\r\nConnection: close\r\n\r\n";
+    let mut ei: usize = 0;
+    while ei < g_end.len() {
+        dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, g_end.byte_at(ei));
+        rpos += 1;
+        ei += 1;
+    }
+
+    let mut cur_ack: u32 = srv_seq + 1;
+    let _a: bool = netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, init_seq + 1, cur_ack, 0x10 as u8, 0, 0, 0x6402 as u16);
+    let _g: bool = netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, init_seq + 1, cur_ack, 0x18 as u8, NET_REQ_SCRATCH, rpos, 0x6403 as u16);
+    let my_next_seq: u32 = init_seq + 1 + rpos;
+
+    let mut rx_total: u32 = 0;
+    let mut got_any: bool = false;
+    let mut last_rx_tick: u64 = sys.get_ticks();
+    let t_rx0: u64 = last_rx_tick;
+    let mut r_spins: u32 = 0;
+    let mut ip_id_seq: u16 = 0x6404 as u16;
+    while r_spins < 500000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 54 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let src_ip: u32 = get_be32(shm, RX_OFF + 26);
+            let r_sport: u32 = get_be16(shm, RX_OFF + 34) as u32;
+            let r_dport: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            if etype == 0x0800 && proto == 6 && src_ip == dst_ip && r_sport == 80 && r_dport == (src_port as u32) {
+                let ip_tot: u32 = get_be16(shm, RX_OFF + 16) as u32;
+                let tcp_hdr: u32 = ((shm.read_u8_volatile(RX_OFF + 46) as u32) >> 4) * 4;
+                let flags: u32 = shm.read_u8_volatile(RX_OFF + 47) as u32;
+                if ip_tot > (20 + tcp_hdr) {
+                    let plen: u32 = ip_tot - 20 - tcp_hdr;
+                    let pay_off: u32 = RX_OFF + 14 + 20 + tcp_hdr;
+                    let mut k: u32 = 0;
+                    while k < plen && rx_total < NET_RX_STAGE_MAX {
+                        dl_shm.write_u8_volatile(NET_RX_STAGE + rx_total, shm.read_u8_volatile(pay_off + k));
+                        rx_total += 1;
+                        k += 1;
+                    }
+                    cur_ack = cur_ack + plen;
+                    got_any = true;
+                    last_rx_tick = sys.get_ticks();
+                    let _ackp: bool = netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, my_next_seq, cur_ack, 0x10 as u8, 0, 0, ip_id_seq);
+                    ip_id_seq = ip_id_seq + 1;
+                }
+                if (flags & 0x01) != 0 {
+                    cur_ack = cur_ack + 1;
+                    break;
+                }
+                if (flags & 0x04) != 0 || rx_total >= 1800 {
+                    break;
+                }
+            }
+        } else {
+            if (r_spins & 63) == 63 {
+                let now: u64 = sys.get_ticks();
+                if (now - t_rx0) >= 350 || (got_any && (now - last_rx_tick) >= 120) {
+                    break;
+                }
+                let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+            }
+        }
+        r_spins += 1;
+    }
+
+    // Fecha conexão TCP limpamente com FIN|ACK
+    let _fin: bool = netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, my_next_seq, cur_ack, 0x11 as u8, 0, 0, ip_id_seq);
+
+    if rx_total == 0 {
+        p = out_push_str(dl_shm, p, "HTTP Error: empty response / timeout\n");
+        return p;
+    }
+
+    // 1. Exibe linha de status HTTP (ate \r ou \n)
+    let mut si: u32 = 0;
+    while si < rx_total && si < 62 {
+        let c: u8 = dl_shm.read_u8_volatile(NET_RX_STAGE + si);
+        if (c as u32) == 13 || (c as u32) == 10 {
+            break;
+        }
+        if (c as u32) >= 32 && (c as u32) <= 126 {
+            p = out_push_byte(dl_shm, p, c);
+        }
+        si += 1;
+    }
+    p = out_push_str(dl_shm, p, "\n---\n");
+
+    // 2. Localiza fim dos headers (\r\n\r\n ou \n\n) e exibe primeiras linhas do corpo
+    let mut body_start: u32 = 0;
+    let mut fi: u32 = 0;
+    while fi + 3 < rx_total {
+        let b0: u32 = dl_shm.read_u8_volatile(NET_RX_STAGE + fi) as u32;
+        let b1: u32 = dl_shm.read_u8_volatile(NET_RX_STAGE + fi + 1) as u32;
+        let b2: u32 = dl_shm.read_u8_volatile(NET_RX_STAGE + fi + 2) as u32;
+        let b3: u32 = dl_shm.read_u8_volatile(NET_RX_STAGE + fi + 3) as u32;
+        if b0 == 13 && b1 == 10 && b2 == 13 && b3 == 10 {
+            body_start = fi + 4;
+            break;
+        }
+        if b0 == 10 && b1 == 10 {
+            body_start = fi + 2;
+            break;
+        }
+        fi += 1;
+    }
+
+    let mut bi: u32 = body_start;
+    let mut lines_out: u32 = 0;
+    let mut col_out: u32 = 0;
+    let mut bytes_out: u32 = 0;
+    while bi < rx_total && lines_out < 12 && bytes_out < 640 {
+        let c: u8 = dl_shm.read_u8_volatile(NET_RX_STAGE + bi);
+        let cv: u32 = c as u32;
+        if cv == 10 {
+            p = out_push_byte(dl_shm, p, 10 as u8);
+            lines_out += 1;
+            col_out = 0;
+            bytes_out += 1;
+        } else if cv >= 32 && cv <= 126 {
+            p = out_push_byte(dl_shm, p, c);
+            col_out += 1;
+            bytes_out += 1;
+            if col_out >= 62 {
+                p = out_push_byte(dl_shm, p, 10 as u8);
+                lines_out += 1;
+                col_out = 0;
+            }
+        }
+        bi += 1;
+    }
+    if col_out > 0 {
+        p = out_push_byte(dl_shm, p, 10 as u8);
+    }
+    p = out_push_str(dl_shm, p, "Connection closed (FIN, ");
+    p = out_push_u32(dl_shm, p, rx_total);
+    p = out_push_str(dl_shm, p, " bytes)\n");
+    return p;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Monta e envia em broadcast (UDP 68 -> 67) um pacote DHCP (`msg_type`: 1=DISCOVER,
+// 3=REQUEST) com transação `xid`, IP requisitado `req_ip` e servidor `srv_ip`.
+// Retorna `true` se o quadro for transmitido.
+@sealed_sig
+fn netd_send_dhcp(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    my_mac: u64,
+    xid: u32,
+    msg_type: u8,
+    req_ip: u32,
+    srv_ip: u32
+) -> bool {
+    let mut i: u32 = 0;
+    while i < 6 {
+        shm.write_u8_volatile(TX_OFF + i, 0xFF as u8);
+        i += 1;
+    }
+    put_mac(shm, TX_OFF + 6, my_mac);
+    put_be16(shm, TX_OFF + 12, 0x0800 as u16);
+
+    let dhcp: u32 = TX_OFF + 14 + 20 + 8;
+    let mut zi: u32 = 0;
+    while zi < 300 {
+        shm.write_u8_volatile(dhcp + zi, 0 as u8);
+        zi += 1;
+    }
+    shm.write_u8_volatile(dhcp + 0, 1 as u8); // BOOTREQUEST
+    shm.write_u8_volatile(dhcp + 1, 1 as u8); // Ethernet
+    shm.write_u8_volatile(dhcp + 2, 6 as u8); // hlen=6
+    put_be32(shm, dhcp + 4, xid);
+    put_be16(shm, dhcp + 10, 0x8000 as u16); // Broadcast flag
+    put_mac(shm, dhcp + 28, my_mac);
+    put_be32(shm, dhcp + 236, 0x63825363); // DHCP magic cookie
+
+    let mut opt: u32 = 240;
+    // Option 53: DHCP Message Type
+    shm.write_u8_volatile(dhcp + opt + 0, 53 as u8);
+    shm.write_u8_volatile(dhcp + opt + 1, 1 as u8);
+    shm.write_u8_volatile(dhcp + opt + 2, msg_type);
+    opt += 3;
+    if (msg_type as u32) == 3 {
+        // Option 50: Requested IP
+        shm.write_u8_volatile(dhcp + opt + 0, 50 as u8);
+        shm.write_u8_volatile(dhcp + opt + 1, 4 as u8);
+        put_ip4_u32(shm, dhcp + opt + 2, req_ip);
+        opt += 6;
+        // Option 54: Server Identifier
+        shm.write_u8_volatile(dhcp + opt + 0, 54 as u8);
+        shm.write_u8_volatile(dhcp + opt + 1, 4 as u8);
+        put_ip4_u32(shm, dhcp + opt + 2, srv_ip);
+        opt += 6;
+    }
+    // Option 55: Parameter Request List (1=Mask, 3=Router, 6=DNS)
+    shm.write_u8_volatile(dhcp + opt + 0, 55 as u8);
+    shm.write_u8_volatile(dhcp + opt + 1, 3 as u8);
+    shm.write_u8_volatile(dhcp + opt + 2, 1 as u8);
+    shm.write_u8_volatile(dhcp + opt + 3, 3 as u8);
+    shm.write_u8_volatile(dhcp + opt + 4, 6 as u8);
+    opt += 5;
+    shm.write_u8_volatile(dhcp + opt, 255 as u8); // END
+    opt += 1;
+
+    let dhcp_len: u32 = if opt < 272 { 272 } else { opt };
+    let udp_len: u16 = (8 + dhcp_len) as u16;
+    let ip_len: u16 = (20 + (udp_len as u32)) as u16;
+    let frame_len: u64 = (14 + (ip_len as u32)) as u64;
+
+    let ip: u32 = TX_OFF + 14;
+    shm.write_u8_volatile(ip + 0, 0x45 as u8);
+    shm.write_u8_volatile(ip + 1, 0 as u8);
+    put_be16(shm, ip + 2, ip_len);
+    put_be16(shm, ip + 4, 0x7100 as u16);
+    put_be16(shm, ip + 6, 0 as u16);
+    shm.write_u8_volatile(ip + 8, 64 as u8);
+    shm.write_u8_volatile(ip + 9, 17 as u8); // UDP
+    put_be16(shm, ip + 10, 0 as u16);
+    put_ip4_u32(shm, ip + 12, 0);
+    put_ip4_u32(shm, ip + 16, 0xFFFFFFFF);
+    put_be16(shm, ip + 10, checksum16(shm, ip, 20));
+
+    let udp: u32 = ip + 20;
+    put_be16(shm, udp + 0, 68 as u16);
+    put_be16(shm, udp + 2, 67 as u16);
+    put_be16(shm, udp + 4, udp_len);
+    put_be16(shm, udp + 6, 0 as u16);
+    return sys.call(SYS_NET_TX_SHM, CAP_NET, CAP_SHM, frame_len) != 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Executa o ciclo completo DHCP (DISCOVER -> OFFER -> REQUEST -> ACK) com `xid`
+// e grava a configuração IPv4/Netmask/Gateway/DNS em `dl_shm[NET_CFG_OFF]`
+// (ou fallback estático em caso de timeout). Retorna `true` se obteve lease DHCP.
+@sealed_sig
+fn netd_dhcp_acquire(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    xid: u32
+) -> bool {
+    let mut offered_ip: u32 = 0;
+    let mut srv_ip: u32 = 0;
+    let mut mask_ip: u32 = 0xFFFFFF00;
+    let mut gw_ip: u32 = IP_GW;
+    let mut dns_ip: u32 = IP_DNS;
+
+    // 1. DHCPDISCOVER -> wait for DHCPOFFER (timeout 1.8s)
+    if !netd_send_dhcp(sys, shm, my_mac, xid, 1 as u8, 0, 0) {
+        return false;
+    }
+    let t0: u64 = sys.get_ticks();
+    let mut spins: u32 = 0;
+    while spins < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 282 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let r_sport: u32 = get_be16(shm, RX_OFF + 34) as u32;
+            let r_dport: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            if etype == 0x0800 && proto == 17 && r_sport == 67 && r_dport == 68 {
+                let d: u32 = RX_OFF + 42;
+                let op: u32 = shm.read_u8_volatile(d + 0) as u32;
+                let rxid: u32 = get_be32(shm, d + 4);
+                let cookie: u32 = get_be32(shm, d + 236);
+                if op == 2 && rxid == xid && cookie == 0x63825363 {
+                    let yiaddr: u32 = get_be32(shm, d + 16);
+                    let mut mtype: u32 = 0;
+                    let mut o: u32 = 240;
+                    let max_o: u32 = (rlen as u32) - 42;
+                    while o + 2 <= max_o {
+                        let code: u32 = shm.read_u8_volatile(d + o) as u32;
+                        if code == 255 { break; }
+                        if code == 0 { o += 1; continue; }
+                        let olen: u32 = shm.read_u8_volatile(d + o + 1) as u32;
+                        if o + 2 + olen > max_o { break; }
+                        if code == 53 && olen >= 1 { mtype = shm.read_u8_volatile(d + o + 2) as u32; }
+                        if code == 1 && olen >= 4 { mask_ip = get_be32(shm, d + o + 2); }
+                        if code == 3 && olen >= 4 { gw_ip = get_be32(shm, d + o + 2); }
+                        if code == 6 && olen >= 4 { dns_ip = get_be32(shm, d + o + 2); }
+                        if code == 54 && olen >= 4 { srv_ip = get_be32(shm, d + o + 2); }
+                        o = o + 2 + olen;
+                    }
+                    if mtype == 2 && yiaddr != 0 {
+                        offered_ip = yiaddr;
+                        if srv_ip == 0 { srv_ip = gw_ip; }
+                        break;
+                    }
+                }
+            }
+        } else if (spins & 63) == 63 {
+            if (sys.get_ticks() - t0) >= 180 { break; }
+            let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+        }
+        spins += 1;
+    }
+
+    if offered_ip == 0 {
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 0, IP_LOCAL);
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 4, 0xFFFFFF00);
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 8, IP_GW);
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 12, IP_DNS);
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 16, 0);
+        return false;
+    }
+
+    // 2. DHCPREQUEST -> wait for DHCPACK (timeout 1.8s)
+    if !netd_send_dhcp(sys, shm, my_mac, xid, 3 as u8, offered_ip, srv_ip) {
+        return false;
+    }
+    let t1: u64 = sys.get_ticks();
+    let mut spins2: u32 = 0;
+    let mut acked: bool = false;
+    while spins2 < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 282 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let r_sport: u32 = get_be16(shm, RX_OFF + 34) as u32;
+            let r_dport: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            if etype == 0x0800 && proto == 17 && r_sport == 67 && r_dport == 68 {
+                let d: u32 = RX_OFF + 42;
+                let op: u32 = shm.read_u8_volatile(d + 0) as u32;
+                let rxid: u32 = get_be32(shm, d + 4);
+                let cookie: u32 = get_be32(shm, d + 236);
+                if op == 2 && rxid == xid && cookie == 0x63825363 {
+                    let yiaddr: u32 = get_be32(shm, d + 16);
+                    let mut mtype: u32 = 0;
+                    let mut o: u32 = 240;
+                    let max_o: u32 = (rlen as u32) - 42;
+                    while o + 2 <= max_o {
+                        let code: u32 = shm.read_u8_volatile(d + o) as u32;
+                        if code == 255 { break; }
+                        if code == 0 { o += 1; continue; }
+                        let olen: u32 = shm.read_u8_volatile(d + o + 1) as u32;
+                        if o + 2 + olen > max_o { break; }
+                        if code == 53 && olen >= 1 { mtype = shm.read_u8_volatile(d + o + 2) as u32; }
+                        if code == 1 && olen >= 4 { mask_ip = get_be32(shm, d + o + 2); }
+                        if code == 3 && olen >= 4 { gw_ip = get_be32(shm, d + o + 2); }
+                        if code == 6 && olen >= 4 { dns_ip = get_be32(shm, d + o + 2); }
+                        o = o + 2 + olen;
+                    }
+                    if mtype == 5 && yiaddr != 0 {
+                        offered_ip = yiaddr;
+                        acked = true;
+                        break;
+                    }
+                }
+            }
+        } else if (spins2 & 63) == 63 {
+            if (sys.get_ticks() - t1) >= 180 { break; }
+            let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+        }
+        spins2 += 1;
+    }
+
+    if acked {
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 0, offered_ip);
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 4, mask_ip);
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 8, gw_ip);
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 12, dns_ip);
+        dl_shm.write_u32_volatile(NET_CFG_OFF + 16, 1);
+        return true;
+    }
+    dl_shm.write_u32_volatile(NET_CFG_OFF + 0, IP_LOCAL);
+    dl_shm.write_u32_volatile(NET_CFG_OFF + 4, 0xFFFFFF00);
+    dl_shm.write_u32_volatile(NET_CFG_OFF + 8, IP_GW);
+    dl_shm.write_u32_volatile(NET_CFG_OFF + 12, IP_DNS);
+    dl_shm.write_u32_volatile(NET_CFG_OFF + 16, 0);
+    return false;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Executa o comando `dhcp`: invoca `netd_dhcp_acquire` e formata o resumo do
+// lease/fallback em `dl_shm[NET_OUT_OFF]`, retornando o tamanho da saída textual.
+@sealed_sig
+fn netd_do_dhcp_cmd(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    seq: u32
+) -> u32 {
+    let ok: bool = netd_dhcp_acquire(sys, shm, dl_shm, my_mac, 0x52545300 + seq);
+    let ip: u32 = dl_shm.read_u32_volatile(NET_CFG_OFF + 0);
+    let mask: u32 = dl_shm.read_u32_volatile(NET_CFG_OFF + 4);
+    let gw: u32 = dl_shm.read_u32_volatile(NET_CFG_OFF + 8);
+    let dns: u32 = dl_shm.read_u32_volatile(NET_CFG_OFF + 12);
+
+    let mut p: u32 = 0;
+    if ok {
+        p = out_push_str(dl_shm, p, "DHCP     : BOUND (DISCOVER/OFFER/REQUEST/ACK OK)\n");
+    } else {
+        p = out_push_str(dl_shm, p, "DHCP     : TIMEOUT -> Static Fallback\n");
+    }
+    p = out_push_str(dl_shm, p, "IPv4     : ");
+    p = out_push_ip4(dl_shm, p, ip);
+    p = out_push_str(dl_shm, p, "\nNetmask  : ");
+    p = out_push_ip4(dl_shm, p, mask);
+    p = out_push_str(dl_shm, p, "\nGateway  : ");
+    p = out_push_ip4(dl_shm, p, gw);
+    p = out_push_str(dl_shm, p, "\nDNS      : ");
+    p = out_push_ip4(dl_shm, p, dns);
+    p = out_push_str(dl_shm, p, "\n");
+    return p;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Executa `wget <host> <path>`: baixa o recurso HTTP/1.0 via TCP:80 para
+// `dl_shm[0..32768]`, separa cabeçalhos HTTP e desloca o corpo puro para
+// `dl_shm[0..body_len]`. Retorna `(summary_len << 32) | body_len`.
+@sealed_sig
+fn netd_do_wget_cmd(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>,
+    my_mac: u64,
+    gw_mac: u64,
+    host_len: u32,
+    path_len: u32,
+    seq: u32
+) -> u64 {
+    let mut p: u32 = 0;
+    if gw_mac == 0 {
+        p = out_push_str(dl_shm, p, "wget Error: OFFLINE (no gateway ARP)\n");
+        return (p as u64) << 32;
+    }
+
+    let mut dst_ip: u32 = parse_ip4_dl(dl_shm, NET_ARG_OFF, host_len);
+    if dst_ip == 0 {
+        let dns_res: u64 = netd_dns_query_a(sys, shm, dl_shm, my_mac, gw_mac, NET_ARG_OFF, host_len, seq, 250);
+        if (dns_res >> 48) != 1 {
+            p = out_push_str(dl_shm, p, "wget Error: DNS lookup failed (1.1.1.1:53)\n");
+            return (p as u64) << 32;
+        }
+        dst_ip = (dns_res & 0xFFFFFFFF) as u32;
+    }
+
+    let src_port: u16 = (45000 + (seq & 0x3FF)) as u16;
+    let init_seq: u32 = 0x5000 + (seq * 0x100);
+    let t0: u64 = sys.get_ticks();
+    if !netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, init_seq, 0, 0x02 as u8, 0, 0, 0x6501 as u16) {
+        p = out_push_str(dl_shm, p, "wget Error: TCP SYN TX failed\n");
+        return (p as u64) << 32;
+    }
+
+    let mut srv_seq: u32 = 0;
+    let mut got_synack: bool = false;
+    let mut spins: u32 = 0;
+    while spins < 400000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 54 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let src_ip: u32 = get_be32(shm, RX_OFF + 26);
+            let r_sport: u32 = get_be16(shm, RX_OFF + 34) as u32;
+            let r_dport: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            let flags: u32 = shm.read_u8_volatile(RX_OFF + 47) as u32;
+            if etype == 0x0800 && proto == 6 && src_ip == dst_ip && r_sport == 80 && r_dport == (src_port as u32) {
+                if (flags & 0x12) == 0x12 {
+                    srv_seq = get_be32(shm, RX_OFF + 38);
+                    got_synack = true;
+                    break;
+                }
+                if (flags & 0x04) != 0 { break; }
+            }
+        } else if (spins & 63) == 63 {
+            if (sys.get_ticks() - t0) >= 300 { break; }
+            let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+        }
+        spins += 1;
+    }
+    if !got_synack {
+        p = out_push_str(dl_shm, p, "wget Error: TCP connect timeout\n");
+        return (p as u64) << 32;
+    }
+
+    let mut rpos: u32 = 0;
+    let g_pre: str = "GET ";
+    let mut gi: usize = 0;
+    while gi < g_pre.len() { dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, g_pre.byte_at(gi)); rpos += 1; gi += 1; }
+    if path_len == 0 {
+        dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, 47 as u8);
+        rpos += 1;
+    } else {
+        let mut pi: u32 = 0;
+        while pi < path_len && pi < 120 {
+            dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, dl_shm.read_u8_volatile(NET_ARG_OFF + 256 + pi));
+            rpos += 1;
+            pi += 1;
+        }
+    }
+    let g_mid: str = " HTTP/1.0\r\nHost: ";
+    let mut mi: usize = 0;
+    while mi < g_mid.len() { dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, g_mid.byte_at(mi)); rpos += 1; mi += 1; }
+    let mut hi: u32 = 0;
+    while hi < host_len && hi < 120 { dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, dl_shm.read_u8_volatile(NET_ARG_OFF + hi)); rpos += 1; hi += 1; }
+    let g_end: str = "\r\nConnection: close\r\n\r\n";
+    let mut ei: usize = 0;
+    while ei < g_end.len() { dl_shm.write_u8_volatile(NET_REQ_SCRATCH + rpos, g_end.byte_at(ei)); rpos += 1; ei += 1; }
+
+    let mut cur_ack: u32 = srv_seq + 1;
+    let _a: bool = netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, init_seq + 1, cur_ack, 0x10 as u8, 0, 0, 0x6502 as u16);
+    let _g: bool = netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, init_seq + 1, cur_ack, 0x18 as u8, NET_REQ_SCRATCH, rpos, 0x6503 as u16);
+    let my_next_seq: u32 = init_seq + 1 + rpos;
+
+    // Recebe resposta diretamente em dl_shm[0 .. 32768]
+    let mut rx_total: u32 = 0;
+    let mut got_any: bool = false;
+    let mut last_rx_tick: u64 = sys.get_ticks();
+    let t_rx0: u64 = last_rx_tick;
+    let mut r_spins: u32 = 0;
+    let mut ip_id_seq: u16 = 0x6504 as u16;
+    while r_spins < 600000 {
+        let rlen: u64 = sys.call(SYS_NET_RX_SHM, CAP_NET, CAP_SHM, 0);
+        if rlen >= 54 {
+            let etype: u32 = get_be16(shm, RX_OFF + 12) as u32;
+            let proto: u32 = shm.read_u8_volatile(RX_OFF + 23) as u32;
+            let src_ip: u32 = get_be32(shm, RX_OFF + 26);
+            let r_sport: u32 = get_be16(shm, RX_OFF + 34) as u32;
+            let r_dport: u32 = get_be16(shm, RX_OFF + 36) as u32;
+            if etype == 0x0800 && proto == 6 && src_ip == dst_ip && r_sport == 80 && r_dport == (src_port as u32) {
+                let ip_tot: u32 = get_be16(shm, RX_OFF + 16) as u32;
+                let tcp_hdr: u32 = ((shm.read_u8_volatile(RX_OFF + 46) as u32) >> 4) * 4;
+                let flags: u32 = shm.read_u8_volatile(RX_OFF + 47) as u32;
+                if ip_tot > (20 + tcp_hdr) {
+                    let plen: u32 = ip_tot - 20 - tcp_hdr;
+                    let pay_off: u32 = RX_OFF + 14 + 20 + tcp_hdr;
+                    let mut k: u32 = 0;
+                    while k < plen && rx_total < 32768 {
+                        dl_shm.write_u8_volatile(rx_total, shm.read_u8_volatile(pay_off + k));
+                        rx_total += 1;
+                        k += 1;
+                    }
+                    cur_ack = cur_ack + plen;
+                    got_any = true;
+                    last_rx_tick = sys.get_ticks();
+                    let _ackp: bool = netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, my_next_seq, cur_ack, 0x10 as u8, 0, 0, ip_id_seq);
+                    ip_id_seq = ip_id_seq + 1;
+                }
+                if (flags & 0x01) != 0 { cur_ack = cur_ack + 1; break; }
+                if (flags & 0x04) != 0 || rx_total >= 32768 { break; }
+            }
+        } else if (r_spins & 63) == 63 {
+            let now: u64 = sys.get_ticks();
+            if (now - t_rx0) >= 350 || (got_any && (now - last_rx_tick) >= 120) { break; }
+            let _y: u64 = sys.call(SYS_YIELD, 0, 0, 0);
+        }
+        r_spins += 1;
+    }
+    let _fin: bool = netd_send_tcp_to(sys, shm, dl_shm, my_mac, gw_mac, dst_ip, src_port, 80 as u16, my_next_seq, cur_ack, 0x11 as u8, 0, 0, ip_id_seq);
+
+    if rx_total == 0 {
+        p = out_push_str(dl_shm, p, "wget Error: empty HTTP response\n");
+        return (p as u64) << 32;
+    }
+
+    // Extrai linha de status HTTP para NET_OUT_OFF
+    p = out_push_str(dl_shm, p, "wget ");
+    p = out_push_ip4(dl_shm, p, dst_ip);
+    p = out_push_str(dl_shm, p, ":80 -> ");
+    let mut si: u32 = 0;
+    while si < rx_total && si < 32 {
+        let c: u8 = dl_shm.read_u8_volatile(si);
+        if (c as u32) == 13 || (c as u32) == 10 { break; }
+        if (c as u32) >= 32 && (c as u32) <= 126 { p = out_push_byte(dl_shm, p, c); }
+        si += 1;
+    }
+
+    // Separa headers HTTP (\r\n\r\n ou \n\n) e move corpo puro para dl_shm[0..body_len]
+    let mut body_start: u32 = 0;
+    let mut fi: u32 = 0;
+    while fi + 3 < rx_total {
+        let b0: u32 = dl_shm.read_u8_volatile(fi + 0) as u32;
+        let b1: u32 = dl_shm.read_u8_volatile(fi + 1) as u32;
+        let b2: u32 = dl_shm.read_u8_volatile(fi + 2) as u32;
+        let b3: u32 = dl_shm.read_u8_volatile(fi + 3) as u32;
+        if b0 == 13 && b1 == 10 && b2 == 13 && b3 == 10 { body_start = fi + 4; break; }
+        if b0 == 10 && b1 == 10 { body_start = fi + 2; break; }
+        fi += 1;
+    }
+    let body_len: u32 = rx_total - body_start;
+    if body_start > 0 && body_len > 0 {
+        let mut mv: u32 = 0;
+        while mv < body_len {
+            dl_shm.write_u8_volatile(mv, dl_shm.read_u8_volatile(body_start + mv));
+            mv += 1;
+        }
+    }
+    p = out_push_str(dl_shm, p, " (");
+    p = out_push_u32(dl_shm, p, body_len);
+    p = out_push_str(dl_shm, p, "B body)\n");
+    return ((p as u64) << 32) | (body_len as u64);
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Ponto de entrada do servidor `netd`: mapeia a SHM de TX/RX (`shm`), lê o MAC
+// da NIC via `sys` e entra no loop IPC (`SYS_IPC_RECV_CAP`), despachando
+// operações de ping, UDP, download, TCP/HTTP, DNS, DHCP, wget e anexação
+// dinâmica de `dl_shm`. Retorna 0 no shutdown ou 91 se o mapeamento falhar.
+@sealed_sig
+pub fn main(
+    sys: cap UserSyscall,
+    shm: cap MmioRegion<0x00500000>,
+    dl_shm: cap MmioRegion<0x00520000>
+) -> u64 {
+    let mapped: u64 = sys.call(SYS_SHM_MAP, CAP_SHM, SHM_VA, 0);
+    if mapped < 4096 {
+        let _e: u64 = sys.write("[netd] SHM map FAIL\n");
+        sys.exit(91);
+        return 91;
+    }
+    let my_mac: u64 = sys.call(SYS_NET_GET_MAC, CAP_NET, 0, 0);
+    let mut gw_mac: u64 = 0;
+    let mut dl_mapped: bool = false;
+    let mut op_seq: u32 = 1;
+
+    let pid: u64 = sys.get_pid();
+    let mut bm: str64 = str64::new();
+    bm.push_str("[netd pid=");
+    bm.push_u64(pid);
+    bm.push_str("] Ring-3 TCP/IP server online\n");
+    let _b: u64 = sys.write(bm.as_str());
+
+    while true {
+        let raw: u64 = sys.call(SYS_IPC_RECV_CAP, CAP_REQ, 0, 0);
+        let xfer_h: u64 = raw >> 48;
+        let op: u64 = raw & 0x0000FFFFFFFFFFFF;
+
+        if op == NET_OP_PING {
+            if gw_mac == 0 {
+                gw_mac = netd_arp_resolve(sys, shm, my_mac);
+            }
+            if gw_mac != 0 && netd_icmp_ping(sys, shm, my_mac, gw_mac, 7 as u16) {
+                let _ok: u64 = sys.write("[netd] Ring-3 ARP+ICMP ping 10.0.2.2 OK\n");
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 1, 0);
+            } else {
+                let _fl: u64 = sys.write("[netd] Ring-3 ARP+ICMP ping FAIL\n");
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            }
+        } else if op == NET_OP_UDP_HOST {
+            if gw_mac == 0 {
+                gw_mac = netd_arp_resolve(sys, shm, my_mac);
+            }
+            if gw_mac != 0 && netd_udp_host_exchange(sys, shm, my_mac, gw_mac) {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 1, 0);
+            } else {
+                let _fl: u64 = sys.write("[netd] host UDP exchange FAIL\n");
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            }
+        } else if op == NET_OP_ATTACH_DL_SHM {
+            let dl_sz: u64 = sys.call(SYS_SHM_MAP, xfer_h, DL_SHM_VA, 0);
+            if dl_sz >= 65536 {
+                dl_mapped = true;
+                let mut dm: str64 = str64::new();
+                dm.push_str("[netd] dynamic SHM cap attached (h=");
+                dm.push_u64(xfer_h);
+                dm.push_str(", ");
+                dm.push_u64(dl_sz);
+                dm.push_str("B)\n");
+                let _dw: u64 = sys.write(dm.as_str());
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 1, 0);
+            } else {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            }
+        } else if op == NET_OP_UDP_GET {
+            let nlen: u32 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0) as u32;
+            let nlo: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let nhi: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            if !dl_mapped {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            } else {
+                if gw_mac == 0 {
+                    gw_mac = netd_arp_resolve(sys, shm, my_mac);
+                }
+                let got_sz: u64 = if gw_mac != 0 {
+                    netd_udp_get_file(sys, shm, dl_shm, my_mac, gw_mac, nlo, nhi, nlen)
+                } else {
+                    0
+                };
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, got_sz, 0);
+            }
+        } else if op == NET_OP_TCP_HTTP {
+            if gw_mac == 0 {
+                gw_mac = netd_arp_resolve(sys, shm, my_mac);
+            }
+            if gw_mac != 0 && netd_tcp_http_get(sys, shm, my_mac, gw_mac) {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 1, 0);
+            } else {
+                let _fl: u64 = sys.write("[netd] TCP/HTTP FAIL\n");
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            }
+        } else if (op & 0xFFFF) == NET_OP_PING_RICH {
+            let target_ip: u32 = ((op >> 16) & 0xFFFFFFFF) as u32;
+            if !dl_mapped {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            } else {
+                if gw_mac == 0 {
+                    gw_mac = netd_arp_resolve(sys, shm, my_mac);
+                }
+                let out_len: u32 = netd_do_ping_rich(sys, shm, dl_shm, my_mac, gw_mac, target_ip, op_seq);
+                op_seq += 1;
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, out_len as u64, 0);
+            }
+        } else if (op & 0xFFFF) == NET_OP_DNS {
+            let host_len: u32 = ((op >> 16) & 0xFFFF) as u32;
+            if !dl_mapped {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            } else {
+                if gw_mac == 0 {
+                    gw_mac = netd_arp_resolve(sys, shm, my_mac);
+                }
+                let out_len: u32 = netd_do_dns_cmd(sys, shm, dl_shm, my_mac, gw_mac, host_len, op_seq);
+                op_seq += 1;
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, out_len as u64, 0);
+            }
+        } else if (op & 0xFFFF) == NET_OP_HTTPGET {
+            let host_len: u32 = ((op >> 16) & 0xFFFF) as u32;
+            let path_len: u32 = ((op >> 32) & 0xFFFF) as u32;
+            if !dl_mapped {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            } else {
+                if gw_mac == 0 {
+                    gw_mac = netd_arp_resolve(sys, shm, my_mac);
+                }
+                let out_len: u32 = netd_do_httpget_cmd(sys, shm, dl_shm, my_mac, gw_mac, host_len, path_len, op_seq);
+                op_seq += 1;
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, out_len as u64, 0);
+            }
+        } else if (op & 0xFFFF) == NET_OP_DHCP {
+            if !dl_mapped {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            } else {
+                let out_len: u32 = netd_do_dhcp_cmd(sys, shm, dl_shm, my_mac, op_seq);
+                op_seq += 1;
+                gw_mac = netd_arp_resolve(sys, shm, my_mac);
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, out_len as u64, 0);
+            }
+        } else if (op & 0xFFFF) == NET_OP_WGET {
+            let host_len: u32 = ((op >> 16) & 0xFFFF) as u32;
+            let path_len: u32 = ((op >> 32) & 0xFFFF) as u32;
+            if !dl_mapped {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            } else {
+                if gw_mac == 0 {
+                    gw_mac = netd_arp_resolve(sys, shm, my_mac);
+                }
+                let res: u64 = netd_do_wget_cmd(sys, shm, dl_shm, my_mac, gw_mac, host_len, path_len, op_seq);
+                op_seq += 1;
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, res, 0);
+            }
+        } else if op == NET_OP_SHUTDOWN {
+            let _sd: u64 = sys.write("[netd] shutdown OK\n");
+            let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            sys.exit(0);
+            return 0;
+        }
+    }
+
+    sys.exit(0);
+    return 0;
+}

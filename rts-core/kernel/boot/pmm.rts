@@ -1,0 +1,263 @@
+module rts_core.boot.pmm;
+
+// =============================================================================
+// rts-core v0.1.1 — Gerenciador de Memória Física (PMM — Bitmap de 4 KiB)
+//
+// Papel no microkernel:
+//   Controla a alocação e liberação de quadros físicos (page frames) de 4 KiB
+//   usando um bitmap de 4096 palavras u64 (262.144 frames = 1 GiB de RAM física).
+//   Consome o mapa de memória do bootloader Limine v8 via `ReadSlice<MemMapEntry>`,
+//   reserva o primeiro 1 MiB (BIOS/VGA/IVT) e fornece alocação unitária e contígua
+//   (exigida por tabelas de páginas, stacks, SHM e buffers DMA).
+// =============================================================================
+
+const PAGE_SIZE_BYTES: u64 = 4096;
+const PAGE_ALIGN_MASK: u64 = 0xFFFFFFFFFFFFF000;
+const LOW_RESERVED_LIMIT: u64 = 0x100000; // Reserve lowest 1 MiB (BIOS/VGA/IVT)
+const BITMAP_WORDS: u64 = 4096;
+const MAX_TRACKED_FRAMES: u64 = 262144;
+const ALL_USED_WORD: u64 = 0xFFFFFFFFFFFFFFFF;
+const LIMINE_MEMMAP_USABLE: u64 = 0;
+
+// @repr_c: garante layout de memória compatível com a ABI C (ordem exata dos
+// campos sem reordenação pelo compilador), espelhando `struct limine_memmap_entry`.
+@repr_c
+pub struct MemMapEntry {
+    pub base: u64,
+    pub length: u64,
+    pub kind: u64,
+}
+
+// @component: declara uma estrutura de dados ECS/SoA (Structure of Arrays)
+// alocável em colunas tipadas (`MutColumn<T>`) na `StaticArena` do kernel, com
+// layout alinhado em memória. Cada palavra controla 64 page frames (1=usado, 0=livre).
+@component
+pub struct PmmBitmapWord {
+    pub used_mask: u64,
+}
+
+// @component: declara uma estrutura de dados ECS/SoA (Structure of Arrays)
+// alocável em colunas tipadas (`MutColumn<T>`) na `StaticArena` do kernel, com
+// layout alinhado em memória. Mantém contadores globais de memória física.
+@component
+pub struct PmmStats {
+    pub entry_count: u64,
+    pub usable_regions: u64,
+    pub usable_bytes: u64,
+    pub total_frames: u64,
+    pub free_frames: u64,
+    pub allocated_frames: u64,
+}
+
+// Helper interno: limpa o bit correspondente ao índice `frame` no bitmap `words`
+// (marcando-o como livre). Retorna `true` se o frame estava marcado como usado
+// e foi efetivamente liberado, ou `false` se já estava livre ou fora do limite.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn pmm_mark_frame_free(
+    frame: u64,
+    words: cap MutColumn<PmmBitmapWord>
+) -> bool {
+    if frame >= MAX_TRACKED_FRAMES {
+        return false;
+    }
+    let word_idx: usize = (frame / 64) as usize;
+    let bit_idx: u64 = frame % 64;
+    let bit: u64 = (1 as u64) << bit_idx;
+    let cur: u64 = words[word_idx].used_mask;
+    if (cur & bit) != 0 {
+        words[word_idx].used_mask = cur & (bit ^ ALL_USED_WORD);
+        return true;
+    }
+    return false;
+}
+
+// Inicializa o bitmap do PMM marcando todos os frames como ocupados e, em
+// seguida, liberando apenas as páginas alinhadas de 4 KiB pertencentes a regiões
+// `LIMINE_MEMMAP_USABLE` acima de `LOW_RESERVED_LIMIT` (1 MiB). Atualiza `stats[0]`.
+// Parâmetros: `memmap` (slice somente leitura do Limine), `words` e `stats`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pmm_init(
+    memmap: cap ReadSlice<MemMapEntry>,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) {
+    let mut w: usize = 0;
+    while w < (BITMAP_WORDS as usize) {
+        words[w].used_mask = ALL_USED_WORD;
+        w += 1;
+    }
+
+    let n_entries: usize = memmap.len();
+    let mut usable_regs: u64 = 0;
+    let mut usable_b: u64 = 0;
+    let mut free_cnt: u64 = 0;
+
+    let mut i: usize = 0;
+    while i < n_entries {
+        let entry: MemMapEntry = memmap[i];
+        if entry.kind == LIMINE_MEMMAP_USABLE && entry.length >= PAGE_SIZE_BYTES {
+            usable_regs += 1;
+            usable_b += entry.length;
+
+            let raw_start: u64 = (entry.base + PAGE_SIZE_BYTES - 1) & PAGE_ALIGN_MASK;
+            let start_addr: u64 = if raw_start < LOW_RESERVED_LIMIT {
+                LOW_RESERVED_LIMIT
+            } else {
+                raw_start
+            };
+            let end_addr: u64 = (entry.base + entry.length) & PAGE_ALIGN_MASK;
+
+            let mut addr: u64 = start_addr;
+            while addr + PAGE_SIZE_BYTES <= end_addr {
+                let frame: u64 = addr / PAGE_SIZE_BYTES;
+                if frame >= MAX_TRACKED_FRAMES {
+                    break;
+                }
+                if pmm_mark_frame_free(frame, words) {
+                    free_cnt += 1;
+                }
+                addr += PAGE_SIZE_BYTES;
+            }
+        }
+        i += 1;
+    }
+
+    stats[0] = PmmStats {
+        entry_count: n_entries as u64,
+        usable_regions: usable_regs,
+        usable_bytes: usable_b,
+        total_frames: free_cnt,
+        free_frames: free_cnt,
+        allocated_frames: 0,
+    };
+}
+
+// Aloca um único page frame físico de 4 KiB buscando o primeiro bit 0 no bitmap
+// `words`, marca-o como ocupado e atualiza `stats[0]`.
+// Retorna o endereço físico alinhado do frame alocado ou 0 em caso de OOM.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pmm_alloc_frame(
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) -> u64 {
+    let mut w: usize = 0;
+    while w < (BITMAP_WORDS as usize) {
+        let cur: u64 = words[w].used_mask;
+        if cur != ALL_USED_WORD {
+            let mut b: u64 = 0;
+            while b < 64 {
+                let bit: u64 = (1 as u64) << b;
+                if (cur & bit) == 0 {
+                    words[w].used_mask = cur | bit;
+                    if stats[0].free_frames > 0 {
+                        stats[0].free_frames = stats[0].free_frames - 1;
+                    }
+                    stats[0].allocated_frames = stats[0].allocated_frames + 1;
+                    let frame: u64 = ((w as u64) * 64) + b;
+                    return frame * PAGE_SIZE_BYTES;
+                }
+                b += 1;
+            }
+        }
+        w += 1;
+    }
+    return 0;
+}
+
+// Libera o page frame físico em `phys` (deve estar acima de 1 MiB, alinhado a
+// 4 KiB e dentro de `MAX_TRACKED_FRAMES`), atualizando `words` e `stats[0]`.
+// Retorna `true` se o frame estava alocado e foi devolvido ao pool livre.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pmm_free_frame(
+    phys: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) -> bool {
+    if phys < LOW_RESERVED_LIMIT || (phys & (PAGE_SIZE_BYTES - 1)) != 0 {
+        return false;
+    }
+    let frame: u64 = phys / PAGE_SIZE_BYTES;
+    if frame >= MAX_TRACKED_FRAMES {
+        return false;
+    }
+    if pmm_mark_frame_free(frame, words) {
+        stats[0].free_frames = stats[0].free_frames + 1;
+        if stats[0].allocated_frames > 0 {
+            stats[0].allocated_frames = stats[0].allocated_frames - 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Aloca `count` page frames fisicamente contíguos (ex.: buffers DMA VirtIO ou
+// regiões SHM contínuas) via busca first-fit no bitmap `words` acima de 1 MiB.
+// Marca todos os frames do bloco como ocupados, atualiza `stats[0]` e retorna o
+// endereço físico base (ou 0 se não houver sequência livre suficiente).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pmm_alloc_contiguous(
+    count: u64,
+    words: cap MutColumn<PmmBitmapWord>,
+    stats: cap MutColumn<PmmStats>
+) -> u64 {
+    if count == 0 || count > MAX_TRACKED_FRAMES {
+        return 0;
+    }
+    if count == 1 {
+        return pmm_alloc_frame(words, stats);
+    }
+
+    let start_min: u64 = LOW_RESERVED_LIMIT / PAGE_SIZE_BYTES;
+    let mut f: u64 = start_min;
+    let mut run: u64 = 0;
+    let mut run_start: u64 = start_min;
+
+    while f < MAX_TRACKED_FRAMES {
+        let wi: usize = (f / 64) as usize;
+        let bi: u64 = f % 64;
+        let bit: u64 = (1 as u64) << bi;
+        if (words[wi].used_mask & bit) == 0 {
+            if run == 0 {
+                run_start = f;
+            }
+            run += 1;
+            if run == count {
+                let mut k: u64 = 0;
+                while k < count {
+                    let kf: u64 = run_start + k;
+                    let kwi: usize = (kf / 64) as usize;
+                    let kbi: u64 = kf % 64;
+                    let kbit: u64 = (1 as u64) << kbi;
+                    words[kwi].used_mask = words[kwi].used_mask | kbit;
+                    k += 1;
+                }
+                if stats[0].free_frames >= count {
+                    stats[0].free_frames = stats[0].free_frames - count;
+                } else {
+                    stats[0].free_frames = 0;
+                }
+                stats[0].allocated_frames = stats[0].allocated_frames + count;
+                return run_start * PAGE_SIZE_BYTES;
+            }
+        } else {
+            run = 0;
+        }
+        f += 1;
+    }
+    return 0;
+}

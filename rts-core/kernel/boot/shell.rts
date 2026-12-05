@@ -1,0 +1,452 @@
+module rts_core.boot.shell;
+
+import fb_console;
+import pmm;
+import mm.vmm;
+import arch.ps2_kbd;
+import sched.sched;
+import sched.proc;
+import abi.constants;
+import syscall.dispatch;
+import fs.ramfs;
+import user.elf_loader;
+
+// =============================================================================
+// rts-core v0.8.0 — Mini-Shell Interativo em Ring 0 (Kernel)
+//
+// Papel no microkernel:
+//   Fornece um console administrativo em modo kernel para diagnóstico e testes
+//   de baixo nível, espelhando toda a saída na porta serial COM1 (0x3F8) e no
+//   framebuffer gráfico. Suporta comandos: help, mem, ticks, tasks, ring3, ps,
+//   ls, cat, exec, clear e halt.
+// =============================================================================
+
+// @component: declara uma estrutura de dados ECS/SoA (Structure of Arrays)
+// alocável em colunas tipadas (`MutColumn<T>`) na `StaticArena` do kernel, com
+// layout alinhado em memória. Cada elemento armazena 1 caractere do buffer de linha.
+@component
+pub struct ShellChar {
+    pub ch: u8,
+}
+
+// @component: declara uma estrutura de dados ECS/SoA (Structure of Arrays)
+// alocável em colunas tipadas (`MutColumn<T>`) na `StaticArena` do kernel, com
+// layout alinhado em memória. Mantém o comprimento da linha atual e flags do shell.
+@component
+pub struct ShellState {
+    pub len: u32,
+    pub cmd_count: u64,
+    pub halt_requested: bool,
+}
+
+// Escreve uma string (`msg`) na porta serial UART COM1 (0x3F8) aguardando o bit
+// THRE (0x20) do Line Status Register com timeout de segurança por caractere.
+// Parâmetros: `com1` (PortIO<0x3F8>) e `msg`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn shell_uart_write(com1: cap PortIO<0x3F8>, msg: str) {
+    let n: usize = msg.len();
+    let mut i: usize = 0;
+    while i < n {
+        let mut g: u32 = 0;
+        while (com1.in_u8(5) & 0x20) == 0 && g < 100000 {
+            g += 1;
+        }
+        if g < 100000 {
+            com1.out_u8(0, msg.byte_at(i));
+        }
+        i += 1;
+    }
+}
+
+// Envia um único byte (`ch`) pela porta serial COM1 (0x3F8) com timeout de
+// segurança para não travar em máquinas sem UART física.
+// Parâmetros: `com1` e `ch`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn shell_uart_putc(com1: cap PortIO<0x3F8>, ch: u8) {
+    let mut g: u32 = 0;
+    while (com1.in_u8(5) & 0x20) == 0 && g < 100000 {
+        g += 1;
+    }
+    if g < 100000 {
+        com1.out_u8(0, ch);
+    }
+}
+
+// Espelha a mensagem `msg` simultaneamente na serial COM1 e no console gráfico
+// do framebuffer (`fb_console_write`).
+// Parâmetros: `com1`, `fb`, `con` e `msg`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn shell_log(
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    msg: str
+) {
+    shell_uart_write(com1, msg);
+    fb_console_write(fb, con, msg);
+}
+
+// Exibe o prompt padrão `"rts-core> "` na serial COM1 e no framebuffer.
+// Parâmetros: `com1`, `fb` e `con`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn shell_prompt(
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>
+) {
+    shell_log(com1, fb, con, "rts-core> ");
+}
+
+// Compara exatamente o conteúdo do buffer de entrada (`buf[0..len]`) com a
+// string literal `target`. Retorna `true` se forem idênticos em tamanho e bytes.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn shell_cmd_eq(buf: cap MutColumn<ShellChar>, len: u32, target: str) -> bool {
+    let n: u32 = target.len() as u32;
+    if len != n {
+        return false;
+    }
+    let mut i: u32 = 0;
+    while i < n {
+        if buf[i as usize].ch != target.byte_at(i as usize) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Verifica se o buffer de entrada (`buf[0..len]`) começa com o prefixo `prefix`
+// e possui ao menos 1 caractere adicional de argumento (`len > prefix.len()`).
+// Retorna `true` se o prefixo casar.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn shell_cmd_starts_with(buf: cap MutColumn<ShellChar>, len: u32, prefix: str) -> bool {
+    let n: u32 = prefix.len() as u32;
+    if len <= n {
+        return false;
+    }
+    let mut i: u32 = 0;
+    while i < n {
+        if buf[i as usize].ch != prefix.byte_at(i as usize) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Procura no RAMFS (USTAR initrd) um arquivo cujo nome coincida com a fatia
+// `buf[start..len]`. Retorna o índice da entrada em `fs_entries` ou `-1` se não encontrado.
+// Parâmetros: `mmu`, `fs_state`, `fs_entries`, `buf`, `start` e `len`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn shell_find_ramfs_slice(
+    mmu: cap PageTableRoot,
+    fs_state: cap MutColumn<RamfsState>,
+    fs_entries: cap MutColumn<RamfsEntry>,
+    buf: cap MutColumn<ShellChar>,
+    start: u32,
+    len: u32
+) -> i32 {
+    if start >= len {
+        return -1;
+    }
+    let qlen: u32 = len - start;
+    let cnt: u32 = fs_state[0].file_count;
+    let mut i: u32 = 0;
+    while i < cnt {
+        if fs_entries[i as usize].name_len == qlen {
+            let mut j: u32 = 0;
+            let mut eq: bool = true;
+            while j < qlen && eq {
+                let b: u8 = mmu.read_virt_u8(fs_entries[i as usize].name_va + (j as u64));
+                if b != buf[(start + j) as usize].ch {
+                    eq = false;
+                }
+                j += 1;
+            }
+            if eq {
+                return i as i32;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Inicializa o estado do mini-shell (`state[0]`) com linha vazia e imprime o
+// prompt inicial na serial e no framebuffer.
+// Parâmetros: `state`, `com1`, `fb` e `con`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn shell_init(
+    state: cap MutColumn<ShellState>,
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>
+) {
+    state[0] = ShellState {
+        len: 0,
+        cmd_count: 0,
+        halt_requested: false,
+    };
+    shell_prompt(com1, fb, con);
+}
+
+// Interpreta e executa a linha acumulada em `buf[0..state[0].len]` despachando
+// para os comandos internos (`help`, `mem`, `ticks`, `tasks`, `ring3`, `ps`,
+// `ls`, `cat`, `exec`, `clear`, `halt`), exibe o resultado e imprime novo prompt.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn shell_exec_line(
+    state: cap MutColumn<ShellState>,
+    buf: cap MutColumn<ShellChar>,
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    fb_width: u32,
+    fb_height: u32,
+    pml4_phys: u64,
+    pmm_stats: cap MutColumn<PmmStats>,
+    sched: cap MutColumn<SchedState>,
+    tasks: cap MutColumn<TaskControlBlock>,
+    r3: cap MutColumn<Ring3Stats>,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    hhdm: u64,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    fs_state: cap MutColumn<RamfsState>,
+    fs_entries: cap MutColumn<RamfsEntry>,
+    elf_loader: cap MutColumn<ElfLoaderState>,
+    elf_pages: cap MutColumn<ElfMappedPage>,
+    psched: cap MutColumn<PreemptSchedState>,
+    procs: cap MutColumn<ProcSlot>,
+    tick_count: u64,
+    spurious_count: u64,
+    kbd_irqs: u64
+) {
+    let len: u32 = state[0].len;
+    if len == 0 {
+        shell_prompt(com1, fb, con);
+        return;
+    }
+
+    state[0].cmd_count = state[0].cmd_count + 1;
+    state[0].len = 0;
+
+    if shell_cmd_eq(buf, len, "help") {
+        shell_log(com1, fb, con, "Commands: help mem ticks tasks ring3 ps ls cat exec clear halt\n");
+    } else if shell_cmd_eq(buf, len, "mem") {
+        let mut msg: str128 = str128::new();
+        msg.push_str("[mem] free_frames=");
+        msg.push_u64(pmm_stats[0].free_frames);
+        msg.push_str(" usable_mib=");
+        msg.push_u64(pmm_stats[0].usable_bytes / 1048576);
+        msg.push_str(" pml4_lo=");
+        msg.push_hex(pml4_phys as u32);
+        msg.push_str("\n");
+        shell_log(com1, fb, con, msg.as_str());
+    } else if shell_cmd_eq(buf, len, "ticks") {
+        let mut msg: str128 = str128::new();
+        msg.push_str("[ticks] pit_ticks=");
+        msg.push_u64(tick_count);
+        msg.push_str(" uptime_ms=");
+        msg.push_u64(tick_count * 10);
+        msg.push_str(" kbd_irqs=");
+        msg.push_u64(kbd_irqs);
+        msg.push_str(" spurious=");
+        msg.push_u64(spurious_count);
+        msg.push_str("\n");
+        shell_log(com1, fb, con, msg.as_str());
+    } else if shell_cmd_eq(buf, len, "tasks") {
+        let mut msg: str128 = str128::new();
+        msg.push_str("[sched] count=");
+        msg.push_u32(sched[0].task_count);
+        msg.push_str(" switches=");
+        msg.push_u64(sched[0].total_switches);
+        msg.push_str(" taskA=");
+        msg.push_u64(tasks[1].run_count);
+        msg.push_str(" taskB=");
+        msg.push_u64(tasks[2].run_count);
+        msg.push_str("\n");
+        shell_log(com1, fb, con, msg.as_str());
+    } else if shell_cmd_eq(buf, len, "ring3") {
+        let mut msg: str128 = str128::new();
+        msg.push_str("[ring3] exit=");
+        msg.push_u64(r3[0].last_exit_code);
+        msg.push_str(" calls=");
+        msg.push_u64(r3[0].total_calls);
+        msg.push_str(" writes=");
+        msg.push_u64(r3[0].write_calls);
+        msg.push_str(" ticks=");
+        msg.push_u64(r3[0].tick_calls);
+        msg.push_str(" rej=");
+        msg.push_u64(r3[0].rejected_writes);
+        msg.push_str("\n");
+        shell_log(com1, fb, con, msg.as_str());
+    } else if shell_cmd_eq(buf, len, "ps") {
+        let mut pmsg: str128 = str128::new();
+        pmsg.push_str("[ps] switches=");
+        pmsg.push_u64(psched[0].preempt_switches);
+        pmsg.push_str(" exitA=");
+        pmsg.push_u64(procs[0].exit_code);
+        pmsg.push_str(" exitB=");
+        pmsg.push_u64(procs[1].exit_code);
+        pmsg.push_str("\n");
+        shell_log(com1, fb, con, pmsg.as_str());
+    } else if shell_cmd_eq(buf, len, "ls") {
+        ramfs_list(mmu, fs_state, fs_entries, com1, fb, con);
+    } else if shell_cmd_starts_with(buf, len, "cat ") {
+        let idx: i32 = shell_find_ramfs_slice(mmu, fs_state, fs_entries, buf, 4, len);
+        if idx >= 0 {
+            ramfs_cat(mmu, fs_entries, idx as u32, com1, fb, con);
+        } else {
+            shell_log(com1, fb, con, "File not found.\n");
+        }
+    } else if shell_cmd_starts_with(buf, len, "exec ") {
+        let idx: i32 = shell_find_ramfs_slice(mmu, fs_state, fs_entries, buf, 5, len);
+        if idx >= 0 {
+            let eva: u64 = fs_entries[idx as usize].data_va;
+            let esz: u64 = fs_entries[idx as usize].size;
+            let exit_rc: i64 = elf_load_and_run(
+                mmu,
+                cpu,
+                pml4_phys,
+                hhdm,
+                eva,
+                esz,
+                pmm_words,
+                pmm_stats,
+                elf_loader,
+                elf_pages
+            );
+            let mut emsg: str128 = str128::new();
+            emsg.push_str("[exec] exit=");
+            emsg.push_i64(exit_rc);
+            emsg.push_str("\n");
+            shell_log(com1, fb, con, emsg.as_str());
+        } else {
+            shell_log(com1, fb, con, "Program not found.\n");
+        }
+    } else if shell_cmd_eq(buf, len, "clear") {
+        fb_console_clear(fb, con, fb_width, fb_height);
+    } else if shell_cmd_eq(buf, len, "halt") {
+        shell_log(com1, fb, con, "[rts-core] Halting CPU on user command.\n");
+        state[0].halt_requested = true;
+        return;
+    } else {
+        shell_log(com1, fb, con, "Unknown cmd. Type 'help'.\n");
+    }
+
+    shell_prompt(com1, fb, con);
+}
+
+// Processa um caractere digitado (`ch`) no mini-shell: Enter (10/13) dispara
+// `shell_exec_line`, Backspace/DEL (8/127) remove o último caractere do buffer
+// e ASCII imprimível (32..=126) é ecoado e anexado até o limite de 120 chars.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn shell_handle_char(
+    ch: u8,
+    state: cap MutColumn<ShellState>,
+    buf: cap MutColumn<ShellChar>,
+    com1: cap PortIO<0x3F8>,
+    fb: cap Framebuffer,
+    con: cap MutColumn<ConsoleState>,
+    fb_width: u32,
+    fb_height: u32,
+    pml4_phys: u64,
+    pmm_stats: cap MutColumn<PmmStats>,
+    sched: cap MutColumn<SchedState>,
+    tasks: cap MutColumn<TaskControlBlock>,
+    r3: cap MutColumn<Ring3Stats>,
+    cpu: cap CpuControl,
+    mmu: cap PageTableRoot,
+    hhdm: u64,
+    pmm_words: cap MutColumn<PmmBitmapWord>,
+    fs_state: cap MutColumn<RamfsState>,
+    fs_entries: cap MutColumn<RamfsEntry>,
+    elf_loader: cap MutColumn<ElfLoaderState>,
+    elf_pages: cap MutColumn<ElfMappedPage>,
+    psched: cap MutColumn<PreemptSchedState>,
+    procs: cap MutColumn<ProcSlot>,
+    tick_count: u64,
+    spurious_count: u64,
+    kbd_irqs: u64
+) {
+    let code: u32 = ch as u32;
+    if code == 10 || code == 13 {
+        shell_uart_putc(com1, 10 as u8);
+        fb_console_putc(fb, con, 10 as u8);
+        shell_exec_line(
+            state,
+            buf,
+            com1,
+            fb,
+            con,
+            fb_width,
+            fb_height,
+            pml4_phys,
+            pmm_stats,
+            sched,
+            tasks,
+            r3,
+            cpu,
+            mmu,
+            hhdm,
+            pmm_words,
+            fs_state,
+            fs_entries,
+            elf_loader,
+            elf_pages,
+            psched,
+            procs,
+            tick_count,
+            spurious_count,
+            kbd_irqs
+        );
+        return;
+    }
+    if code == 8 || code == 127 {
+        if state[0].len > 0 {
+            state[0].len = state[0].len - 1;
+            shell_uart_write(com1, "\b \b");
+            fb_console_backspace(fb, con);
+        }
+        return;
+    }
+    if code >= 32 && code <= 126 {
+        let len: u32 = state[0].len;
+        if len < 120 {
+            buf[len as usize].ch = ch;
+            state[0].len = len + 1;
+            shell_uart_putc(com1, ch);
+            fb_console_putc(fb, con, ch);
+        }
+    }
+}

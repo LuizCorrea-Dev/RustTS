@@ -1,0 +1,672 @@
+module rts_user.fsd;
+
+// =============================================================================
+// rts-core v1.6.0 — Servidor de Sistema de Arquivos em Ring 3 (RTSFS v3 + SHM 64 KiB)
+//
+// Gerencia o sistema de arquivos hierárquico persistente RTSFS v3 em espaço de
+// usuário, atendendo requisições de clientes (`rts-sh.elf`, `rts-wm.elf`) via
+// IPC síncrono e transferindo dados de arquivo zero-copy por memória
+// compartilhada (SHM0).
+//
+// Capacidades (CSpace Handles):
+//   0 : CAP_CONSOLE (WRITE — log de operações)
+//   1 : CAP_BLK_DEVICE (READ | WRITE — leitura/escrita/flush de setores em disco)
+//   2 : CAP_IPC_ENDPOINT (ch=1, RECV — fila de requisições dos clientes)
+//   3 : CAP_IPC_ENDPOINT (ch=2, SEND — fila de respostas do servidor)
+//   4 : CAP_SHM (id=0, 64 KiB mapeados em 0x00500000, compartilhado com rts-sh/rts-wm)
+//
+// Layout da SHM (0x00500000..0x0050FFFF):
+//   +0x0000..+0xE7FF : buffer zero-copy de dados de arquivo (58 KiB, até 116 setores)
+//   +0xE800..+0xEFFF : cache de 2 KiB da tabela de entradas RTSFS v3 (64 x 32B)
+//   +0xF000..+0xF1FF : área de rascunho de 512B do Superblock
+//
+// Layout RTSFS v3 em Disco:
+//   Setores 12..15 : Tabela de entradas (64 entradas x 32B: meta, loc, name_lo, name_hi)
+//     meta = type(8) | name_len(8) | entry_id(8) | parent_id(8) | file_size(32)
+//     type: 0=LIVRE, 1=ARQUIVO, 2=DIRETÓRIO; raiz usa parent_id = 0
+//   Setor 16       : Superblock ("RTSFS003", next_free_sec, version=3, max=64, next_id)
+//   Setor 18..N    : Armazenamento contíguo multi-setor de arquivos (preserva v2 @18+)
+//
+// Protocolo IPC (cabeçalho de 64 bits em CAP_REQ):
+//   bits 63..56: opcode (FS_OP_*) | 55..48: name_len | 47..32: data_len | 23..16: parent_id
+//   Operações com nome recebem 2 palavras extras (name_lo, name_hi) e respondem em CAP_REP.
+// =============================================================================
+
+const CAP_BLK: u64 = 1;
+const CAP_REQ: u64 = 2;
+const CAP_REP: u64 = 3;
+const CAP_SHM: u64 = 4;
+
+const SYS_IPC_SEND: u64 = 7;
+const SYS_IPC_RECV: u64 = 8;
+const SYS_SHM_MAP: u64 = 20;
+const SYS_BLK_READ_SHM: u64 = 21;
+const SYS_BLK_WRITE_SHM: u64 = 22;
+const SYS_BLK_FLUSH: u64 = 40;
+const SYS_BLK_INFO: u64 = 41;
+
+const FS_OP_FORMAT: u64 = 1;
+const FS_OP_WRITE_SHM: u64 = 2;
+const FS_OP_LS: u64 = 3;
+const FS_OP_CAT: u64 = 4;
+const FS_OP_RM: u64 = 5;
+const FS_OP_SHUTDOWN: u64 = 6;
+const FS_OP_LOAD_SHM: u64 = 7;
+const FS_OP_SYNC: u64 = 8;
+const FS_OP_STAT: u64 = 9;
+const FS_OP_MKDIR: u64 = 10;
+const FS_OP_RMDIR: u64 = 11;
+
+const SHM_BASE_VA: u64 = 0x00500000;
+const SHM_TABLE_OFF: u32 = 0xE800;
+const SHM_SUPER_OFF: u32 = 0xF000;
+
+const RTSFS3_MAGIC: u64 = 0x3330305346535452; // "RTSFS003"
+const RTSFS_TABLE_SEC: u64 = 12;              // Sectors 12..15 (4 sectors = 64 entries)
+const RTSFS_SUPER_SEC: u64 = 16;
+const RTSFS_DATA_BASE: u64 = 18;
+const MAX_ENTRIES: u32 = 64;
+const MAX_FILE_BYTES: u64 = 59392; // 0xE800
+
+const ENTRY_FILE: u64 = 1;
+const ENTRY_DIR: u64 = 2;
+
+const CAP_EACCES: u64 = 0xFFFFFFFFFFFFFFF3;
+const FS_ERR_EXISTS: u64 = 0xFFFFFFFFFFFFFF01;
+const FS_ERR_FULL: u64 = 0xFFFFFFFFFFFFFF02;
+const FS_ERR_INVAL: u64 = 0xFFFFFFFFFFFFFF03;
+const FS_ERR_IO: u64 = 0xFFFFFFFFFFFFFF04;
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Zera um setor de 512 bytes na memória compartilhada `shm` a partir do
+// deslocamento `off` (usado na formatação do superblock e tabela de entradas).
+@sealed_sig
+fn fsd_zero_shm_sector(shm: cap MmioRegion<0x00500000>, off: u32) {
+    let mut i: u32 = 0;
+    while i < 512 {
+        shm.write_u64_volatile(off + i, 0);
+        i += 8;
+    }
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Carrega do disco para a `shm` o superblock (setor 16) e os 4 setores da tabela
+// de entradas RTSFS v3 (setores 12..15) via syscalls `SYS_BLK_READ_SHM` em `sys`.
+// Retorna 0 em sucesso, `CAP_EACCES` se sem permissão, ou `FS_ERR_IO` em erro de disco.
+@sealed_sig
+fn fsd_load_meta(sys: cap UserSyscall, shm: cap MmioRegion<0x00500000>) -> u64 {
+    let rs: u64 = sys.call(SYS_BLK_READ_SHM, CAP_BLK, RTSFS_SUPER_SEC, (CAP_SHM << 32) | (SHM_SUPER_OFF as u64));
+    if rs == CAP_EACCES {
+        return CAP_EACCES;
+    }
+    if rs == 0 {
+        return FS_ERR_IO;
+    }
+    let mut s: u64 = 0;
+    while s < 4 {
+        let off: u64 = (SHM_TABLE_OFF as u64) + s * 512;
+        let rt: u64 = sys.call(SYS_BLK_READ_SHM, CAP_BLK, RTSFS_TABLE_SEC + s, (CAP_SHM << 32) | off);
+        if rt == CAP_EACCES {
+            return CAP_EACCES;
+        }
+        if rt == 0 {
+            return FS_ERR_IO;
+        }
+        s += 1;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Persiste em disco os 4 setores da tabela de entradas e o superblock presentes
+// na `shm` via `SYS_BLK_WRITE_SHM` e força flush do cache com `SYS_BLK_FLUSH`.
+// Retorna 0 em sucesso, `CAP_EACCES` se sem permissão, ou `FS_ERR_IO` em erro de disco.
+@sealed_sig
+fn fsd_save_meta(sys: cap UserSyscall, shm: cap MmioRegion<0x00500000>) -> u64 {
+    let mut s: u64 = 0;
+    while s < 4 {
+        let off: u64 = (SHM_TABLE_OFF as u64) + s * 512;
+        let wt: u64 = sys.call(SYS_BLK_WRITE_SHM, CAP_BLK, RTSFS_TABLE_SEC + s, (CAP_SHM << 32) | off);
+        if wt == CAP_EACCES {
+            return CAP_EACCES;
+        }
+        if wt == 0 {
+            return FS_ERR_IO;
+        }
+        s += 1;
+    }
+    let ws: u64 = sys.call(SYS_BLK_WRITE_SHM, CAP_BLK, RTSFS_SUPER_SEC, (CAP_SHM << 32) | (SHM_SUPER_OFF as u64));
+    if ws == CAP_EACCES {
+        return CAP_EACCES;
+    }
+    if ws == 0 {
+        return FS_ERR_IO;
+    }
+    let fl: u64 = sys.call(SYS_BLK_FLUSH, CAP_BLK, 0, 0);
+    if fl == CAP_EACCES {
+        return CAP_EACCES;
+    }
+    return 0;
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Desempacota um nome de até 16 bytes codificado em duas palavras little-endian
+// (`lo` e `hi`, limitado a `max_len`) e imprime no console via `sys`.
+@sealed_sig
+fn fsd_write_name16(sys: cap UserSyscall, lo: u64, hi: u64, max_len: u64) {
+    let mut s: str64 = str64::new();
+    let mut i: u64 = 0;
+    while i < max_len && i < 16 {
+        let b: u64 = if i < 8 {
+            (lo >> (i * 8)) & 0xFF
+        } else {
+            (hi >> ((i - 8) * 8)) & 0xFF
+        };
+        if b == 0 {
+            break;
+        }
+        s.push_byte(b as u8);
+        i += 1;
+    }
+    let _w: u64 = sys.write(s.as_str());
+}
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Loop principal do servidor `fsd`: mapeia a SHM0 de 64 KiB em `shm` e processa
+// continuamente opcodes IPC (`FORMAT`, `STAT`, `MKDIR`, `RMDIR`, `WRITE_SHM`,
+// `LS`, `CAT`, `LOAD_SHM`, `RM`, `SYNC`, `SHUTDOWN`) via `sys`. Retorna 0 no
+// encerramento limpo ou 90 se o mapeamento de SHM falhar.
+@sealed_sig
+pub fn main(sys: cap UserSyscall, shm: cap MmioRegion<0x00500000>) -> u64 {
+    let mapped: u64 = sys.call(SYS_SHM_MAP, CAP_SHM, SHM_BASE_VA, 0);
+    if mapped < 65536 {
+        let _err: u64 = sys.write("[fsd] SHM map FAIL\n");
+        sys.exit(90);
+        return 90;
+    }
+
+    let pid: u64 = sys.get_pid();
+    let mut boot_m: str64 = str64::new();
+    boot_m.push_str("[fsd pid=");
+    boot_m.push_u64(pid);
+    boot_m.push_str("] Ring-3 RTSFS v3 (64-entry, 64KiB SHM) online\n");
+    let _b: u64 = sys.write(boot_m.as_str());
+
+    while true {
+        let hdr: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+        let op: u64 = (hdr >> 56) & 0xFF;
+        let name_len: u64 = (hdr >> 48) & 0xFF;
+        let data_len: u64 = (hdr >> 32) & 0xFFFF;
+        let parent_id: u64 = (hdr >> 16) & 0xFF;
+
+        if op == FS_OP_FORMAT {
+            let mut s: u32 = 0;
+            while s < 4 {
+                fsd_zero_shm_sector(shm, SHM_TABLE_OFF + s * 512);
+                s += 1;
+            }
+            fsd_zero_shm_sector(shm, SHM_SUPER_OFF);
+            shm.write_u64_volatile(SHM_SUPER_OFF + 0, RTSFS3_MAGIC);
+            shm.write_u64_volatile(SHM_SUPER_OFF + 8, RTSFS_DATA_BASE);
+            shm.write_u64_volatile(SHM_SUPER_OFF + 16, 3);
+            shm.write_u64_volatile(SHM_SUPER_OFF + 24, MAX_ENTRIES as u64);
+            shm.write_u64_volatile(SHM_SUPER_OFF + 32, 1);
+            let sv_err: u64 = fsd_save_meta(sys, shm);
+            if sv_err != 0 {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, sv_err, 0);
+            } else {
+                let _m: u64 = sys.write("[fsd] RTSFS v3 formatted (64 entries, 64KiB SHM)\n");
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            }
+        } else if op == FS_OP_STAT {
+            let ld_err: u64 = fsd_load_meta(sys, shm);
+            if ld_err != 0 {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, ld_err, 0);
+            } else {
+                let mut count: u64 = 0;
+                let mut e: u32 = 0;
+                while e < MAX_ENTRIES {
+                    let meta: u64 = shm.read_u64_volatile(SHM_TABLE_OFF + e * 32);
+                    let et: u64 = meta & 0xFF;
+                    if et == ENTRY_FILE || et == ENTRY_DIR {
+                        count += 1;
+                    }
+                    e += 1;
+                }
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, count, 0);
+            }
+        } else if op == FS_OP_MKDIR {
+            let name_lo: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let name_hi: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let ld_err: u64 = fsd_load_meta(sys, shm);
+            if ld_err != 0 {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, ld_err, 0);
+            } else if name_len == 0 || name_len > 16 {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, FS_ERR_INVAL, 0);
+            } else {
+                let mut dup: bool = false;
+                let mut first_free: i64 = -1;
+                let mut e: u32 = 0;
+                while e < MAX_ENTRIES {
+                    let eoff: u32 = SHM_TABLE_OFF + e * 32;
+                    let meta: u64 = shm.read_u64_volatile(eoff + 0);
+                    let et: u64 = meta & 0xFF;
+                    if et == ENTRY_FILE || et == ENTRY_DIR {
+                        let ep: u64 = (meta >> 24) & 0xFF;
+                        if ep == parent_id {
+                            let elo: u64 = shm.read_u64_volatile(eoff + 16);
+                            let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+                            if elo == name_lo && ehi == name_hi {
+                                dup = true;
+                            }
+                        }
+                    } else if first_free < 0 {
+                        first_free = e as i64;
+                    }
+                    e += 1;
+                }
+
+                if dup {
+                    let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, FS_ERR_EXISTS, 0);
+                } else if first_free < 0 {
+                    let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, FS_ERR_FULL, 0);
+                } else {
+                    let mut next_sec: u64 = shm.read_u64_volatile(SHM_SUPER_OFF + 8);
+                    if next_sec < RTSFS_DATA_BASE {
+                        next_sec = RTSFS_DATA_BASE;
+                    }
+                    let mut next_id: u64 = shm.read_u64_volatile(SHM_SUPER_OFF + 32);
+                    if next_id == 0 || next_id > 250 {
+                        next_id = 1;
+                    }
+                    let eoff: u32 = SHM_TABLE_OFF + (first_free as u32) * 32;
+                    let new_meta: u64 = ENTRY_DIR | (name_len << 8) | ((next_id & 0xFF) << 16) | ((parent_id & 0xFF) << 24);
+                    shm.write_u64_volatile(eoff + 0, new_meta);
+                    shm.write_u64_volatile(eoff + 8, 0);
+                    shm.write_u64_volatile(eoff + 16, name_lo);
+                    shm.write_u64_volatile(eoff + 24, name_hi);
+                    shm.write_u64_volatile(SHM_SUPER_OFF + 0, RTSFS3_MAGIC);
+                    shm.write_u64_volatile(SHM_SUPER_OFF + 8, next_sec);
+                    shm.write_u64_volatile(SHM_SUPER_OFF + 16, 3);
+                    shm.write_u64_volatile(SHM_SUPER_OFF + 24, MAX_ENTRIES as u64);
+                    shm.write_u64_volatile(SHM_SUPER_OFF + 32, next_id + 1);
+                    let sv_err: u64 = fsd_save_meta(sys, shm);
+                    if sv_err != 0 {
+                        let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, sv_err, 0);
+                    } else {
+                        let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, next_id, 0);
+                    }
+                }
+            }
+        } else if op == FS_OP_RMDIR {
+            let name_lo: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let name_hi: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let ld_err: u64 = fsd_load_meta(sys, shm);
+            if ld_err != 0 {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, ld_err, 0);
+            } else {
+                let mut target: i64 = -1;
+                let mut dir_id: u64 = 0;
+                let mut e: u32 = 0;
+                while e < MAX_ENTRIES {
+                    let eoff: u32 = SHM_TABLE_OFF + e * 32;
+                    let meta: u64 = shm.read_u64_volatile(eoff + 0);
+                    if (meta & 0xFF) == ENTRY_DIR && ((meta >> 24) & 0xFF) == parent_id {
+                        let elo: u64 = shm.read_u64_volatile(eoff + 16);
+                        let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+                        if elo == name_lo && ehi == name_hi {
+                            target = e as i64;
+                            dir_id = (meta >> 16) & 0xFF;
+                        }
+                    }
+                    e += 1;
+                }
+
+                if target < 0 {
+                    let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+                } else {
+                    let mut has_child: bool = false;
+                    let mut ce: u32 = 0;
+                    while ce < MAX_ENTRIES {
+                        let cm: u64 = shm.read_u64_volatile(SHM_TABLE_OFF + ce * 32);
+                        let ct: u64 = cm & 0xFF;
+                        if (ct == ENTRY_FILE || ct == ENTRY_DIR) && ((cm >> 24) & 0xFF) == dir_id {
+                            has_child = true;
+                            break;
+                        }
+                        ce += 1;
+                    }
+                    if has_child {
+                        let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 2, 0);
+                    } else {
+                        let eoff: u32 = SHM_TABLE_OFF + (target as u32) * 32;
+                        shm.write_u64_volatile(eoff + 0, 0);
+                        shm.write_u64_volatile(eoff + 8, 0);
+                        shm.write_u64_volatile(eoff + 16, 0);
+                        shm.write_u64_volatile(eoff + 24, 0);
+                        let sv_err: u64 = fsd_save_meta(sys, shm);
+                        if sv_err != 0 {
+                            let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, sv_err, 0);
+                        } else {
+                            let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 1, 0);
+                        }
+                    }
+                }
+            }
+        } else if op == FS_OP_WRITE_SHM {
+            let name_lo: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let name_hi: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+
+            if data_len == 0 || data_len > MAX_FILE_BYTES || name_len == 0 || name_len > 16 {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, FS_ERR_INVAL, 0);
+            } else {
+                let ld_err: u64 = fsd_load_meta(sys, shm);
+                if ld_err != 0 {
+                    let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, ld_err, 0);
+                } else {
+                    let mut next_sec: u64 = shm.read_u64_volatile(SHM_SUPER_OFF + 8);
+                    if next_sec < RTSFS_DATA_BASE {
+                        next_sec = RTSFS_DATA_BASE;
+                    }
+                    let mut next_id: u64 = shm.read_u64_volatile(SHM_SUPER_OFF + 32);
+                    if next_id == 0 || next_id > 250 {
+                        next_id = 1;
+                    }
+
+                    let sec_cnt: u64 = (data_len + 511) / 512;
+                    let mut target: i64 = -1;
+                    let mut target_eid: u64 = 0;
+                    let mut first_free: i64 = -1;
+                    let mut conflict_dir: bool = false;
+                    let mut e: u32 = 0;
+                    while e < MAX_ENTRIES {
+                        let eoff: u32 = SHM_TABLE_OFF + e * 32;
+                        let meta: u64 = shm.read_u64_volatile(eoff + 0);
+                        let et: u64 = meta & 0xFF;
+                        if et == ENTRY_FILE || et == ENTRY_DIR {
+                            let ep: u64 = (meta >> 24) & 0xFF;
+                            if ep == parent_id {
+                                let elo: u64 = shm.read_u64_volatile(eoff + 16);
+                                let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+                                if elo == name_lo && ehi == name_hi {
+                                    if et == ENTRY_DIR {
+                                        conflict_dir = true;
+                                    } else {
+                                        target = e as i64;
+                                        target_eid = (meta >> 16) & 0xFF;
+                                    }
+                                }
+                            }
+                        } else if first_free < 0 {
+                            first_free = e as i64;
+                        }
+                        e += 1;
+                    }
+                    if target < 0 {
+                        target = first_free;
+                        target_eid = next_id;
+                        next_id += 1;
+                    }
+
+                    let mut max_sec: u64 = sys.call(SYS_BLK_INFO, 1, 0, 0);
+                    if max_sec == 0 {
+                        max_sec = 2048;
+                    }
+                    if conflict_dir {
+                        let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, FS_ERR_EXISTS, 0);
+                    } else if target < 0 || (next_sec + sec_cnt) > max_sec {
+                        let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, FS_ERR_FULL, 0);
+                    } else {
+                        let padded_end: u32 = (sec_cnt * 512) as u32;
+                        let mut zi: u32 = data_len as u32;
+                        while zi < padded_end {
+                            shm.write_u8_volatile(zi, 0 as u8);
+                            zi += 1;
+                        }
+
+                        let mut wr_err: u64 = 0;
+                        let mut s: u64 = 0;
+                        while s < sec_cnt {
+                            let ws: u64 = sys.call(
+                                SYS_BLK_WRITE_SHM,
+                                CAP_BLK,
+                                next_sec + s,
+                                (CAP_SHM << 32) | (s * 512)
+                            );
+                            if ws == CAP_EACCES {
+                                wr_err = CAP_EACCES;
+                                break;
+                            }
+                            if ws == 0 {
+                                wr_err = FS_ERR_IO;
+                                break;
+                            }
+                            s += 1;
+                        }
+
+                        if wr_err != 0 {
+                            let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, wr_err, 0);
+                        } else {
+                            let eoff: u32 = SHM_TABLE_OFF + (target as u32) * 32;
+                            let new_meta: u64 = ENTRY_FILE
+                                | (name_len << 8)
+                                | ((target_eid & 0xFF) << 16)
+                                | ((parent_id & 0xFF) << 24)
+                                | (data_len << 32);
+                            let new_loc: u64 = next_sec | (sec_cnt << 32);
+                            shm.write_u64_volatile(eoff + 0, new_meta);
+                            shm.write_u64_volatile(eoff + 8, new_loc);
+                            shm.write_u64_volatile(eoff + 16, name_lo);
+                            shm.write_u64_volatile(eoff + 24, name_hi);
+
+                            shm.write_u64_volatile(SHM_SUPER_OFF + 0, RTSFS3_MAGIC);
+                            shm.write_u64_volatile(SHM_SUPER_OFF + 8, next_sec + sec_cnt);
+                            shm.write_u64_volatile(SHM_SUPER_OFF + 16, 3);
+                            shm.write_u64_volatile(SHM_SUPER_OFF + 24, MAX_ENTRIES as u64);
+                            shm.write_u64_volatile(SHM_SUPER_OFF + 32, next_id);
+                            let sv_err: u64 = fsd_save_meta(sys, shm);
+                            if sv_err != 0 {
+                                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, sv_err, 0);
+                            } else {
+                                let _pw0: u64 = sys.write("[fsd] wrote ");
+                                fsd_write_name16(sys, name_lo, name_hi, name_len);
+                                let mut wm: str64 = str64::new();
+                                wm.push_str(" (");
+                                wm.push_u64(data_len);
+                                wm.push_str(" bytes, ");
+                                wm.push_u64(sec_cnt);
+                                wm.push_str(" sec @");
+                                wm.push_u64(next_sec);
+                                wm.push_str(")\n");
+                                let _pw1: u64 = sys.write(wm.as_str());
+
+                                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, next_sec, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if op == FS_OP_LS {
+            let _ld: u64 = fsd_load_meta(sys, shm);
+            let mut count: u64 = 0;
+            let mut e: u32 = 0;
+            while e < MAX_ENTRIES {
+                let eoff: u32 = SHM_TABLE_OFF + e * 32;
+                let meta: u64 = shm.read_u64_volatile(eoff + 0);
+                let et: u64 = meta & 0xFF;
+                if (et == ENTRY_FILE || et == ENTRY_DIR) && ((meta >> 24) & 0xFF) == parent_id {
+                    let nlen: u64 = (meta >> 8) & 0xFF;
+                    let fsz: u64 = (meta >> 32) & 0xFFFFFFFF;
+                    let loc: u64 = shm.read_u64_volatile(eoff + 8);
+                    let ssec: u64 = loc & 0xFFFFFFFF;
+                    let scnt: u64 = (loc >> 32) & 0xFFFFFFFF;
+                    let elo: u64 = shm.read_u64_volatile(eoff + 16);
+                    let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+                    if et == ENTRY_DIR {
+                        let _pl0: u64 = sys.write("  <DIR> ");
+                        fsd_write_name16(sys, elo, ehi, nlen);
+                        let _pl1: u64 = sys.write("\n");
+                    } else {
+                        let _pl0: u64 = sys.write("  ");
+                        fsd_write_name16(sys, elo, ehi, nlen);
+                        let mut lm: str64 = str64::new();
+                        lm.push_str("  (");
+                        lm.push_u64(fsz);
+                        lm.push_str(" bytes, ");
+                        lm.push_u64(scnt);
+                        lm.push_str(" sec @");
+                        lm.push_u64(ssec);
+                        lm.push_str(")\n");
+                        let _pl1: u64 = sys.write(lm.as_str());
+                    }
+                    count += 1;
+                }
+                e += 1;
+            }
+            let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, count, 0);
+        } else if op == FS_OP_CAT {
+            let name_lo: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let name_hi: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let _ld_c: u64 = fsd_load_meta(sys, shm);
+            let mut found_sec: u64 = 0;
+            let mut found_sz: u64 = 0;
+            let mut e: u32 = 0;
+            while e < MAX_ENTRIES {
+                let eoff: u32 = SHM_TABLE_OFF + e * 32;
+                let meta: u64 = shm.read_u64_volatile(eoff + 0);
+                if (meta & 0xFF) == ENTRY_FILE && ((meta >> 24) & 0xFF) == parent_id {
+                    let elo: u64 = shm.read_u64_volatile(eoff + 16);
+                    let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+                    if elo == name_lo && ehi == name_hi {
+                        found_sz = (meta >> 32) & 0xFFFFFFFF;
+                        found_sec = shm.read_u64_volatile(eoff + 8) & 0xFFFFFFFF;
+                    }
+                }
+                e += 1;
+            }
+            if found_sec == 0 {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0xFFFFFFFFFFFFFFFF, 0);
+            } else {
+                let _rf: u64 = sys.call(SYS_BLK_READ_SHM, CAP_BLK, found_sec, (CAP_SHM << 32) | 0);
+                let mut cm: str64 = str64::new();
+                cm.push_str("[fsd] ");
+                let lim: u32 = if found_sz > 48 { 48 } else { found_sz as u32 };
+                let mut i: u32 = 0;
+                while i < lim {
+                    let b: u8 = shm.read_u8_volatile(i);
+                    if (b as u32) == 0 {
+                        break;
+                    }
+                    cm.push_byte(b);
+                    i += 1;
+                }
+                cm.push_str("\n");
+                let _pc: u64 = sys.write(cm.as_str());
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, found_sz, 0);
+            }
+        } else if op == FS_OP_LOAD_SHM {
+            let name_lo: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let name_hi: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let ld_l: u64 = fsd_load_meta(sys, shm);
+            if ld_l != 0 {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, ld_l, 0);
+            } else {
+            let mut found_sec: u64 = 0;
+            let mut found_cnt: u64 = 0;
+            let mut found_sz: u64 = 0;
+            let mut e: u32 = 0;
+            while e < MAX_ENTRIES {
+                let eoff: u32 = SHM_TABLE_OFF + e * 32;
+                let meta: u64 = shm.read_u64_volatile(eoff + 0);
+                if (meta & 0xFF) == ENTRY_FILE && ((meta >> 24) & 0xFF) == parent_id {
+                    let elo: u64 = shm.read_u64_volatile(eoff + 16);
+                    let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+                    if elo == name_lo && ehi == name_hi {
+                        found_sz = (meta >> 32) & 0xFFFFFFFF;
+                        let loc: u64 = shm.read_u64_volatile(eoff + 8);
+                        found_sec = loc & 0xFFFFFFFF;
+                        found_cnt = (loc >> 32) & 0xFFFFFFFF;
+                    }
+                }
+                e += 1;
+            }
+            if found_sec == 0 || found_cnt == 0 || (found_cnt * 512) > MAX_FILE_BYTES {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            } else {
+                let mut s: u64 = 0;
+                while s < found_cnt {
+                    let _rs: u64 = sys.call(
+                        SYS_BLK_READ_SHM,
+                        CAP_BLK,
+                        found_sec + s,
+                        (CAP_SHM << 32) | (s * 512)
+                    );
+                    s += 1;
+                }
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, found_sz, 0);
+            }
+            }
+        } else if op == FS_OP_RM {
+            let name_lo: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let name_hi: u64 = sys.call(SYS_IPC_RECV, CAP_REQ, 0, 0);
+            let ld_r: u64 = fsd_load_meta(sys, shm);
+            if ld_r != 0 {
+                let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, ld_r, 0);
+            } else {
+            let mut removed: u64 = 0;
+            let mut e: u32 = 0;
+            while e < MAX_ENTRIES {
+                let eoff: u32 = SHM_TABLE_OFF + e * 32;
+                let meta: u64 = shm.read_u64_volatile(eoff + 0);
+                if (meta & 0xFF) == ENTRY_FILE && ((meta >> 24) & 0xFF) == parent_id {
+                    let elo: u64 = shm.read_u64_volatile(eoff + 16);
+                    let ehi: u64 = shm.read_u64_volatile(eoff + 24);
+                    if elo == name_lo && ehi == name_hi {
+                        shm.write_u64_volatile(eoff + 0, 0);
+                        shm.write_u64_volatile(eoff + 8, 0);
+                        shm.write_u64_volatile(eoff + 16, 0);
+                        shm.write_u64_volatile(eoff + 24, 0);
+                        let mut max_end: u64 = RTSFS_DATA_BASE;
+                        let mut re: u32 = 0;
+                        while re < MAX_ENTRIES {
+                            let roff: u32 = SHM_TABLE_OFF + re * 32;
+                            if (shm.read_u64_volatile(roff + 0) & 0xFF) == ENTRY_FILE {
+                                let rloc: u64 = shm.read_u64_volatile(roff + 8);
+                                let rend: u64 = (rloc & 0xFFFFFFFF) + ((rloc >> 32) & 0xFFFFFFFF);
+                                if rend > max_end {
+                                    max_end = rend;
+                                }
+                            }
+                            re += 1;
+                        }
+                        shm.write_u64_volatile(SHM_SUPER_OFF + 8, max_end);
+                        let _sv_r: u64 = fsd_save_meta(sys, shm);
+                        let _pr0: u64 = sys.write("[fsd] removed ");
+                        fsd_write_name16(sys, name_lo, name_hi, name_len);
+                        let _pr1: u64 = sys.write("\n");
+                        removed = 1;
+                    }
+                }
+                e += 1;
+            }
+            let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, removed, 0);
+            }
+        } else if op == FS_OP_SYNC {
+            let ok: u64 = sys.call(SYS_BLK_FLUSH, CAP_BLK, 0, 0);
+            let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, ok, 0);
+        } else if op == FS_OP_SHUTDOWN {
+            let _sd: u64 = sys.write("[fsd] shutdown OK\n");
+            let _r: u64 = sys.call(SYS_IPC_SEND, CAP_REP, 0, 0);
+            sys.exit(0);
+            return 0;
+        }
+    }
+
+    sys.exit(0);
+    return 0;
+}

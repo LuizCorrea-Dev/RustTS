@@ -4,7 +4,7 @@
 pub fn export_rustts_gbnf() -> &'static str {
     r#"# ==============================================================================
 # RustTS (.rts) Official Formal Grammar for Constrained LLM Decoding (GBNF)
-# Compiler: rtsc 2.3.1-rts | Specification: README.md / MANUAL_TIPOS_RUSTTS.md (One Canonical Way)
+# Compiler: rtsc 2.4.0-rts | Specification: README.md / MANUAL_TIPOS_RUSTTS.md (One Canonical Way)
 # ==============================================================================
 
 root            ::= ws module-decl? (import-decl)* (item ws)*
@@ -37,6 +37,11 @@ attribute       ::= "@component"
                   | "@godot_impl" ws "(" ws ident ws ")"
                   | "@gdexport" (ws "(" ws "hint" ws "=" ws string-lit (ws "," ws "hint_string" ws "=" ws string-lit)? ws ")")?
                   | "@route" ws "(" ws string-lit ws "," ws string-lit ws ")"
+                  | "@kernel_entry"
+                  | "@panic_handler"
+                  | "@link_section" ws "(" ws string-lit ws ")"
+                  | "@interrupt_handler" (ws "(" ws ("vector" ws "=" ws)? (hex-lit | int-lit) ws ")")?
+                  | "@align" ws "(" ws (int-lit | hex-lit) ws ")"
 
 struct-decl     ::= "struct" ws1 ident ws "{" ws (struct-field ws)* "}"
 struct-field    ::= attribute-list ident ws ":" ws type-expr ws ","?
@@ -59,6 +64,7 @@ cap-domain      ::= "I2CBus" | "I2CRead" | "I2CPort" | "PWMPin" | "PWMWrite"
                   | "SqlRead" | "SqlWrite"
                   | "GpuQueue" | "WebGpuDevice" | "CanvasContext" | "AudioBuffer"
                   | "WindowHost" | "InputDevice" | "FileSystem" | "AudioDevice" | "AudioInput"
+                  | "PortIO" | "MmioRegion" | "CpuControl" | "InterruptTable" | "PageTableRoot" | "Framebuffer"
 
 type-expr       ::= primitive-type
                   | math-type

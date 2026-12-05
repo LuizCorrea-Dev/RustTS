@@ -1,7 +1,7 @@
 use crate::lexer::Span;
 use serde::{Deserialize, Serialize};
 
-pub const COMPILER_VERSION: &str = "2.3.1-rts";
+pub const COMPILER_VERSION: &str = "2.4.0-rts";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiagnosticCategory {
@@ -19,6 +19,7 @@ pub enum DiagnosticCategory {
     GpuLayoutAlignmentViolation,
     GpuRecursionOrDynamicEscape,
     WasiSandboxContractViolation,
+    BaremetalContractViolation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

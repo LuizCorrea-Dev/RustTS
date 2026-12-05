@@ -1,0 +1,64 @@
+module rts_user.ipc_worker;
+
+// =============================================================================
+// rts-core v1.5.0 — Processo Worker IPC em Ring 3 (Sonda de CSpace Atenuado 6x)
+//
+// Valida o modelo de segurança baseado em capacidades (Least Privilege):
+// tenta invocar 6 syscalls privilegiadas sem possuir as respectivas capacidades
+// (incluindo `SYS_MMAP` sem `CAP_FACTORY` para provar proteção contra DoS de
+// RAM) e verifica se todas retornam `CAP_EACCES` (-13 / 0xFFFFFFFFFFFFFFF3).
+// Ao confirmar as 6 negações, envia o payload 0xC0DE0042 pelo endpoint IPC.
+//
+// Capacidades (CSpace Handles):
+//   0 : CAP_CONSOLE (WRITE — saída de log)
+//   1 : CAP_IPC_ENDPOINT (ch=0, SEND — envio de resposta ao processo pai)
+//
+// Protocolo IPC:
+//   Envia uma palavra de 64 bits (0xC0DE0042) no handle 1 (`SYS_IPC_SEND`).
+// =============================================================================
+
+const SYS_IPC_SEND: u64 = 7;
+const SYS_IPC_RECV: u64 = 8;
+const SYS_LIST_FILES: u64 = 9;
+const SYS_BLK_READ_SHM: u64 = 21;
+const SYS_NET_GET_MAC: u64 = 24;
+const SYS_FB_MAP: u64 = 27;
+const SYS_MMAP: u64 = 29;
+const CAP_EACCES: u64 = 0xFFFFFFFFFFFFFFF3;
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Ponto de entrada do worker IPC: executa 6 sondas de acesso negado usando `sys`,
+// registra a contagem de negações e envia 0xC0DE0042 via IPC se todas falharem
+// com CAP_EACCES. Retorna 55 em sucesso ou 99 se alguma permissão vazar.
+@sealed_sig
+pub fn main(sys: cap UserSyscall) -> u64 {
+    let mut denials: u64 = 0;
+
+    if sys.call(SYS_LIST_FILES, 1, 0, 0) == CAP_EACCES { denials += 1; }
+    if sys.call(SYS_BLK_READ_SHM, 4, 16, (8 << 32) | 0) == CAP_EACCES { denials += 1; }
+    if sys.call(SYS_IPC_RECV, 1, 0, 0) == CAP_EACCES { denials += 1; }
+    if sys.call(SYS_NET_GET_MAC, 7, 0, 0) == CAP_EACCES { denials += 1; }
+    if sys.call(SYS_FB_MAP, 12, 0x02000000, 0) == CAP_EACCES { denials += 1; }
+    if sys.call(SYS_MMAP, 0, 1, (15 << 32) | 0) == CAP_EACCES { denials += 1; }
+
+    let pid: u64 = sys.get_pid();
+    let mut msg: str128 = str128::new();
+    msg.push_str("[ipc_worker pid=");
+    msg.push_u64(pid);
+    msg.push_str("] cap_denials=");
+    msg.push_u64(denials);
+    msg.push_str(" sending ");
+    msg.push_hex(0xC0DE0042 as u32);
+    msg.push_str("\n");
+    let _w: u64 = sys.write(msg.as_str());
+
+    if denials != 6 {
+        sys.exit(99);
+        return 99;
+    }
+
+    let _ok: u64 = sys.call(SYS_IPC_SEND, 1, 0xC0DE0042, 0);
+    sys.exit(55);
+    return 55;
+}

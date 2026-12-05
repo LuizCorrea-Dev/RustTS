@@ -1,0 +1,258 @@
+module rts_core.arch.ps2_mouse;
+
+import arch.ps2_kbd;
+
+// =============================================================================
+// rts-core v1.3.0 — Driver de Mouse PS/2 e Drenagem i8042 (IRQ12 / PortIO<0x60>)
+//
+// Papel no microkernel:
+//   Inicializa a porta auxiliar (porta 2) do controlador PS/2 i8042, habilita
+//   o streaming de pacotes via IRQ12, decodifica pacotes padrão de 3 bytes em
+//   coordenadas de tela limitadas (`x`, `y`) + máscara de botões e fornece
+//   drenagem unificada do buffer do i8042 para teclado e mouse.
+// =============================================================================
+
+// @component: declara uma estrutura de dados ECS/SoA (Structure of Arrays)
+// alocável em colunas tipadas (`MutColumn<T>`) na `StaticArena` do kernel, com
+// layout alinhado em memória. Guarda posição do cursor, botões e estado do pacote.
+@component
+pub struct MouseState {
+    pub x: i32,
+    pub y: i32,
+    pub buttons: u32,
+    pub max_w: i32,
+    pub max_h: i32,
+    pub cycle: u32,
+    pub b0: u8,
+    pub b1: u8,
+    pub irq_count: u64,
+    pub ready: bool,
+}
+
+// Aguarda até o buffer de entrada do controlador i8042 ficar livre (bit 1 da
+// porta de status 0x64 == 0), com timeout de segurança de 100.000 iterações.
+// Parâmetro: `ps2` (PortIO<0x60>).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn ps2_wait_write(ps2: cap PortIO<0x60>) {
+    let mut g: u32 = 0;
+    while g < 100000 && ((ps2.in_u8(4) as u32) & 0x02) != 0 {
+        g += 1;
+    }
+}
+
+// Aguarda até existir dado disponível no buffer de saída do i8042 (bit 0 da
+// porta de status 0x64 == 1). Retorna `true` se houver byte pronto ou `false` no timeout.
+// Parâmetro: `ps2` (PortIO<0x60>).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn ps2_wait_read(ps2: cap PortIO<0x60>) -> bool {
+    let mut g: u32 = 0;
+    while g < 100000 {
+        if ((ps2.in_u8(4) as u32) & 0x01) != 0 {
+            return true;
+        }
+        g += 1;
+    }
+    return false;
+}
+
+// Envia um comando de 1 byte (`val`) diretamente ao mouse PS/2 prefixando com
+// o comando 0xD4 (Write Auxiliary Device) na porta 0x64 e consumindo o ACK (0xFA).
+// Parâmetros: `ps2` (PortIO<0x60>) e `val` (byte de comando do mouse).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+fn ps2_mouse_write(ps2: cap PortIO<0x60>, val: u8) {
+    ps2_wait_write(ps2);
+    ps2.out_u8(4, 0xD4 as u8);
+    ps2_wait_write(ps2);
+    ps2.out_u8(0, val);
+    if ps2_wait_read(ps2) {
+        let _ack: u8 = ps2.in_u8(0);
+    }
+}
+
+// Inicializa o estado `ms[0]` centralizado na resolução (`screen_w`, `screen_h`),
+// configura o controlador i8042 para habilitar IRQ1 + IRQ12 + tradução Set 1,
+// envia Defaults (0xF6) e Enable Data Reporting (0xF4) ao mouse e drena resíduos.
+// Parâmetros: `ps2`, `ms`, `screen_w` e `screen_h`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ps2_mouse_init(
+    ps2: cap PortIO<0x60>,
+    ms: cap MutColumn<MouseState>,
+    screen_w: u32,
+    screen_h: u32
+) {
+    let mw: i32 = if screen_w > 0 { screen_w as i32 } else { 1280 };
+    let mh: i32 = if screen_h > 0 { screen_h as i32 } else { 800 };
+    ms[0] = MouseState {
+        x: mw / 2,
+        y: mh / 2,
+        buttons: 0,
+        max_w: mw,
+        max_h: mh,
+        cycle: 0,
+        b0: 0 as u8,
+        b1: 0 as u8,
+        irq_count: 0,
+        ready: false,
+    };
+
+    // 1. Desabilita porta 1 (teclado: 0xAD) e porta 2 (mouse: 0xA7)
+    ps2_wait_write(ps2);
+    ps2.out_u8(4, 0xAD as u8);
+    ps2_wait_write(ps2);
+    ps2.out_u8(4, 0xA7 as u8);
+
+    // 2. Drena qualquer byte residual no buffer de saída do i8042 (máx. 64 iterações)
+    let mut drain: u32 = 0;
+    while drain < 64 && ((ps2.in_u8(4) as u32) & 0x01) != 0 {
+        let _discard: u8 = ps2.in_u8(0);
+        drain += 1;
+    }
+
+    // 3. Lê o Controller Configuration Byte (0x20), habilita IRQ1 (bit 0), IRQ12 (bit 1)
+    //    e tradução Scan Code Set 1 (bit 6 = 0x40), limpa clock disable bits 4 e 5 (& 0xCF)
+    ps2_wait_write(ps2);
+    ps2.out_u8(4, 0x20 as u8);
+    let mut cfg: u32 = 0x43;
+    if ps2_wait_read(ps2) {
+        cfg = (ps2.in_u8(0) as u32) | 0x43;
+        cfg = cfg & 0xCF;
+    }
+    ps2_wait_write(ps2);
+    ps2.out_u8(4, 0x60 as u8);
+    ps2_wait_write(ps2);
+    ps2.out_u8(0, (cfg & 0xFF) as u8);
+
+    // 4. Reabilita porta 1 (0xAE) e porta 2 (0xA8)
+    ps2_wait_write(ps2);
+    ps2.out_u8(4, 0xAE as u8);
+    ps2_wait_write(ps2);
+    ps2.out_u8(4, 0xA8 as u8);
+
+    // 5. Configura defaults do mouse (0xF6) e habilita streaming (0xF4), consumindo ACKs (0xFA)
+    ps2_mouse_write(ps2, 0xF6 as u8);
+    ps2_mouse_write(ps2, 0xF4 as u8);
+
+    // 6. Drenagem final curta antes de desmascarar IOAPIC GSI 1 e GSI 12
+    let mut post: u32 = 0;
+    while post < 16 && ((ps2.in_u8(4) as u32) & 0x01) != 0 {
+        let _discard2: u8 = ps2.in_u8(0);
+        post += 1;
+    }
+    ms[0].ready = true;
+}
+
+// Drena até `max_bytes` pendentes da porta 0x60 do controlador i8042,
+// roteando cada byte pelo bit 0x20 (AUX_DATA) da porta de status 0x64:
+//   bit 0x20 == 1 -> pacote de mouse PS/2
+//   bit 0x20 == 0 -> scancode de teclado PS/2
+// Evita overflow do buffer de 16 bytes do i8042 e alertas "Keyboard failure" no VirtualBox.
+// Retorna a quantidade total de bytes efetivamente drenados.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ps2_drain_i8042(
+    ps2: cap PortIO<0x60>,
+    kbd_state: cap MutColumn<KbdState>,
+    kbd_ring: cap MutColumn<KbdRingSlot>,
+    mouse: cap MutColumn<MouseState>,
+    cpu: cap CpuControl,
+    max_bytes: u32
+) -> u32 {
+    let mut drained: u32 = 0;
+    while drained < max_bytes {
+        let status: u32 = ps2.in_u8(4) as u32;
+        if (status & 0x01) == 0 {
+            break;
+        }
+        let data: u8 = ps2.in_u8(0);
+        if (status & 0x20) != 0 {
+            ps2_mouse_push_byte(mouse, data);
+        } else {
+            ps2_kbd_push_scancode(data, kbd_state, kbd_ring, cpu);
+        }
+        drained += 1;
+    }
+    return drained;
+}
+
+// Aplica deslocamentos relativos (`dx`, `dy`) e máscara de botões (`buttons`) ao
+// estado do mouse `ms[0]`, fazendo clamp das coordenadas dentro de `[0, max_w-1]`
+// e `[0, max_h-1]`.
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ps2_mouse_apply_delta(
+    ms: cap MutColumn<MouseState>,
+    dx: i32,
+    dy: i32,
+    buttons: u32
+) {
+    let mut nx: i32 = ms[0].x + dx;
+    let mut ny: i32 = ms[0].y + dy;
+    if nx < 0 {
+        nx = 0;
+    }
+    if nx >= ms[0].max_w {
+        nx = ms[0].max_w - 1;
+    }
+    if ny < 0 {
+        ny = 0;
+    }
+    if ny >= ms[0].max_h {
+        ny = ms[0].max_h - 1;
+    }
+    ms[0].x = nx;
+    ms[0].y = ny;
+    ms[0].buttons = buttons & 0x07;
+}
+
+// Alimenta a máquina de estados de 3 bytes do protocolo PS/2 com o próximo byte
+// `b`. Sincroniza pelo bit 3 do byte 0 (flags), acumula `dx` e `dy` com extensão
+// de sinal, inverte o eixo Y para coordenadas de tela e chama `ps2_mouse_apply_delta`.
+// Parâmetros: `ms` (estado do mouse) e `b` (byte recebido da porta 0x60).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn ps2_mouse_push_byte(ms: cap MutColumn<MouseState>, b: u8) {
+    let cyc: u32 = ms[0].cycle;
+    if cyc == 0 {
+        if ((b as u32) & 0x08) == 0 {
+            return; // Wait for sync bit 3
+        }
+        ms[0].b0 = b;
+        ms[0].cycle = 1;
+        return;
+    }
+    if cyc == 1 {
+        ms[0].b1 = b;
+        ms[0].cycle = 2;
+        return;
+    }
+    ms[0].cycle = 0;
+    let flags: u32 = ms[0].b0 as u32;
+    let mut dx: i32 = ms[0].b1 as i32;
+    let mut dy: i32 = b as i32;
+    if (flags & 0x10) != 0 {
+        dx = dx - 256;
+    }
+    if (flags & 0x20) != 0 {
+        dy = dy - 256;
+    }
+    // PS/2 Y axis is inverted relative to screen coordinates
+    ps2_mouse_apply_delta(ms, dx, 0 - dy, flags & 0x07);
+}

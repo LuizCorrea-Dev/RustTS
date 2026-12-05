@@ -1,0 +1,97 @@
+module rts_core.abi.constants;
+
+// =============================================================================
+// rts-core v1.5.0 — Fonte Única de Verdade da ABI de Syscalls & IPC (Kernel)
+//
+// Papel no microkernel:
+//   Centraliza todas as constantes de contrato entre Ring 0 (kernel) e Ring 3
+//   (servidores e aplicativos de usuário). Qualquer alteração aqui reflete
+//   diretamente na ABI binária do sistema operacional.
+//
+// Convenção de registradores na instrução x86_64 `SYSCALL`:
+//   RAX = número da syscall (entrada) / valor de retorno (saída)
+//   RDI = a0 (argumento 0)
+//   RSI = a1 (argumento 1)
+//   RDX = a2 (argumento 2)
+//
+// Este módulo congela os números de syscall (1..42, 60), códigos de erro,
+// limites de regiões de memória virtual, flags W^X de mmap e parâmetros de
+// timeout de hardware. Documentação formal em `rts-core/docs/ABI_SYSCALLS.md`.
+// =============================================================================
+
+// --- Console, Relógio e Identidade de Processo ---
+const SYS_WRITE: u64 = 1;
+const SYS_GET_TICKS: u64 = 2;
+const SYS_GET_PID: u64 = 3;
+const SYS_READ_CHAR: u64 = 4;
+
+// --- Ciclo de Vida de Processos e IPC ---
+const SYS_SPAWN: u64 = 5;
+const SYS_WAIT: u64 = 6;
+const SYS_IPC_SEND: u64 = 7;
+const SYS_IPC_RECV: u64 = 8;
+
+// --- RAMFS (USTAR initrd) ---
+const SYS_LIST_FILES: u64 = 9;
+const SYS_CAT_FILE: u64 = 10;
+
+// --- Inspeção de CSpace (syscalls legadas 11..13 e 15..19 removidas da ABI) ---
+const SYS_CAP_INSPECT: u64 = 14;
+
+// --- Memória Compartilhada (Zero-Copy SHM), Bloco/Rede via SHM e GOP ---
+const SYS_SHM_MAP: u64 = 20;
+const SYS_BLK_READ_SHM: u64 = 21;
+const SYS_BLK_WRITE_SHM: u64 = 22;
+const SYS_SPAWN_SHM: u64 = 23;
+const SYS_NET_GET_MAC: u64 = 24;
+const SYS_NET_TX_SHM: u64 = 25;
+const SYS_NET_RX_SHM: u64 = 26;
+const SYS_FB_MAP: u64 = 27;
+const SYS_SEED_RAMFS_TO_SHM: u64 = 28;
+
+// --- Memória Dinâmica, Fábrica de Capacidades, Transferência IPC e Mouse ---
+const SYS_MMAP: u64 = 29;
+const SYS_IPC_CREATE: u64 = 30;
+const SYS_SHM_CREATE: u64 = 31;
+const SYS_IPC_SEND_CAP: u64 = 32;
+const SYS_IPC_RECV_CAP: u64 = 33;
+const SYS_MOUSE_GET: u64 = 34;
+const SYS_GET_CPU: u64 = 35;
+const SYS_IPC_TRY_RECV: u64 = 36;
+const SYS_YIELD: u64 = 37;
+const SYS_NET_STATUS: u64 = 38;
+const SYS_NET_INFO: u64 = 39;
+const SYS_BLK_FLUSH: u64 = 40;
+const SYS_BLK_INFO: u64 = 41;
+const SYS_KBD_SET_LAYOUT: u64 = 42;
+
+// --- Flags W^X e Cota por Processo do SYS_MMAP ---
+const MMAP_PROT_RW: u64 = 0;
+const MMAP_PROT_RO: u64 = 1;
+const MMAP_PROT_RX: u64 = 2;
+const MAX_PROC_MMAP_PAGES: u64 = 256; // 1 MiB por processo (evita DoS de PMM)
+
+// --- Encerramento do Processo ---
+const SYS_EXIT: u64 = 60;
+
+// --- Códigos de Erro Padronizados ---
+const ABI_ERR_GENERIC: u64 = 0xFFFFFFFFFFFFFFFF; // -1
+const ABI_EFAULT: u64 = 0xFFFFFFFFFFFFFFF2;      // -14 (endereço não-canônico no SYSRETQ)
+
+// --- Limites do Espaço de Endereçamento de Usuário (Lower-Half Canônico) ---
+const USER_MMAP_AUTO_BASE: u64 = 0x01000000;
+const USER_MMAP_AUTO_LIMIT: u64 = 0x01800000;
+const USER_VA_MIN: u64 = 0x00400000;
+const USER_SHM_VA_MIN: u64 = 0x00500000;
+const USER_FB_VA_MIN: u64 = 0x01000000;
+const USER_CANONICAL_LIMIT: u64 = 0x00007FFF00000000;
+
+// --- Endereços do Self-Test Ring-3 Embutido (Stage 8) ---
+const USER_CODE_VA: u64 = 0x00400000;
+const USER_RO_VA: u64 = 0x00401000;
+const USER_GUARD_VA: u64 = 0x00402000;
+const USER_STACK_VA: u64 = 0x00403000;
+const USER_STACK_TOP: u64 = 0x00403FF0;
+
+// --- Timeout de Segurança da UART (COM1 0x3F8) para Hardware Real / VMs sem Serial ---
+const UART_TX_TIMEOUT: u32 = 100000;

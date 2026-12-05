@@ -1,0 +1,38 @@
+module rts_user.hello;
+
+// =============================================================================
+// rts-core — Aplicativo de Validação Ring 3 (`hello.elf`)
+//
+// Binário ELF64 mínimo executado em espaço de usuário (Ring 3) para validar:
+//   1. Leitura de ticks do relógio do sistema e escrita formatada no console.
+//   2. Isolamento de memória do kernel (tenta ler o higher-half 0xFFFFFFFF80000000
+//      via `sys.write_raw`, esperando bloqueio limpo com retorno 0).
+//
+// Capacidades (CSpace Handles):
+//   0 : CAP_CONSOLE (WRITE — saída de texto via syscall de console)
+// =============================================================================
+
+// @sealed_sig: sela a assinatura da função na ABI do RustTS (exige declaração
+// explícita de todas as capacidades `cap` usadas e congela o contrato de chamada).
+// Ponto de entrada do `hello.elf`: imprime saudação com ticks atuais via `sys`,
+// testa proteção do higher-half do kernel e encerra com código 77 (ou 99 se
+// houver vazamento de leitura do kernel).
+@sealed_sig
+pub fn main(sys: cap UserSyscall) -> u64 {
+    let ticks: u64 = sys.get_ticks();
+    let mut msg: str128 = str128::new();
+    msg.push_str("[user/hello.elf] Hello from real .rts ELF64 in Ring 3! ticks=");
+    msg.push_u64(ticks);
+    msg.push_str("\n");
+    let _written: u64 = sys.write(msg.as_str());
+
+    // Security check: Ring-3 kernel higher-half read attempt must be blocked cleanly (returns 0)
+    let leak: u64 = sys.write_raw(0xFFFFFFFF80000000, 16);
+    if leak != 0 {
+        sys.exit(99);
+        return 99;
+    }
+
+    sys.exit(77);
+    return 77;
+}

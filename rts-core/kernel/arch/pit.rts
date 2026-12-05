@@ -1,0 +1,27 @@
+module rts_core.arch.pit;
+
+// =============================================================================
+// rts-core v0.3.0 — Driver do Timer Programável Intel 8253/8254 (PIT Canal 0)
+//
+// Papel no microkernel:
+//   Programa o Canal 0 do PIT em modo Rate Generator (0x34) com divisor 11932
+//   (0x2E9C), gerando interrupções periódicas IRQ0 a ~100 Hz (10 ms por tick)
+//   a partir do oscilador base de 1.193.182 Hz para a base de tempo e preempção.
+// =============================================================================
+
+const PIT_CMD_CH0_RATE_GEN: u8 = 0x34;
+const PIT_DIV_100HZ_LO: u8 = 0x9C;
+const PIT_DIV_100HZ_HI: u8 = 0x2E;
+
+// Configura o Canal 0 do PIT (portas 0x40..0x43) para gerar pulsos periódicos
+// de ~100 Hz (10 ms) escrevendo o byte de comando e os bytes baixo/alto do divisor.
+// Parâmetro: `pit` (capacidade de I/O nas portas base 0x40).
+// @sealed_sig: sela a assinatura da função na ABI do compilador RustTS (impede
+// alteração implícita de parâmetros/retorno e exige explicitação de todas as
+// capacidades `cap` usadas).
+@sealed_sig
+pub fn pit_init_100hz(pit: cap PortIO<0x40>) {
+    pit.out_u8(3, PIT_CMD_CH0_RATE_GEN);
+    pit.out_u8(0, PIT_DIV_100HZ_LO);
+    pit.out_u8(0, PIT_DIV_100HZ_HI);
+}
