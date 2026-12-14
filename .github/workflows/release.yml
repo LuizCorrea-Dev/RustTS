@@ -51,7 +51,7 @@ jobs:
       - name: Publish Binary to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          name: "RustTS v2.4.0-rts — Bare-Metal OS-Dev Targets (x86_64/aarch64), Monomorfização de Genéricos & Microkernel rts-core"
-          body_path: RELEASE_NOTES_v2.4.0.md
+          name: "RustTS v2.5.0-rts — WebGPU 2D Per-Pixel Dispatch, Zero-Copy Browser Wasm & Unified Web SDK"
+          body_path: RELEASE_NOTES_v2.5.0.md
           files: ${{ matrix.asset_name }}
 

@@ -2,11 +2,11 @@
   <img src="./rustts_language_logo.png" alt="RustTS Logo" width="220">
 </p>
 
-# RustTS (`rtsc`) — Devlog de Evolução Arquitetural, Versões e Testes (`v0.1.0-rts` → `v2.4.0-rts`)
+# RustTS (`rtsc`) — Devlog de Evolução Arquitetural, Versões e Testes (`v0.1.0-rts` → `v2.5.0-rts`)
 
 Registro técnico cronológico da criação, auditorias de especificação, otimizações SIMD/memória, evolução semântica e validação em hardware real do compilador **RustTS (`rtsc`)**.
 
-- **Repositório Oficial:** [LuizCorrea-Dev/RustTS](https://github.com/LuizCorrea-Dev/RustTS) (`main`, `v2.4.0-rts`)
+- **Repositório Oficial:** [LuizCorrea-Dev/RustTS](https://github.com/LuizCorrea-Dev/RustTS) (`main`, `v2.5.0-rts`)
 - **Autor:** Luiz Correa — Rootszera
 - **Toolchain Nativa Verificada:** `rustc 1.99.1` / `cargo 1.99.1` + `LLVM/Clang 22.1.3` (`-std=c11 -O3 -mavx2 -mfma -Wall -Wextra -Werror`)
 
@@ -42,6 +42,7 @@ Registro técnico cronológico da criação, auditorias de especificação, otim
 | **`v2.3.0-rts`** | Backend Godot 4 (GDExtension & Custom Module), HAL FPS/Áudio/Rede, PBR RHI & Pipeline Nativo | Backend C++17 Godot 4 (`--target=godot`, `--target=godot-module`), HAL FPS/Input/Windowed (`set_cursor_locked`, `open_windowed`, primitivas 2D), `FileSystem` + PNG nativo (`load_image_rgba`), `StaticArena` configurável em `rts.toml`, `@view struct`, `AudioDevice` mixer + `AudioInput`, `NetworkSocket`, PBR RHI (`PIPELINE_PBR_3D`), módulos `engine.{json,collections,threads,zpmesh,diagnostics}`, ferramentas `rtsc bake-mesh`/`bake-textures` e paridade `--verify-parity` | **`cargo test`: 80/80 PASS**; paridade C99/`--llvm` e smoke-tests validados |
 | **`v2.3.1-rts`** | RHI GPU Programável (`GfxDevice`, `RenderGraph`, `ShadowAtlas`, Compute Zero-Readback), Ferramentas em `src/tools/`, Módulos Engine Zero-Heap & Paridade `--llvm` / HAL | `GfxDevice` (`PipelineDesc`, `RenderPassDesc`, G-Buffer MRT, pool de 256 texturas, HUD 2D, `shadow_pass`, MSAA, readback assíncrono, `PassTimer`, *Device Loss*), Compute/Storage zero-readback, `engine.gpu.render_graph`, `engine.gpu.shadow_atlas`, `src/tools/` (`tools.{fbx_to_zpmesh,pack_textures,toml_loader,zpmesh,diagnostics,json,collections,threads}`), módulos `coroutine`, `bvh`, `navmesh_3d` e `ui_{text_input,dropdown}`, `str.{len,byte_at}`, `--arena-mb` (`1..=1024` MB), fix `--llvm` (*alloca hoisting* + curto-circuito `&&`/`\|\|` + `u32` bit 31 + `math::*`), `RTS-E0301` para função indefinida, HAL Raw Mouse (`WM_INPUT`), gatilhos analógicos, streaming WAV 4 slots + `mixer_submit_pcm`, `write_raw_len`, `native_handle` e portas efêmeras UDP/TCP | **`cargo test`: 88/88 PASS**; paridade C99/`--llvm` validada |
 | **`v2.4.0-rts`** | Bare-Metal OS-Dev (`baremetal-x86_64`, `userspace-x86_64`, `baremetal-aarch64`), Monomorfização de Genéricos & Microkernel `rts-core` / `rts-os` | 5 atributos bare-metal (`@kernel_entry`, `@link_section`, `@interrupt_handler`, `@panic_handler`, `@align`), 7 capacidades físicas (`CpuControl`, `InterruptTable`, `PageTableRoot`, `PortIO<BASE>`, `MmioRegion<VA>`, `Framebuffer`, `UserSyscall`), `src/monomorphize.rs`, fix `zext` SoA no `codegen_llvm.rs`, microkernel `rts-core/` + `rts-os` 100% `.rts` (SMP 2 cores, AHCI SATA, Intel e1000, VirtIO, RTSFS v3, TCP/IP+DHCP+DNS+`wget`, Desktop Multi-Janela `rts-wm`, `W^X strict`, `0 XMM`, `leaked=0`) | **`cargo test`: 107/107 PASS**; QEMU 4-boot + VirtualBox real (AHCI P1 + Intel `82540EM`) 100% PASS |
+| **`v2.5.0-rts`** | WebGPU 2D Per-Pixel Dispatch (`@gpu_kernel(dim = 2, workgroup = [16, 16])`), Zero-Copy Browser Wasm (`--target=wasm-browser`) & Web SDK Unificado (`--emit-web-sdk`) | Atributo `@gpu_kernel(dim = 2, workgroup = [16, 16])` (AST/Parser/Sema/MLIR/GBNF), `@workgroup_size(16, 16, 1)` + SPIR-V `LocalSize`, promoção de loops 2D aninhados (`x -> global_id.x` coalesced, `y -> global_id.y`) com preservação de `let` puros entre `for y` e `for x`, backend `--target=wasm-browser` sem imports WASI com arena Zero-Copy, e `--emit-web-sdk` com `RTS_GPU_KERNELS` + `dispatchKernel` / `dispatch_<kernel>` sincronizado 1D/2D/3D | **`cargo test`: 109/109 PASS** (`test_98_wasm_browser_wgsl_and_web_sdk_zero_copy`, `test_99_gpu_kernel_2d_dispatch_coalescing_and_prelude_lets`) |
 
 ---
 

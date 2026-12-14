@@ -258,7 +258,60 @@ impl Parser {
                 }
                 Some(TokenKind::AttrGpuKernel) => {
                     self.advance();
-                    attrs.push(Attribute::GpuKernel);
+                    let mut explicit_dim: Option<u8> = None;
+                    let mut explicit_wg: Option<(Vec<u32>, [u32; 3])> = None;
+                    if self.match_token(&TokenKind::LParen) {
+                        while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+                            let key = self.expect_ident()?;
+                            self.expect(&TokenKind::Assign)?;
+                            if key == "dim" {
+                                let d = self.expect_u64_lit()? as u8;
+                                explicit_dim = Some(d.clamp(1, 3));
+                            } else if key == "workgroup" {
+                                self.expect(&TokenKind::LBracket)?;
+                                let mut dims = Vec::new();
+                                while !self.check(&TokenKind::RBracket) && !self.is_at_end() {
+                                    let v = (self.expect_u64_lit()? as u32).max(1);
+                                    dims.push(v);
+                                    if !self.match_token(&TokenKind::Comma) {
+                                        break;
+                                    }
+                                }
+                                self.expect(&TokenKind::RBracket)?;
+                                let wg = [
+                                    dims.first().copied().unwrap_or(64).max(1),
+                                    dims.get(1).copied().unwrap_or(1).max(1),
+                                    dims.get(2).copied().unwrap_or(1).max(1),
+                                ];
+                                explicit_wg = Some((dims, wg));
+                            }
+                            let _ = self.match_token(&TokenKind::Comma);
+                        }
+                        self.expect(&TokenKind::RParen)?;
+                    }
+                    let (dim, workgroup) = match (explicit_dim, explicit_wg) {
+                        (Some(d), Some((_, wg))) => (d, wg),
+                        (Some(d), None) => {
+                            let wg = match d {
+                                2 => [16, 16, 1],
+                                3 => [8, 8, 4],
+                                _ => [64, 1, 1],
+                            };
+                            (d, wg)
+                        }
+                        (None, Some((raw, wg))) => {
+                            let d = if wg[2] > 1 {
+                                3
+                            } else if wg[1] > 1 || raw.len() == 2 {
+                                2
+                            } else {
+                                1
+                            };
+                            (d, wg)
+                        }
+                        (None, None) => (1, [64, 1, 1]),
+                    };
+                    attrs.push(Attribute::GpuKernel { dim, workgroup });
                 }
                 Some(TokenKind::AttrVertexShader) => {
                     self.advance();

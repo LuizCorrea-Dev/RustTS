@@ -1978,9 +1978,9 @@ pub fn tentar_mutar_let_imutavel(dose_inicial: f32) -> f32 {
 
     #[test]
     fn test_v200_compiler_version_and_full_diagnostic_taxonomy_homologation() {
-        assert_eq!(diagnostics::COMPILER_VERSION, "2.4.0-rts");
+        assert_eq!(diagnostics::COMPILER_VERSION, "2.5.0-rts");
         let ok_report = diagnostics::CompilerDiagnosticsReport::ok();
-        assert_eq!(ok_report.compiler_version, "2.4.0-rts");
+        assert_eq!(ok_report.compiler_version, "2.5.0-rts");
         assert_eq!(ok_report.status, "ok");
     }
 
@@ -3381,7 +3381,7 @@ pub fn main(arena: cap StaticArena) -> int {
 
     #[test]
     fn test_70_v300_version_and_docs_consistency() {
-        assert_eq!(diagnostics::COMPILER_VERSION, "2.4.0-rts");
+        assert_eq!(diagnostics::COMPILER_VERSION, "2.5.0-rts");
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let doc_files = [
             "README.md",
@@ -3396,8 +3396,8 @@ pub fn main(arena: cap StaticArena) -> int {
             let text = std::fs::read_to_string(root.join(rel))
                 .unwrap_or_else(|e| panic!("Falha ao ler {}: {}", rel, e));
             assert!(
-                text.contains("2.4.0-rts"),
-                "Documento '{}' deveria referenciar a versao unificada 2.4.0-rts",
+                text.contains("2.5.0-rts"),
+                "Documento '{}' deveria referenciar a versao unificada 2.5.0-rts",
                 rel
             );
         }
@@ -3405,8 +3405,8 @@ pub fn main(arena: cap StaticArena) -> int {
         if root.join(roadmap_rel).exists() {
             let text = std::fs::read_to_string(root.join(roadmap_rel)).unwrap();
             assert!(
-                text.contains("2.4.0-rts"),
-                "Documento '{}' deveria referenciar a versao unificada 2.4.0-rts",
+                text.contains("2.5.0-rts"),
+                "Documento '{}' deveria referenciar a versao unificada 2.5.0-rts",
                 roadmap_rel
             );
         }
@@ -3424,8 +3424,8 @@ pub fn main(arena: cap StaticArena) -> int {
         }
         let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
         assert!(
-            cargo_toml.contains("version = \"2.4.0-rts\""),
-            "Cargo.toml deveria estar na versao 2.4.0-rts"
+            cargo_toml.contains("version = \"2.5.0-rts\""),
+            "Cargo.toml deveria estar na versao 2.5.0-rts"
         );
         for rel in ["README.md", "INSTALACAO_E_USO.md"] {
             let text = std::fs::read_to_string(root.join(rel)).unwrap();
@@ -3850,7 +3850,7 @@ pub fn leak_view(v: MyView) -> MyView {
 
         std::fs::write(
             dir.join("rts.toml"),
-            "[package]\nname = \"t72\"\nversion = \"2.4.0-rts\"\n\n[memory]\nstatic_arena_mb = 24\n",
+            "[package]\nname = \"t72\"\nversion = \"2.5.0-rts\"\n\n[memory]\nstatic_arena_mb = 24\n",
         )
         .unwrap();
         let main_rts = src_dir.join("main.rts");
@@ -7635,5 +7635,197 @@ pub fn main() {
                 out
             );
         }
+    }
+
+    #[test]
+    fn test_98_wasm_browser_wgsl_and_web_sdk_zero_copy() {
+        let src = r#"
+module web.image_filters;
+
+@gpu_kernel
+pub fn sharpen_3x3(
+    src: cap ReadSlice<u32>,
+    dst: cap MutSlice<u32>,
+    width: i32,
+    height: i32,
+    strength: f32
+) {
+    let w: u32 = width as u32;
+    let h: u32 = height as u32;
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let idx: u32 = y * w + x;
+            let p_c: u32 = src[idx];
+            dst[idx] = p_c;
+        }
+    }
+}
+"#;
+        let (module_opt, report) = compile_and_check(src, "test_98_web_kernel.rts");
+        assert_eq!(
+            report.status,
+            "ok",
+            "Kernel web deveria validar sem erros: {}",
+            report.to_human_terminal()
+        );
+        let module = module_opt.expect("AST valida");
+
+        // 1. --target=wasm-browser: binario puro sem WASI imports + Zero-Copy Arena
+        let wasm = codegen_wasi::WasiCodegen::emit_wasm_browser_binary(&module);
+        assert_eq!(&wasm[0..4], &codegen_wasi::WASM_MAGIC);
+        assert_eq!(&wasm[4..8], &codegen_wasi::WASM_VERSION_1);
+        let wat = codegen_wasi::WasiCodegen::emit_wat_browser(&module);
+        assert!(!wat.contains("wasi_snapshot_preview1"));
+        assert!(wat.contains("(export \"memory\")"));
+        assert!(wat.contains("(export \"rts_alloc\")"));
+        assert!(wat.contains("(export \"rts_arena_reset\")"));
+        assert!(wat.contains("(export \"sharpen_3x3\")"));
+
+        // 2. --target=wgsl: mesmo kernel gera Compute Shader WebGPU com RtsKernelParams
+        let wgsl = codegen_gpu::GpuCodegen::emit_wgsl(&module);
+        assert!(wgsl.contains("@compute @workgroup_size(64, 1, 1)"));
+        assert!(wgsl.contains("struct RtsKernelParams"));
+        assert!(wgsl.contains("var<uniform> rts_params: RtsKernelParams"));
+        assert!(wgsl.contains("rts_params.width"));
+
+        // 3. --emit-web-sdk: wrapper Next.js/React com WebGPU + fallback Wasm Zero-Copy
+        let sdk = codegen_ts_sdk::TsSdkCodegen::emit_web_sdk(&module, "sharpen");
+        assert!(sdk.contains("RtsWasmZeroCopyRuntime"));
+        assert!(sdk.contains("RtsWebGpuRuntime"));
+        assert!(sdk.contains("loadRtsWebRuntime"));
+        assert!(sdk.contains("this.exports.memory.buffer"));
+    }
+
+    #[test]
+    fn test_99_gpu_kernel_2d_dispatch_coalescing_and_prelude_lets() {
+        let src = r#"
+module web.gpu_2d;
+
+@gpu_kernel(dim = 2)
+pub fn sharpen_2d(
+    src: cap ReadSlice<u32>,
+    dst: cap MutSlice<u32>,
+    width: i32,
+    height: i32
+) {
+    let w: u32 = width as u32;
+    let h: u32 = height as u32;
+    for y in 1..(h - 1) {
+        let row: u32 = y * w;
+        for x in 1..(w - 1) {
+            let idx: u32 = row + x;
+            let p_c: u32 = src[idx];
+            dst[idx] = p_c;
+        }
+    }
+}
+
+@gpu_kernel(workgroup = [8, 8])
+pub fn copy_custom_wg(
+    src: cap ReadSlice<u32>,
+    dst: cap MutSlice<u32>,
+    width: i32,
+    height: i32
+) {
+    let w: u32 = width as u32;
+    let h: u32 = height as u32;
+    for y in 0..h {
+        for x in 0..w {
+            let idx: u32 = y * w + x;
+            dst[idx] = src[idx];
+        }
+    }
+}
+
+@gpu_kernel
+pub fn step_particles(
+    src: cap ReadSlice<u32>,
+    dst: cap MutSlice<u32>,
+    count: i32
+) {
+    let n: u32 = count as u32;
+    for i in 0..n {
+        dst[i] = src[i];
+    }
+}
+"#;
+        let (module_opt, report) = compile_and_check(src, "test_99_gpu_2d.rts");
+        assert_eq!(
+            report.status,
+            "ok",
+            "Kernels 2D/1D deveriam validar sem erros: {}",
+            report.to_human_terminal()
+        );
+        let module = module_opt.expect("AST valida");
+
+        // 1. WGSL: @workgroup_size(16, 16, 1), coalescencia (x -> global_id.x, y -> global_id.y),
+        //    e hoisting de `let row = y * w;` apos o bounds check
+        let wgsl = codegen_gpu::GpuCodegen::emit_wgsl(&module);
+        assert!(
+            wgsl.contains("@compute @workgroup_size(16, 16, 1)\nfn sharpen_2d("),
+            "Esperava @workgroup_size(16, 16, 1) em sharpen_2d:\n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("@compute @workgroup_size(8, 8, 1)\nfn copy_custom_wg("),
+            "Esperava @workgroup_size(8, 8, 1) em copy_custom_wg:\n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("@compute @workgroup_size(64, 1, 1)\nfn step_particles("),
+            "Kernel 1D existente deve manter @workgroup_size(64, 1, 1):\n{}",
+            wgsl
+        );
+
+        // Nenhum loop `for (` deve restar nos kernels 2D promovidos
+        assert!(
+            !wgsl.contains("for ("),
+            "Ambos os loops for y e for x deveriam ser eliminados no dispatch 2D:\n{}",
+            wgsl
+        );
+
+        // Verifica coalescencia (x -> global_id.x, y -> global_id.y) e ordem do `let row`
+        let guard = "if (x >= u32((w - 1)) || y >= u32((h - 1))) {\n        return;\n    }";
+        assert!(
+            wgsl.contains("let x: u32 = global_id.x + u32(1);"),
+            "Loop interno x deve mapear para global_id.x:\n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("let y: u32 = global_id.y + u32(1);"),
+            "Loop externo y deve mapear para global_id.y:\n{}",
+            wgsl
+        );
+        let guard_pos = wgsl
+            .find(guard)
+            .expect("Bounds check combinado 2D nao encontrado no WGSL");
+        let row_pos = wgsl
+            .find("var row: u32 = (y * w);")
+            .expect("Declaracao pura `row` entre for y e for x nao foi preservada");
+        assert!(
+            row_pos > guard_pos,
+            "`var row: u32 = (y * w);` deve ser emitida apos o bounds check:\n{}",
+            wgsl
+        );
+
+        // Verifica start == 0 sem soma redundante em copy_custom_wg
+        assert!(wgsl.contains("let x: u32 = global_id.x;"));
+        assert!(wgsl.contains("let y: u32 = global_id.y;"));
+
+        // 2. SPIR-V LocalSize sincronizado com o workgroup
+        let spvasm = codegen_gpu::GpuCodegen::emit_spirv_asm(&module);
+        assert!(spvasm.contains("OpExecutionMode %sharpen_2d LocalSize 16 16 1"));
+        assert!(spvasm.contains("OpExecutionMode %copy_custom_wg LocalSize 8 8 1"));
+        assert!(spvasm.contains("OpExecutionMode %step_particles LocalSize 64 1 1"));
+
+        // 3. Host TS SDK sincronizado com metadados explicitos 1D vs 2D
+        let sdk = codegen_ts_sdk::TsSdkCodegen::emit_web_sdk(&module, "gpu_2d");
+        assert!(sdk.contains("sharpen_2d: { name: 'sharpen_2d', dim: 2, workgroupSize: [16, 16, 1] as const }"));
+        assert!(sdk.contains("copy_custom_wg: { name: 'copy_custom_wg', dim: 2, workgroupSize: [8, 8, 1] as const }"));
+        assert!(sdk.contains("step_particles: { name: 'step_particles', dim: 1, workgroupSize: [64, 1, 1] as const }"));
+        assert!(sdk.contains("dispatch_sharpen_2d(pass: GPUComputePassEncoder, width: number, height: number): void"));
+        assert!(sdk.contains("Math.ceil(width / 16),\n      Math.ceil(height / 16),\n      1"));
+        assert!(sdk.contains("dispatch_step_particles(pass: GPUComputePassEncoder, count: number): void"));
+        assert!(sdk.contains("pass.dispatchWorkgroups(Math.ceil(count / 64), 1, 1);"));
     }
 }

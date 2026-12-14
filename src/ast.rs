@@ -56,8 +56,12 @@ pub enum Attribute {
         hint: Option<String>,
         hint_string: Option<String>,
     },
-    /// `@gpu_kernel`: Unificação CPU-GPU (SPIR-V / DXIL / WGSL)
-    GpuKernel,
+    /// `@gpu_kernel` / `@gpu_kernel(dim = 2)` / `@gpu_kernel(workgroup = [16, 16])`:
+    /// Unificação CPU-GPU (SPIR-V / DXIL / WGSL) com metadados explícitos de dispatch 1D/2D/3D
+    GpuKernel {
+        dim: u8,
+        workgroup: [u32; 3],
+    },
     /// `@vertex_shader`: Shader de vértice compilado para SPIR-V / WGSL
     VertexShader,
     /// `@fragment_shader`: Shader de fragmento/pixel compilado para SPIR-V / WGSL

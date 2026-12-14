@@ -4,7 +4,7 @@
 pub fn export_rustts_gbnf() -> &'static str {
     r#"# ==============================================================================
 # RustTS (.rts) Official Formal Grammar for Constrained LLM Decoding (GBNF)
-# Compiler: rtsc 2.4.0-rts | Specification: README.md / MANUAL_TIPOS_RUSTTS.md (One Canonical Way)
+# Compiler: rtsc 2.5.0-rts | Specification: README.md / MANUAL_TIPOS_RUSTTS.md (One Canonical Way)
 # ==============================================================================
 
 root            ::= ws module-decl? (import-decl)* (item ws)*
@@ -20,7 +20,7 @@ impl-decl       ::= "impl" ws1 ident ws "{" ws (attribute-list fn-decl ws)* "}"
 
 attribute-list  ::= (attribute ws)*
 attribute       ::= "@component"
-                  | "@gpu_kernel"
+                  | "@gpu_kernel" (ws "(" ws gpu-kernel-arg (ws "," ws gpu-kernel-arg)* ws ")")?
                   | "@vertex_shader"
                   | "@fragment_shader"
                   | "@shader_shared"
@@ -42,6 +42,8 @@ attribute       ::= "@component"
                   | "@link_section" ws "(" ws string-lit ws ")"
                   | "@interrupt_handler" (ws "(" ws ("vector" ws "=" ws)? (hex-lit | int-lit) ws ")")?
                   | "@align" ws "(" ws (int-lit | hex-lit) ws ")"
+gpu-kernel-arg  ::= "dim" ws "=" ws int-lit
+                  | "workgroup" ws "=" ws "[" ws int-lit (ws "," ws int-lit)* ws "]"
 
 struct-decl     ::= "struct" ws1 ident ws "{" ws (struct-field ws)* "}"
 struct-field    ::= attribute-list ident ws ":" ws type-expr ws ","?

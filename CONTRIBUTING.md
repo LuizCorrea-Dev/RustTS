@@ -2,7 +2,7 @@
   <img src="./rustts_language_logo.png" alt="RustTS Logo" width="220">
 </p>
 
-# Guia de Contribuição — RustTS (`rtsc v2.4.0-rts`)
+# Guia de Contribuição — RustTS (`rtsc v2.5.0-rts`)
 
 Obrigado pelo interesse em contribuir com o **RustTS (`rtsc`)**! Este repositório reúne o compilador de sistemas determinístico em Rust e seus backends para **C99 SIMD/SoA**, **MLIR SSA**, **LLVM IR Direto**, **Bare-Metal OS-Dev (`x86_64` / `aarch64`, Ring 0 / Ring 3)**, **GPU Compute (SPIR-V 1.5 / WGSL)**, **Sandbox WASI (Fuel Metering)**, **Unreal Engine 5**, **Unity**, **Godot 4** e **TypeScript SDK**, além do microkernel de referência [`rts-core/`](./rts-core/docs/KERNEL_DOCUMENTATION.md).
 

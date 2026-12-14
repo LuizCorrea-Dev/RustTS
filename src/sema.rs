@@ -1503,7 +1503,9 @@ impl SemanticAnalyzer {
         if func.attributes.iter().any(|a| {
             matches!(
                 a,
-                Attribute::GpuKernel | Attribute::VertexShader | Attribute::FragmentShader
+                Attribute::GpuKernel { .. }
+                    | Attribute::VertexShader
+                    | Attribute::FragmentShader
             )
         }) {
             self.check_gpu_kernel_constraints(func, sym_table);

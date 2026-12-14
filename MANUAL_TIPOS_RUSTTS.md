@@ -2,9 +2,9 @@
   <img src="./rustts_language_logo.png" alt="RustTS Logo" width="220">
 </p>
 
-# Manual Oficial de Tipos e Referência da Linguagem — RustTS (`rtsc v2.4.0-rts`)
+# Manual Oficial de Tipos e Referência da Linguagem — RustTS (`rtsc v2.5.0-rts`)
 
-Este manual documenta todas as categorias de tipos, aliases ergonômicos (TypeScript / C / C# / Unreal Engine 5), estruturas de memória, tokens de capacidade (`cap` — incluindo capacidades bare-metal/OS-dev), atributos declarativos, monomorfização de genéricos e intrínsecos da linguagem **RustTS (`.rts`)** na versão **`v2.4.0-rts`**.
+Este manual documenta todas as categorias de tipos, aliases ergonômicos (TypeScript / C / C# / Unreal Engine 5), estruturas de memória, tokens de capacidade (`cap` — incluindo capacidades bare-metal/OS-dev), atributos declarativos, monomorfização de genéricos e intrínsecos da linguagem **RustTS (`.rts`)** na versão **`v2.5.0-rts`**.
 
 ---
 
@@ -261,7 +261,7 @@ Nenhuma função pode acessar hardware, rede, banco de dados, relógio ou arenas
 * `cap SqlRead<Tabela>`, `cap SqlWrite<Tabela>`
 * `cap GpuQueue`, `cap WebGpuDevice`, `cap CanvasContext`, `cap AudioBuffer`, `cap StdIO`
 
-### 6.4. Capacidades Bare-Metal & OS-Dev (`--target=baremetal-x86_64` / `userspace-x86_64` — `v2.4.0-rts`)
+### 6.4. Capacidades Bare-Metal & OS-Dev (`--target=baremetal-x86_64` / `userspace-x86_64` — `v2.5.0-rts`)
 
 * `cap CpuControl`: controle de CPU (`cli`, `sti`, `hlt`, `barrier`, MSRs, `SYSCALL`, troca de pilhas/frames Ring 0 ↔ Ring 3).
 * `cap InterruptTable`: registro de vetores na IDT64 (`#DE`, `#BP`, `#DF`, `#GP`, `#PF`, IRQs).
