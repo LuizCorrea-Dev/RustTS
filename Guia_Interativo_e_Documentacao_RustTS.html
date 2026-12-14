@@ -1613,11 +1613,11 @@ rtsc --export-gbnf &gt; rustts.gbnf</pre>
       },
       {
         id: `gpu_kernel`,
-        name: `@gpu_kernel`,
-        target: `SPIR-V / DXIL / WGSL`,
-        summary: `Unifica lógica CPU-GPU para execução paralela em compute shaders sem ponteiros dinâmicos.`,
-        code: `@gpu_kernel\npub fn ray_step(gpu: cap GpuQueue, origin: vec3) -> vec3 {\n    return origin;\n}`,
-        output: `// Kernel marcado para emissão GPU determinística (sem alocação heap).`
+        name: `@gpu_kernel(dim = 2, workgroup = [16, 16])`,
+        target: `WGSL / SPIR-V / --emit-web-sdk`,
+        summary: `Unifica lógica CPU-GPU com dispatch explícito 1D/2D/3D, promoção de loops aninhados com coalescência (x → global_id.x, y → global_id.y), preservação de let puros e sincronização automática com RtsWebGpuRuntime + fallback --target=wasm-browser.`,
+        code: `@gpu_kernel(dim = 2)\npub fn sharpen_2d(src: cap ReadSlice<u32>, dst: cap MutSlice<u32>, width: i32, height: i32) {\n    let w: u32 = width as u32;\n    let h: u32 = height as u32;\n    for y in 1..(h - 1) {\n        let row: u32 = y * w;\n        for x in 1..(w - 1) {\n            dst[row + x] = src[row + x];\n        }\n    }\n}`,
+        output: `@compute @workgroup_size(16, 16, 1)\nfn sharpen_2d(@builtin(global_invocation_id) global_id: vec3<u32>) {\n    let x: u32 = global_id.x + u32(1);\n    let y: u32 = global_id.y + u32(1);\n    if (x >= u32((w - 1)) || y >= u32((h - 1))) { return; }\n    var row: u32 = (y * w);\n    dst[(row + x)] = src[(row + x)];\n}`
       },
       {
         id: `shader_shared`,
